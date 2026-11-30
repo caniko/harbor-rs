@@ -1928,6 +1928,7 @@ in
       assert s ? windows;
       assert s ? macos;
       assert s ? cross;
+      assert builtins.elem pkgs.cargo-nextest s.default.nativeBuildInputs;
       assert pkgs.lib.hasInfix "cargo config at" s.default.shellHook;
         pkgs.runCommand "check-mkDevShells-shape" {} "touch $out";
 

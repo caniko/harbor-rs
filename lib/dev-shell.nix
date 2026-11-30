@@ -75,6 +75,7 @@ in rec {
     basePackages = with pkgs; [
       cargo-audit
       cargo-deny
+      cargo-nextest
       cargo-sweep
       cmake
       gcc
