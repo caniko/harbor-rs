@@ -116,15 +116,15 @@ in
               PATHS+=("''${ROOT_PATHS[@]}")
             fi
 
-            manifest="''${HARBOR_ATTIC_MANIFEST:-$tmp/paths}"
-            : > "$manifest"
+            staged_manifest="$tmp/manifest"
+            : > "$staged_manifest"
           ''
           + (
             if flake != null
             then ''
               echo "Archiving flake inputs..."
               nix flake archive --json --no-write-lock-file ${flakeShell} \
-                | jq -r '.. | objects | .path? // empty' >> "$manifest"
+                | jq -r '.. | objects | .path? // empty' >> "$staged_manifest"
             ''
             else ""
           )
@@ -133,12 +133,12 @@ in
             then ''
               if (( ''${#PATHS[@]} > 0 )); then
                 echo "Resolving closures..."
-                nix path-info -r "''${PATHS[@]}" >> "$manifest"
+                nix path-info -r "''${PATHS[@]}" >> "$staged_manifest"
               fi
             ''
             else ''
               if (( ''${#PATHS[@]} > 0 )); then
-                printf '%s\n' "''${PATHS[@]}" >> "$manifest"
+                printf '%s\n' "''${PATHS[@]}" >> "$staged_manifest"
               fi
             ''
           )
@@ -149,12 +149,17 @@ in
               # republished; `--no-closure` below keeps it that way.
               echo "Adding locally built store paths..."
               nix path-info --all --sigs \
-                | awk '$2 == "ultimate" && $1 !~ /\.drv$/ { print $1 }' >> "$manifest"
+                | awk '$2 == "ultimate" && $1 !~ /\.drv$/ { print $1 }' >> "$staged_manifest"
             fi
-            sort -u -o "$manifest" "$manifest"
-            if [[ ! -s "$manifest" ]]; then
+            sort -u -o "$staged_manifest" "$staged_manifest"
+            if [[ ! -s "$staged_manifest" ]]; then
               echo "ERROR: no store paths to push; configure paths/flake or set HARBOR_ATTIC_ROOTS_FILE." >&2
               exit 1
+            fi
+            manifest="$staged_manifest"
+            if [[ -n "''${HARBOR_ATTIC_MANIFEST:-}" ]]; then
+              cp "$staged_manifest" "$HARBOR_ATTIC_MANIFEST"
+              manifest="$HARBOR_ATTIC_MANIFEST"
             fi
             echo "Pushing to ${serverName}:${cache}..."
             # Attic answers transient 5xx under load; a push is idempotent, so

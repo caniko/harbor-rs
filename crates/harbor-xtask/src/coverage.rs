@@ -17,7 +17,7 @@ pub fn run_coverage_with(
 }
 
 fn run_coverage_command(cfg: &ProjectConfig, mode: CoverageMode, collect: Command) -> Result<()> {
-    if matches!(mode, CoverageMode::Ci { .. }) {
+    if matches!(mode, CoverageMode::Lcov | CoverageMode::Ci { .. }) {
         std::fs::create_dir_all(cfg.workspace_root.join("target/llvm-cov"))?;
     }
     let mut command = coverage_command_for_mode(mode, collect);

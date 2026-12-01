@@ -67,7 +67,14 @@ in
       merged = base // builtins.removeAttrs extra ["appendFlags"];
       nonEmpty = lib.filter (flag: flag != "");
       append = name: flags: let
-        existing = merged.${name} or "";
+        rawExisting = merged.${name} or null;
+        existing =
+          if rawExisting == null
+          then
+            if builtins.isList flags
+            then []
+            else ""
+          else rawExisting;
         items = nonEmpty (
           if builtins.isList flags
           then flags
@@ -84,6 +91,11 @@ in
       "harbor-rs: mkCrossPackages targetArgs.${target}.appendFlags must be an attrset";
       assert lib.assertMsg (builtins.all (flags: builtins.isString flags || (builtins.isList flags && builtins.all builtins.isString flags)) (builtins.attrValues appendFlags))
       "harbor-rs: mkCrossPackages targetArgs.${target}.appendFlags values must be strings or lists of strings";
+      assert lib.assertMsg (builtins.all (name: let
+        existing = merged.${name} or null;
+      in
+        existing == null || builtins.isString existing || (builtins.isList existing && builtins.all builtins.isString existing)) (builtins.attrNames appendFlags))
+      "harbor-rs: mkCrossPackages targetArgs.${target}.appendFlags can only append to string, list of strings, or null attributes";
         merged // lib.mapAttrs append appendFlags;
     inheritedToolchainArgs =
       if toolchainArgs == null

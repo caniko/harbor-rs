@@ -2432,7 +2432,12 @@ in
         (build ["native"] {
           native = {
             RUSTFLAGS = "-C opt-level=3";
-            appendFlags.RUSTFLAGS = "-g";
+            NIX_LDFLAGS = null;
+            appendFlags = {
+              RUSTFLAGS = "-g";
+              EXTRA_LIST = ["-a" "" "-b"];
+              NIX_LDFLAGS = ["-z" "now"];
+            };
           };
         }).fixture;
       valid = args:
@@ -2450,11 +2455,22 @@ in
       assert validWindows windows && validWindows windows.cargoArtifacts;
       assert plain.CFLAGS_x86_64_pc_windows_gnu == "-O3";
       assert override.RUSTFLAGS == "-C opt-level=3 -g";
+      assert override.EXTRA_LIST == ["-a" "-b"];
+      assert override.NIX_LDFLAGS == ["-z" "now"];
       assert variants.fixture.CFLAGS == "-Wextra";
       assert variants.fixture-darwin-x86_64.CFLAGS == "-isysroot /sdk -Wextra";
       assert variants.fixture-darwin-aarch64.CFLAGS == "-isysroot /sdk -Wextra";
       assert builtins.elem pkgs.llvmPackages.lld variants.fixture-windows-aarch64.depsBuildBuild;
-      assert builtins.all rejects [false {appendFlags = [];} {appendFlags.RUSTFLAGS = false;} {appendFlags.RUSTFLAGS = ["-g" 42];}];
+      assert builtins.all rejects [
+        false
+        {appendFlags = [];}
+        {appendFlags.RUSTFLAGS = false;}
+        {appendFlags.RUSTFLAGS = ["-g" 42];}
+        {
+          BAD_BASE = 42;
+          appendFlags.BAD_BASE = "-x";
+        }
+      ];
         pkgs.runCommand "check-mkCrossPackages-append-flags" {} "touch $out";
 
     # mkCrossPackageOutputs preserves the flat package set and adds the
@@ -3518,6 +3534,12 @@ in
           exit 1
         fi
         test "$(cat manifest)" = keep
+        printf '%s\n' /nix/store/dddddddddddddddddddddddddddddddd-missing > aliased-roots
+        if HARBOR_ATTIC_ROOTS_FILE="$PWD/aliased-roots" HARBOR_ATTIC_MANIFEST="$PWD/aliased-roots" ${closure.program} >log 2>&1; then
+          echo "publisher unexpectedly succeeded when nix path-info failed" >&2
+          exit 1
+        fi
+        test "$(cat aliased-roots)" = /nix/store/dddddddddddddddddddddddddddddddd-missing
         if HARBOR_ATTIC_ROOTS_FILE= ${exact.program} >log 2>&1; then
           echo "publisher unexpectedly accepted no sources" >&2
           exit 1
