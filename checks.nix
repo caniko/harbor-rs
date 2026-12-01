@@ -873,6 +873,21 @@ in
       assert t.rustToolchain != null;
         pkgs.runCommand "check-mkToolchain-toolchain-file" {} "touch $out";
 
+    mkToolchain-coverage-tools = let
+      hasLlvmTools = args: let
+        toolchain = self.lib.mkToolchain ({inherit pkgs;} // args);
+      in
+        builtins.elem "llvm-tools-preview" toolchain.resolvedToolchainManifest.components
+        && builtins.any (path: pkgs.lib.hasInfix "-llvm-tools-preview-" (baseNameOf path)) toolchain.rustToolchain.paths;
+    in
+      assert hasLlvmTools {};
+      assert hasLlvmTools {toolchainFile = ./rust-toolchain.toml;};
+      assert hasLlvmTools {toolchainFile = ./rust-toolchain-stable.toml;};
+      assert hasLlvmTools {toolchainProfile = "nightly";};
+      assert hasLlvmTools {toolchainProfile = "stable";};
+      assert pkgs.lib.isDerivation pkgs.cargo-llvm-cov;
+        pkgs.runCommand "check-mkToolchain-coverage-tools" {} "touch $out";
+
     # Rust tools execute on the build platform even when Crane targets ARM.
     mkToolchain-build-native = let
       modes = [
