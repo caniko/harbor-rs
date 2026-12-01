@@ -19,7 +19,7 @@ pub use check::{
 pub use check::{run_cargo_build, run_cargo_package, run_check, run_fmt, run_lint, run_test};
 pub use ci::{HarborCiConfig, load_harbor_ci_config};
 pub use copr::{run_copr_srpm, run_copr_vendor, run_copr_vendor_check};
-pub use coverage::run_coverage;
+pub use coverage::{run_coverage, run_coverage_with};
 pub use docs::run_docs_serve;
 pub use nix::{run_nix_build, run_nix_develop};
 pub use pipeline::{
@@ -157,7 +157,11 @@ impl DocsSite {
     }
 }
 
-pub(crate) fn cargo_workspace_args(cfg: &ProjectConfig) -> Vec<String> {
+pub(crate) fn cargo_workspace_args_with(
+    cfg: &ProjectConfig,
+    all_features: bool,
+    locked: bool,
+) -> Vec<String> {
     let mut args = Vec::new();
     if cfg.cargo_workspace.packages.is_empty() {
         args.push(String::from("--workspace"));
@@ -171,8 +175,11 @@ pub(crate) fn cargo_workspace_args(cfg: &ProjectConfig) -> Vec<String> {
             args.push(package.clone());
         }
     }
-    if cfg.cargo_workspace.all_features {
+    if all_features {
         args.push(String::from("--all-features"));
+    }
+    if locked {
+        args.push(String::from("--locked"));
     }
     args
 }

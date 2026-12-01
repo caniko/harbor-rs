@@ -90,6 +90,8 @@ else let
       CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER = "${windowsAarch64CC}/bin/${windowsAarch64CC.targetPrefix}cc";
       CC_aarch64_pc_windows_gnullvm = "${windowsAarch64CC}/bin/${windowsAarch64CC.targetPrefix}cc";
       CXX_aarch64_pc_windows_gnullvm = "${windowsAarch64CC}/bin/${windowsAarch64CC.targetPrefix}c++";
+      # Use winpthreads' architecture-neutral headers: ucrtAarch64.windows.pthreads fails in windres (missing winver.h).
+      CFLAGS_aarch64_pc_windows_gnullvm = "-I${winpthreads}/include -fuse-ld=lld";
       AR_aarch64_pc_windows_gnullvm = "${windowsAarch64CC}/bin/${windowsAarch64CC.targetPrefix}ar";
       RC_aarch64_pc_windows_gnullvm = "${windowsAarch64CC}/bin/${windowsAarch64CC.targetPrefix}windres";
     };
@@ -304,6 +306,7 @@ else let
   windowsEnv = {
     CC_x86_64_pc_windows_gnu = "${mingwCC}/bin/x86_64-w64-mingw32-gcc";
     CXX_x86_64_pc_windows_gnu = "${mingwCC}/bin/x86_64-w64-mingw32-g++";
+    CFLAGS_x86_64_pc_windows_gnu = "-I${winpthreads}/include";
     AR_x86_64_pc_windows_gnu = "${mingwCC}/bin/x86_64-w64-mingw32-ar";
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${mingwCC}/bin/x86_64-w64-mingw32-gcc";
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L ${winpthreads}/lib";

@@ -873,6 +873,21 @@ in
       assert t.rustToolchain != null;
         pkgs.runCommand "check-mkToolchain-toolchain-file" {} "touch $out";
 
+    mkToolchain-coverage-tools = let
+      hasLlvmTools = args: let
+        toolchain = self.lib.mkToolchain ({inherit pkgs;} // args);
+      in
+        builtins.elem "llvm-tools-preview" toolchain.resolvedToolchainManifest.components
+        && builtins.any (path: pkgs.lib.hasInfix "-llvm-tools-preview-" (baseNameOf path)) toolchain.rustToolchain.paths;
+    in
+      assert hasLlvmTools {};
+      assert hasLlvmTools {toolchainFile = ./rust-toolchain.toml;};
+      assert hasLlvmTools {toolchainFile = ./rust-toolchain-stable.toml;};
+      assert hasLlvmTools {toolchainProfile = "nightly";};
+      assert hasLlvmTools {toolchainProfile = "stable";};
+      assert pkgs.lib.isDerivation pkgs.cargo-llvm-cov;
+        pkgs.runCommand "check-mkToolchain-coverage-tools" {} "touch $out";
+
     # Rust tools execute on the build platform even when Crane targets ARM.
     mkToolchain-build-native = let
       modes = [
@@ -1408,9 +1423,11 @@ in
       assert builtins.isAttrs c.windowsEnv;
       assert c.windowsEnv ? CC_x86_64_pc_windows_gnu;
       assert c.windowsEnv ? CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER;
+      assert c.windowsEnv.CFLAGS_x86_64_pc_windows_gnu == "-I${c.winpthreads}/include";
       assert c.windowsAarch64.env.CC_aarch64_pc_windows_gnullvm != "";
       assert c.windowsAarch64.env ? CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER;
       assert c.windowsAarch64.env ? RC_aarch64_pc_windows_gnullvm;
+      assert c.windowsAarch64.env.CFLAGS_aarch64_pc_windows_gnullvm == "-I${c.winpthreads}/include -fuse-ld=lld";
       # Binaries must not import libunwind.dll (not part of Windows).
       assert builtins.elem "-static-libgcc" c.windowsAarch64.cc.nixSupport.cc-cflags;
       assert !(builtins.elem "-lunwind" c.windowsAarch64.cc.nixSupport.cc-cflags);
@@ -2365,6 +2382,97 @@ in
       assert out."fixture-x86_64-linux-musl".cargoArtifacts.args.cache.enable == false;
         pkgs.runCommand "check-mkCrossPackages-cache-opt-out-reaches-target-toolchains" {} "touch $out";
 
+    mkCrossPackages-append-flags = let
+      craneLib = {
+        buildDepsOnly = args: args;
+        buildPackage = args: args;
+      };
+      mkCrossPackages = import ./lib/cross-packages.nix {mkToolchain = _: {inherit craneLib;};};
+      cross =
+        (self.lib.mkCross {inherit pkgs system;})
+        // {
+          osxcrossRustHelpers = {
+            commonEnv.CFLAGS = "-isysroot /sdk";
+            mkCrossBuilder = {
+              craneLib,
+              target,
+            }:
+              pkgs.lib.mapAttrs (_: build: args: build (args // {CARGO_BUILD_TARGET = target;})) craneLib;
+          };
+        };
+      build = targets: targetArgs:
+        mkCrossPackages {
+          inherit pkgs craneLib cross targets targetArgs;
+          pname = "fixture";
+          commonArgs = {
+            src = ./templates/default;
+            RUSTFLAGS = "-C opt-level=2";
+            NIX_CFLAGS_COMPILE = ["-O2"];
+            CXXFLAGS = "";
+          };
+        };
+      targets = ["native" "aarch64-linux" "windows" "windows-aarch64" "x86_64-linux-musl" "aarch64-linux-musl" "darwin-x86_64" "darwin-aarch64"];
+      variants = build targets (pkgs.lib.genAttrs targets (_: {
+        appendFlags = {
+          RUSTFLAGS = "-C debuginfo=1";
+          NIX_CFLAGS_COMPILE = ["" "-g"];
+          CXXFLAGS = ["" "-O3"];
+          CFLAGS = "-Wextra";
+        };
+      }));
+      windows =
+        (build ["windows"] {
+          windows.appendFlags = {
+            CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-C debuginfo=1";
+            CFLAGS_x86_64_pc_windows_gnu = ["-O3" "" "-g"];
+          };
+        }).fixture-windows;
+      plain = (build ["windows"] {windows.CFLAGS_x86_64_pc_windows_gnu = "-O3";}).fixture-windows;
+      override =
+        (build ["native"] {
+          native = {
+            RUSTFLAGS = "-C opt-level=3";
+            NIX_LDFLAGS = null;
+            appendFlags = {
+              RUSTFLAGS = "-g";
+              EXTRA_LIST = ["-a" "" "-b"];
+              NIX_LDFLAGS = ["-z" "now"];
+            };
+          };
+        }).fixture;
+      valid = args:
+        !(args ? appendFlags)
+        && args.RUSTFLAGS == "-C opt-level=2 -C debuginfo=1"
+        && args.NIX_CFLAGS_COMPILE == ["-O2" "-g"]
+        && args.CXXFLAGS == "-O3";
+      validWindows = args:
+        !(args ? appendFlags)
+        && args.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS == "${cross.windowsEnv.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS} -C debuginfo=1"
+        && args.CFLAGS_x86_64_pc_windows_gnu == "${cross.windowsEnv.CFLAGS_x86_64_pc_windows_gnu} -O3 -g";
+      rejects = extra: !(builtins.tryEval (build ["native"] {native = extra;}).fixture).success;
+    in
+      assert builtins.all (args: valid args && valid args.cargoArtifacts) (builtins.attrValues variants);
+      assert validWindows windows && validWindows windows.cargoArtifacts;
+      assert plain.CFLAGS_x86_64_pc_windows_gnu == "-O3";
+      assert override.RUSTFLAGS == "-C opt-level=3 -g";
+      assert override.EXTRA_LIST == ["-a" "-b"];
+      assert override.NIX_LDFLAGS == ["-z" "now"];
+      assert variants.fixture.CFLAGS == "-Wextra";
+      assert variants.fixture-darwin-x86_64.CFLAGS == "-isysroot /sdk -Wextra";
+      assert variants.fixture-darwin-aarch64.CFLAGS == "-isysroot /sdk -Wextra";
+      assert builtins.elem pkgs.llvmPackages.lld variants.fixture-windows-aarch64.depsBuildBuild;
+      assert builtins.all rejects [
+        false
+        {appendFlags = [];}
+        {appendFlags.RUSTFLAGS = false;}
+        {appendFlags.RUSTFLAGS = ["-g" 42];}
+        {
+          BAD_BASE = 42;
+          appendFlags.BAD_BASE = "-x";
+        }
+      ];
+        pkgs.runCommand "check-mkCrossPackages-append-flags" {} "touch $out";
+
     # mkCrossPackageOutputs preserves the flat package set and adds the
     # build/host namespace consumed by Crossbow package registries.
     mkCrossPackageOutputs-contract = let
@@ -3300,6 +3408,9 @@ in
         };
       };
       nix = pkgs.writeShellScriptBin "nix" ''
+        set -eu
+        test "$*" = "path-info --all --sigs"
+        test "''${HARBOR_ATTIC_BUILT_PATHS:-}" = 1
         printf '%s\n' \
           '/nix/store/a-server	ultimate' \
           '/nix/store/b-server-deps	ultimate' \
@@ -3318,12 +3429,122 @@ in
     in
       pkgs.runCommand "check-mkAtticPush-built-paths" {} ''
         export ATTIC_TOKEN=token
+        unset HARBOR_ATTIC_BUILT_PATHS
         PUSHED=$PWD/default ${app.program}
         test "$(cat default)" = ${pkgs.hello}
         PUSHED=$PWD/built HARBOR_ATTIC_BUILT_PATHS=1 ${app.program}
         printf '%s\n' /nix/store/a-server /nix/store/b-server-deps /nix/store/f-source ${pkgs.hello} \
           | sort > expected
         diff expected built
+        touch $out
+      '';
+
+    mkAtticPush-roots-file = let
+      adapter = self.lib.mkAdapter {
+        attic = {
+          endpoint = "https://x.com";
+          cache = "c";
+        };
+      };
+      root = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-build";
+      other = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-other";
+      dependency = "/nix/store/cccccccccccccccccccccccccccccccc-dependency";
+      nix = pkgs.writeShellScriptBin "nix" ''
+        set -eu
+        test "$*" = "path-info -r ${root} ${other}"
+        printf '%s\n' ${root} ${other} ${dependency}
+      '';
+      attic-client = pkgs.writeShellScriptBin "attic" ''cat > "$PUSHED"'';
+      mkApp = args:
+        self.lib.mkAtticPush ({
+            pkgs = pkgs // {inherit attic-client nix;};
+            inherit adapter;
+          }
+          // args);
+      exact = mkApp {closures = false;};
+      closure = mkApp {};
+      combined = mkApp {
+        closures = false;
+        paths = [root pkgs.hello];
+      };
+    in
+      pkgs.runCommand "check-mkAtticPush-roots-file" {} ''
+        export ATTIC_TOKEN=token PUSHED=$PWD/pushed
+        export HARBOR_ATTIC_ROOTS_FILE=$PWD/roots HARBOR_ATTIC_MANIFEST=$PWD/manifest
+        unset HARBOR_ATTIC_BUILT_PATHS
+        printf '\r\n \t\n%s\r\n%s' ${root} ${other} > roots
+
+        ${exact.program}
+        printf '%s\n' ${root} ${other} > expected
+        diff expected pushed
+        diff expected manifest
+
+        ${closure.program}
+        printf '%s\n' ${root} ${other} ${dependency} > expected
+        diff expected pushed
+
+        ${combined.program}
+        printf '%s\n' ${root} ${other} ${pkgs.hello} | sort > expected
+        diff expected pushed
+
+        HARBOR_ATTIC_MANIFEST="$HARBOR_ATTIC_ROOTS_FILE" ${exact.program}
+        printf '%s\n' ${root} ${other} > expected
+        diff expected roots
+        diff expected pushed
+
+        reject() {
+          if ${exact.program} >log 2>&1; then
+            echo "publisher unexpectedly accepted invalid roots" >&2
+            exit 1
+          fi
+          grep -F "$1" log
+          diff expected pushed
+          test "$(cat manifest)" = keep
+        }
+        echo keep > manifest
+        HARBOR_ATTIC_ROOTS_FILE="$PWD/missing" reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE is not a readable file'
+        for empty in "" $' \t '; do
+          printf '%s' "$empty" > roots
+          reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE contains no store paths'
+        done
+        long_name="$(printf 'a%.0s' {1..212})"
+        for invalid in \
+          /tmp/not-store \
+          /nix/store/not-a-store-path \
+          /nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-badhash \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa- \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-. \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-.. \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-.-foo \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-..-foo \
+          "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-é" \
+          "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-$long_name" \
+          ${root}.drv \
+          '${root} space' \
+          ${root}/subpath \
+          /nix/store/. \
+          /nix/store/..; do
+          printf '%s\n' ${root} "$invalid" > roots
+          reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE contains an invalid store output path'
+        done
+        printf '%s\000%s\n' /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-buil d > roots
+        reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE contains NUL bytes'
+        if HARBOR_ATTIC_ROOTS_FILE="$HARBOR_ATTIC_MANIFEST" ${exact.program} >log 2>&1; then
+          echo "publisher unexpectedly accepted invalid aliased roots" >&2
+          exit 1
+        fi
+        test "$(cat manifest)" = keep
+        printf '%s\n' /nix/store/dddddddddddddddddddddddddddddddd-missing > aliased-roots
+        if HARBOR_ATTIC_ROOTS_FILE="$PWD/aliased-roots" HARBOR_ATTIC_MANIFEST="$PWD/aliased-roots" ${closure.program} >log 2>&1; then
+          echo "publisher unexpectedly succeeded when nix path-info failed" >&2
+          exit 1
+        fi
+        test "$(cat aliased-roots)" = /nix/store/dddddddddddddddddddddddddddddddd-missing
+        if HARBOR_ATTIC_ROOTS_FILE= ${exact.program} >log 2>&1; then
+          echo "publisher unexpectedly accepted no sources" >&2
+          exit 1
+        fi
+        grep -F 'ERROR: no store paths to push' log
         touch $out
       '';
 

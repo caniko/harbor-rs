@@ -64,9 +64,13 @@ For each target, args are merged as:
 1. `commonArgs` (must include `src`)
 2. the target's `pname` and cross env (`CARGO_BUILD_TARGET`, linker/CC vars,
    `PKG_CONFIG_ALLOW_CROSS`, …)
-3. `targetArgs.<target>` **last**, so consumers can inject project dependencies
+3. `targetArgs.<target>`, so consumers can inject project dependencies
    (`buildInputs`, `nativeBuildInputs`, `postInstall`, `cargoBuildExtraArgs`,
    `doCheck`, …) and override anything above.
+4. `targetArgs.<target>.appendFlags` appends to the resulting flag variables
+   without replacing their values. For example, `targetArgs.windows.appendFlags.CFLAGS_x86_64_pc_windows_gnu = "-O2";`
+   keeps Harbor's winpthreads include path. Each value may be a string or a
+   list of strings. String flags are joined with spaces; list flags stay lists.
 
 `toolchainArgs` is applied when constructing the non-native Rust toolchain. Use
 it to preserve a project's pinned channel/date or target list, for example

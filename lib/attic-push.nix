@@ -11,6 +11,9 @@
 #     paths = [ self.packages.${system}.default ];
 #   };
 #
+# HARBOR_ATTIC_ROOTS_FILE supplies exact store paths, one per line, alongside
+# or instead of paths/flake. It follows the same closures setting as paths.
+#
 # HARBOR_ATTIC_BUILT_PATHS=1 also pushes every non-derivation path the local
 # store realized itself (crane deps, toolchains, build tools). Only set it on
 # an ephemeral CI runner (simit's prebuild does): on a long-lived host it would
@@ -29,8 +32,6 @@ in
     "harbor-rs: mkAtticPush 'adapter' must be a harbor adapter (from mkAdapter)";
     assert pkgs.lib.assertMsg (builtins.isList paths)
     "harbor-rs: mkAtticPush 'paths' must be a list of derivations or store paths";
-    assert pkgs.lib.assertMsg (builtins.length paths > 0 || flake != null)
-    "harbor-rs: mkAtticPush requires non-empty 'paths' or a 'flake' reference";
     assert pkgs.lib.assertMsg (flake == null || builtins.isString flake)
     "harbor-rs: mkAtticPush 'flake' must be null or a string";
     assert pkgs.lib.assertMsg (builtins.isBool closures)
@@ -71,36 +72,75 @@ in
             } > "$attic_config"
             test "$(stat -c '%a' "$attic_config")" = 600
 
-            manifest="''${HARBOR_ATTIC_MANIFEST:-$tmp/paths}"
-            : > "$manifest"
+            is_valid_store_output_path() {
+              local LC_ALL=C
+              local path="$1"
+              [[ "$path" =~ ^/nix/store/[0-9a-df-np-sv-z]{32}-[0-9A-Za-z+._?=-]+$ ]] || return 1
+              [[ "$path" != *.drv ]] || return 1
+              local name="''${path#/nix/store/}"
+              name="''${name#*-}"
+              (( ''${#name} <= 211 )) || return 1
+              local first="''${name%%-*}"
+              [[ "$first" != "." && "$first" != ".." ]]
+            }
+
+            PATHS=(${pathsShell})
+            roots_file="''${HARBOR_ATTIC_ROOTS_FILE:-}"
+            if [[ -n "$roots_file" ]]; then
+              if [[ ! -f "$roots_file" || ! -r "$roots_file" ]]; then
+                printf 'ERROR: HARBOR_ATTIC_ROOTS_FILE is not a readable file: %s\n' "$roots_file" >&2
+                exit 1
+              fi
+              roots_snapshot="$tmp/roots"
+              cp -- "$roots_file" "$roots_snapshot"
+              if [[ "$(LC_ALL=C tr -d '\0' < "$roots_snapshot" | wc -c)" != "$(wc -c < "$roots_snapshot")" ]]; then
+                echo "ERROR: HARBOR_ATTIC_ROOTS_FILE contains NUL bytes." >&2
+                exit 1
+              fi
+              ROOT_PATHS=()
+              while IFS= read -r line || [[ -n "$line" ]]; do
+                line="''${line%$'\r'}"
+                if [[ "$line" =~ ^[[:space:]]*$ ]]; then
+                  continue
+                fi
+                if ! is_valid_store_output_path "$line"; then
+                  printf 'ERROR: HARBOR_ATTIC_ROOTS_FILE contains an invalid store output path: %q\n' "$line" >&2
+                  exit 1
+                fi
+                ROOT_PATHS+=("$line")
+              done < "$roots_snapshot"
+              if (( ''${#ROOT_PATHS[@]} == 0 )); then
+                echo "ERROR: HARBOR_ATTIC_ROOTS_FILE contains no store paths." >&2
+                exit 1
+              fi
+              PATHS+=("''${ROOT_PATHS[@]}")
+            fi
+
+            staged_manifest="$tmp/manifest"
+            : > "$staged_manifest"
           ''
-          + (
-            if pathStrings != []
-            then ''
-              PATHS=(${pathsShell})
-            ''
-            else ""
-          )
           + (
             if flake != null
             then ''
               echo "Archiving flake inputs..."
               nix flake archive --json --no-write-lock-file ${flakeShell} \
-                | jq -r '.. | objects | .path? // empty' >> "$manifest"
+                | jq -r '.. | objects | .path? // empty' >> "$staged_manifest"
             ''
             else ""
           )
           + (
-            if closures && pathStrings != []
+            if closures
             then ''
-              echo "Resolving closures..."
-              nix path-info -r "''${PATHS[@]}" >> "$manifest"
+              if (( ''${#PATHS[@]} > 0 )); then
+                echo "Resolving closures..."
+                nix path-info -r "''${PATHS[@]}" >> "$staged_manifest"
+              fi
             ''
-            else if pathStrings != []
-            then ''
-              printf '%s\n' "''${PATHS[@]}" >> "$manifest"
+            else ''
+              if (( ''${#PATHS[@]} > 0 )); then
+                printf '%s\n' "''${PATHS[@]}" >> "$staged_manifest"
+              fi
             ''
-            else ""
           )
           + ''
             if [[ "''${HARBOR_ATTIC_BUILT_PATHS:-}" == 1 ]]; then
@@ -109,10 +149,18 @@ in
               # republished; `--no-closure` below keeps it that way.
               echo "Adding locally built store paths..."
               nix path-info --all --sigs \
-                | awk '$2 == "ultimate" && $1 !~ /\.drv$/ { print $1 }' >> "$manifest"
+                | awk '$2 == "ultimate" && $1 !~ /\.drv$/ { print $1 }' >> "$staged_manifest"
             fi
-            sort -u -o "$manifest" "$manifest"
-            test -s "$manifest"
+            sort -u -o "$staged_manifest" "$staged_manifest"
+            if [[ ! -s "$staged_manifest" ]]; then
+              echo "ERROR: no store paths to push; configure paths/flake or set HARBOR_ATTIC_ROOTS_FILE." >&2
+              exit 1
+            fi
+            manifest="$staged_manifest"
+            if [[ -n "''${HARBOR_ATTIC_MANIFEST:-}" ]]; then
+              cp "$staged_manifest" "$HARBOR_ATTIC_MANIFEST"
+              manifest="$HARBOR_ATTIC_MANIFEST"
+            fi
             echo "Pushing to ${serverName}:${cache}..."
             # Attic answers transient 5xx under load; a push is idempotent, so
             # retry it a bounded number of times instead of failing the build.

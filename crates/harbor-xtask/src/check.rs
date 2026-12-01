@@ -1,7 +1,7 @@
 use anyhow::Result;
 
 use crate::{
-    CommandSpec, FormatMode, PipelinePlan, ProjectConfig, cargo_workspace_args, run_pipeline,
+    CommandSpec, FormatMode, PipelinePlan, ProjectConfig, cargo_workspace_args_with, run_pipeline,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,18 +251,6 @@ fn package_spec(cfg: &ProjectConfig, options: CargoCiOptions) -> CommandSpec {
         spec = spec.arg("--all-features");
     }
     spec
-}
-
-fn cargo_workspace_args_with(cfg: &ProjectConfig, all_features: bool, locked: bool) -> Vec<String> {
-    let mut args = cargo_workspace_args(cfg);
-    args.retain(|arg| arg != "--all-features" && arg != "--locked");
-    if all_features {
-        args.push(String::from("--all-features"));
-    }
-    if locked {
-        args.push(String::from("--locked"));
-    }
-    args
 }
 
 pub fn run_cargo_package(cfg: &ProjectConfig, package: &str, extra_args: &[String]) -> Result<()> {
