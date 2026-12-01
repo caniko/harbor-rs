@@ -1408,9 +1408,11 @@ in
       assert builtins.isAttrs c.windowsEnv;
       assert c.windowsEnv ? CC_x86_64_pc_windows_gnu;
       assert c.windowsEnv ? CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER;
+      assert c.windowsEnv.CFLAGS_x86_64_pc_windows_gnu == "-I${c.winpthreads}/include";
       assert c.windowsAarch64.env.CC_aarch64_pc_windows_gnullvm != "";
       assert c.windowsAarch64.env ? CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER;
       assert c.windowsAarch64.env ? RC_aarch64_pc_windows_gnullvm;
+      assert c.windowsAarch64.env.CFLAGS_aarch64_pc_windows_gnullvm == "-I${c.winpthreads}/include -fuse-ld=lld";
       # Binaries must not import libunwind.dll (not part of Windows).
       assert builtins.elem "-static-libgcc" c.windowsAarch64.cc.nixSupport.cc-cflags;
       assert !(builtins.elem "-lunwind" c.windowsAarch64.cc.nixSupport.cc-cflags);
@@ -2364,6 +2366,81 @@ in
     in
       assert out."fixture-x86_64-linux-musl".cargoArtifacts.args.cache.enable == false;
         pkgs.runCommand "check-mkCrossPackages-cache-opt-out-reaches-target-toolchains" {} "touch $out";
+
+    mkCrossPackages-append-flags = let
+      craneLib = {
+        buildDepsOnly = args: args;
+        buildPackage = args: args;
+      };
+      mkCrossPackages = import ./lib/cross-packages.nix {mkToolchain = _: {inherit craneLib;};};
+      cross =
+        (self.lib.mkCross {inherit pkgs system;})
+        // {
+          osxcrossRustHelpers = {
+            commonEnv.CFLAGS = "-isysroot /sdk";
+            mkCrossBuilder = {
+              craneLib,
+              target,
+            }:
+              pkgs.lib.mapAttrs (_: build: args: build (args // {CARGO_BUILD_TARGET = target;})) craneLib;
+          };
+        };
+      build = targets: targetArgs:
+        mkCrossPackages {
+          inherit pkgs craneLib cross targets targetArgs;
+          pname = "fixture";
+          commonArgs = {
+            src = ./templates/default;
+            RUSTFLAGS = "-C opt-level=2";
+            NIX_CFLAGS_COMPILE = ["-O2"];
+            CXXFLAGS = "";
+          };
+        };
+      targets = ["native" "aarch64-linux" "windows" "windows-aarch64" "x86_64-linux-musl" "aarch64-linux-musl" "darwin-x86_64" "darwin-aarch64"];
+      variants = build targets (pkgs.lib.genAttrs targets (_: {
+        appendFlags = {
+          RUSTFLAGS = "-C debuginfo=1";
+          NIX_CFLAGS_COMPILE = ["" "-g"];
+          CXXFLAGS = ["" "-O3"];
+          CFLAGS = "-Wextra";
+        };
+      }));
+      windows =
+        (build ["windows"] {
+          windows.appendFlags = {
+            CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-C debuginfo=1";
+            CFLAGS_x86_64_pc_windows_gnu = ["-O3" "" "-g"];
+          };
+        }).fixture-windows;
+      plain = (build ["windows"] {windows.CFLAGS_x86_64_pc_windows_gnu = "-O3";}).fixture-windows;
+      override =
+        (build ["native"] {
+          native = {
+            RUSTFLAGS = "-C opt-level=3";
+            appendFlags.RUSTFLAGS = "-g";
+          };
+        }).fixture;
+      valid = args:
+        !(args ? appendFlags)
+        && args.RUSTFLAGS == "-C opt-level=2 -C debuginfo=1"
+        && args.NIX_CFLAGS_COMPILE == ["-O2" "-g"]
+        && args.CXXFLAGS == "-O3";
+      validWindows = args:
+        !(args ? appendFlags)
+        && args.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS == "${cross.windowsEnv.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS} -C debuginfo=1"
+        && args.CFLAGS_x86_64_pc_windows_gnu == "${cross.windowsEnv.CFLAGS_x86_64_pc_windows_gnu} -O3 -g";
+      rejects = extra: !(builtins.tryEval (build ["native"] {native = extra;}).fixture).success;
+    in
+      assert builtins.all (args: valid args && valid args.cargoArtifacts) (builtins.attrValues variants);
+      assert validWindows windows && validWindows windows.cargoArtifacts;
+      assert plain.CFLAGS_x86_64_pc_windows_gnu == "-O3";
+      assert override.RUSTFLAGS == "-C opt-level=3 -g";
+      assert variants.fixture.CFLAGS == "-Wextra";
+      assert variants.fixture-darwin-x86_64.CFLAGS == "-isysroot /sdk -Wextra";
+      assert variants.fixture-darwin-aarch64.CFLAGS == "-isysroot /sdk -Wextra";
+      assert builtins.elem pkgs.llvmPackages.lld variants.fixture-windows-aarch64.depsBuildBuild;
+      assert builtins.all rejects [false {appendFlags = [];} {appendFlags.RUSTFLAGS = false;} {appendFlags.RUSTFLAGS = ["-g" 42];}];
+        pkgs.runCommand "check-mkCrossPackages-append-flags" {} "touch $out";
 
     # mkCrossPackageOutputs preserves the flat package set and adds the
     # build/host namespace consumed by Crossbow package registries.
