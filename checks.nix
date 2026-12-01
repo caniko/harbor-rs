@@ -3377,6 +3377,9 @@ in
         };
       };
       nix = pkgs.writeShellScriptBin "nix" ''
+        set -eu
+        test "$*" = "path-info --all --sigs"
+        test "''${HARBOR_ATTIC_BUILT_PATHS:-}" = 1
         printf '%s\n' \
           '/nix/store/a-server	ultimate' \
           '/nix/store/b-server-deps	ultimate' \
@@ -3395,12 +3398,116 @@ in
     in
       pkgs.runCommand "check-mkAtticPush-built-paths" {} ''
         export ATTIC_TOKEN=token
+        unset HARBOR_ATTIC_BUILT_PATHS
         PUSHED=$PWD/default ${app.program}
         test "$(cat default)" = ${pkgs.hello}
         PUSHED=$PWD/built HARBOR_ATTIC_BUILT_PATHS=1 ${app.program}
         printf '%s\n' /nix/store/a-server /nix/store/b-server-deps /nix/store/f-source ${pkgs.hello} \
           | sort > expected
         diff expected built
+        touch $out
+      '';
+
+    mkAtticPush-roots-file = let
+      adapter = self.lib.mkAdapter {
+        attic = {
+          endpoint = "https://x.com";
+          cache = "c";
+        };
+      };
+      root = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-build";
+      other = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-other";
+      dependency = "/nix/store/cccccccccccccccccccccccccccccccc-dependency";
+      nix = pkgs.writeShellScriptBin "nix" ''
+        set -eu
+        test "$*" = "path-info -r ${root} ${other}"
+        printf '%s\n' ${root} ${other} ${dependency}
+      '';
+      attic-client = pkgs.writeShellScriptBin "attic" ''cat > "$PUSHED"'';
+      mkApp = args:
+        self.lib.mkAtticPush ({
+            pkgs = pkgs // {inherit attic-client nix;};
+            inherit adapter;
+          }
+          // args);
+      exact = mkApp {closures = false;};
+      closure = mkApp {};
+      combined = mkApp {
+        closures = false;
+        paths = [root pkgs.hello];
+      };
+    in
+      pkgs.runCommand "check-mkAtticPush-roots-file" {} ''
+        export ATTIC_TOKEN=token PUSHED=$PWD/pushed
+        export HARBOR_ATTIC_ROOTS_FILE=$PWD/roots HARBOR_ATTIC_MANIFEST=$PWD/manifest
+        unset HARBOR_ATTIC_BUILT_PATHS
+        printf '\r\n \t\n%s\r\n%s' ${root} ${other} > roots
+
+        ${exact.program}
+        printf '%s\n' ${root} ${other} > expected
+        diff expected pushed
+        diff expected manifest
+
+        ${closure.program}
+        printf '%s\n' ${root} ${other} ${dependency} > expected
+        diff expected pushed
+
+        ${combined.program}
+        printf '%s\n' ${root} ${other} ${pkgs.hello} | sort > expected
+        diff expected pushed
+
+        HARBOR_ATTIC_MANIFEST="$HARBOR_ATTIC_ROOTS_FILE" ${exact.program}
+        printf '%s\n' ${root} ${other} > expected
+        diff expected roots
+        diff expected pushed
+
+        reject() {
+          if ${exact.program} >log 2>&1; then
+            echo "publisher unexpectedly accepted invalid roots" >&2
+            exit 1
+          fi
+          grep -F "$1" log
+          diff expected pushed
+          test "$(cat manifest)" = keep
+        }
+        echo keep > manifest
+        HARBOR_ATTIC_ROOTS_FILE="$PWD/missing" reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE is not a readable file'
+        for empty in "" $' \t '; do
+          printf '%s' "$empty" > roots
+          reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE contains no store paths'
+        done
+        long_name="$(printf 'a%.0s' {1..212})"
+        for invalid in \
+          /tmp/not-store \
+          /nix/store/not-a-store-path \
+          /nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-badhash \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa- \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-. \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-.. \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-.-foo \
+          /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-..-foo \
+          "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-é" \
+          "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-$long_name" \
+          ${root}.drv \
+          '${root} space' \
+          ${root}/subpath \
+          /nix/store/. \
+          /nix/store/..; do
+          printf '%s\n' ${root} "$invalid" > roots
+          reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE contains an invalid store output path'
+        done
+        printf '%s\000%s\n' /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-buil d > roots
+        reject 'ERROR: HARBOR_ATTIC_ROOTS_FILE contains NUL bytes'
+        if HARBOR_ATTIC_ROOTS_FILE="$HARBOR_ATTIC_MANIFEST" ${exact.program} >log 2>&1; then
+          echo "publisher unexpectedly accepted invalid aliased roots" >&2
+          exit 1
+        fi
+        test "$(cat manifest)" = keep
+        if HARBOR_ATTIC_ROOTS_FILE= ${exact.program} >log 2>&1; then
+          echo "publisher unexpectedly accepted no sources" >&2
+          exit 1
+        fi
+        grep -F 'ERROR: no store paths to push' log
         touch $out
       '';
 
