@@ -180,19 +180,20 @@ pub fn render_simit_findings_json(
             }
         }
         if step_findings.is_empty() {
-            let raw = if step.stderr.trim().is_empty() {
-                &step.stdout
-            } else {
-                &step.stderr
-            };
-            let excerpt = tail_str(raw, 2048);
-            let excerpt = if excerpt.is_empty() {
-                format!(
+            let stdout_trimmed = step.stdout.trim();
+            let stderr_trimmed = step.stderr.trim();
+            let excerpt = match (stdout_trimmed.is_empty(), stderr_trimmed.is_empty()) {
+                (true, true) => format!(
                     "step `{}` exited unsuccessfully with empty captured output",
                     step.label
-                )
-            } else {
-                excerpt
+                ),
+                (false, true) => tail_str(&step.stdout, 2048),
+                (true, false) => tail_str(&step.stderr, 2048),
+                (false, false) => format!(
+                    "[stdout]\n{}\n[stderr]\n{}",
+                    tail_str(&step.stdout, 1024),
+                    tail_str(&step.stderr, 1024)
+                ),
             };
             step_findings.push(FindingWire {
                 check_id: identity.check_id.clone(),

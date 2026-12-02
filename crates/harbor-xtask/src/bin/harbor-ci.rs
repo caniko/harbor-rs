@@ -100,6 +100,9 @@ fn main() -> Result<()> {
         if env::var_os("NEXTEST_TEST_THREADS").is_none() {
             plan = plan.env_all("NEXTEST_TEST_THREADS", &jobs_str);
         }
+        if env::var_os("RUST_TEST_THREADS").is_none() {
+            plan = plan.env_all("RUST_TEST_THREADS", &jobs_str);
+        }
     }
 
     // Write reports before failing: a failed run is when they matter most.
