@@ -33,9 +33,9 @@ pub struct CargoCiOptions {
     /// Pass `--no-fail-fast` to `cargo test` / `cargo nextest run` unless the
     /// caller already passed an explicit fail-fast flag.
     pub no_fail_fast: bool,
-    /// Pass `--message-format=json-render-diagnostics` to `cargo clippy` and
-    /// `cargo build` so structured `simit.ci-findings.v1` diagnostics can be
-    /// extracted without scraping plain text.
+    /// Pass `--message-format=json` to `cargo clippy`, `cargo build`, and
+    /// `cargo test` so structured `simit.ci-findings.v1` diagnostics can be
+    /// extracted directly from compiler JSON messages.
     pub json_diagnostics: bool,
 }
 
@@ -160,7 +160,7 @@ fn lint_spec_with(cfg: &ProjectConfig, options: CargoCiOptions) -> CommandSpec {
         ))
         .arg("--all-targets");
     if options.json_diagnostics {
-        spec = spec.arg("--message-format=json-render-diagnostics");
+        spec = spec.arg("--message-format=json");
     }
     spec.arg("--").arg("-D").arg("warnings")
 }
@@ -196,6 +196,9 @@ fn test_spec_with(
         options.all_features,
         options.locked,
     ));
+    if options.json_diagnostics && options.test_runner == TestRunner::Cargo {
+        spec = spec.arg("--message-format=json");
+    }
     let has_fail_fast_flag = extra_args
         .iter()
         .any(|arg| arg == "--fail-fast" || arg == "--no-fail-fast");
@@ -226,7 +229,7 @@ fn build_spec_with(cfg: &ProjectConfig, release: bool, options: CargoCiOptions) 
             options.locked,
         ));
     if options.json_diagnostics {
-        spec = spec.arg("--message-format=json-render-diagnostics");
+        spec = spec.arg("--message-format=json");
     }
     if release {
         spec = spec.arg("--release");

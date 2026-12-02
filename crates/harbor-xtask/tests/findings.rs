@@ -40,13 +40,13 @@ fn no_fail_fast_and_json_diagnostics_update_plan_args() {
     assert!(
         plan.steps()[1]
             .args
-            .contains(&"--message-format=json-render-diagnostics".to_owned())
+            .contains(&"--message-format=json".to_owned())
     );
     assert!(plan.steps()[2].args.contains(&"--no-fail-fast".to_owned()));
     assert!(
         plan.steps()[3]
             .args
-            .contains(&"--message-format=json-render-diagnostics".to_owned())
+            .contains(&"--message-format=json".to_owned())
     );
 
     // Explicit caller `--fail-fast` is respected.

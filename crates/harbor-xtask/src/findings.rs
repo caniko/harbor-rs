@@ -419,12 +419,23 @@ fn parse_rustfmt_diff_files(stdout: &str, stderr: &str) -> Vec<String> {
     let mut files = Vec::new();
     for line in stdout.lines().chain(stderr.lines()) {
         if let Some(rest) = line.strip_prefix("Diff in ") {
-            let path = rest
+            let trimmed = rest
                 .split(" at line ")
                 .next()
                 .unwrap_or(rest)
                 .trim_end_matches(':')
                 .trim();
+            // Newer rustfmt prints `Diff in /path/to/file.rs:12:` — strip trailing `:<line>`.
+            let path = match trimmed.rsplit_once(':') {
+                Some((head, tail))
+                    if !head.is_empty()
+                        && !tail.is_empty()
+                        && tail.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    head
+                }
+                _ => trimmed,
+            };
             if !path.is_empty() && !files.iter().any(|existing| existing == path) {
                 files.push(path.to_owned());
             }
