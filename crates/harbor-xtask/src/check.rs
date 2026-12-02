@@ -30,6 +30,13 @@ pub struct CargoCiOptions {
     pub audit: bool,
     pub deny: bool,
     pub package: bool,
+    /// Pass `--no-fail-fast` to `cargo test` / `cargo nextest run` unless the
+    /// caller already passed an explicit fail-fast flag.
+    pub no_fail_fast: bool,
+    /// Pass `--message-format=json-render-diagnostics` to `cargo clippy` and
+    /// `cargo build` so structured `simit.ci-findings.v1` diagnostics can be
+    /// extracted without scraping plain text.
+    pub json_diagnostics: bool,
 }
 
 impl Default for CargoCiOptions {
@@ -42,6 +49,8 @@ impl Default for CargoCiOptions {
             audit: false,
             deny: false,
             package: false,
+            no_fail_fast: false,
+            json_diagnostics: false,
         }
     }
 }
@@ -141,7 +150,7 @@ fn lint_spec(cfg: &ProjectConfig) -> CommandSpec {
 }
 
 fn lint_spec_with(cfg: &ProjectConfig, options: CargoCiOptions) -> CommandSpec {
-    CommandSpec::new("cargo clippy", "cargo")
+    let mut spec = CommandSpec::new("cargo clippy", "cargo")
         .cwd(&cfg.workspace_root)
         .arg("clippy")
         .args(cargo_workspace_args_with(
@@ -149,10 +158,11 @@ fn lint_spec_with(cfg: &ProjectConfig, options: CargoCiOptions) -> CommandSpec {
             options.all_features,
             options.locked,
         ))
-        .arg("--all-targets")
-        .arg("--")
-        .arg("-D")
-        .arg("warnings")
+        .arg("--all-targets");
+    if options.json_diagnostics {
+        spec = spec.arg("--message-format=json-render-diagnostics");
+    }
+    spec.arg("--").arg("-D").arg("warnings")
 }
 
 fn test_spec(cfg: &ProjectConfig, extra_args: &[String]) -> CommandSpec {
@@ -181,12 +191,18 @@ fn test_spec_with(
     if options.test_runner == TestRunner::Nextest {
         spec = spec.arg("run");
     }
-    spec.args(cargo_workspace_args_with(
+    spec = spec.args(cargo_workspace_args_with(
         cfg,
         options.all_features,
         options.locked,
-    ))
-    .args(extra_args.iter().cloned())
+    ));
+    let has_fail_fast_flag = extra_args
+        .iter()
+        .any(|arg| arg == "--fail-fast" || arg == "--no-fail-fast");
+    if options.no_fail_fast && !has_fail_fast_flag {
+        spec = spec.arg("--no-fail-fast");
+    }
+    spec.args(extra_args.iter().cloned())
 }
 
 fn build_spec(cfg: &ProjectConfig, release: bool) -> CommandSpec {
@@ -209,6 +225,9 @@ fn build_spec_with(cfg: &ProjectConfig, release: bool, options: CargoCiOptions) 
             options.all_features,
             options.locked,
         ));
+    if options.json_diagnostics {
+        spec = spec.arg("--message-format=json-render-diagnostics");
+    }
     if release {
         spec = spec.arg("--release");
     }

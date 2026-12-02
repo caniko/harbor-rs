@@ -9,6 +9,7 @@ mod ci;
 mod copr;
 mod coverage;
 mod docs;
+mod findings;
 mod nix;
 mod pipeline;
 mod release;
@@ -21,6 +22,9 @@ pub use ci::{HarborCiConfig, load_harbor_ci_config};
 pub use copr::{run_copr_srpm, run_copr_vendor, run_copr_vendor_check};
 pub use coverage::{run_coverage, run_coverage_with};
 pub use docs::run_docs_serve;
+pub use findings::{
+    FindingsIdentity, SIMIT_FINDINGS_SCHEMA, render_simit_findings_json, write_simit_findings,
+};
 pub use nix::{run_nix_build, run_nix_develop};
 pub use pipeline::{
     CommandResult, CommandSpec, PipelinePlan, PipelineReport, run_pipeline, run_step, write_report,
