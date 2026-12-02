@@ -84,24 +84,32 @@ fn main() -> Result<()> {
     }
 
     // Inherit outer orchestrator concurrency budget without multiplying parallelism.
-    let effective_jobs = jobs_override.or_else(|| {
+    let parse_positive_env = |key: &str| {
+        env::var(key)
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+    };
+    let build_jobs = jobs_override.or_else(|| {
         if env::var_os("CARGO_BUILD_JOBS").is_some() {
             None
         } else {
-            env::var("SIMIT_MAX_JOBS")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|&n| n >= 1)
+            parse_positive_env("SIMIT_MAX_JOBS")
         }
     });
-    if let Some(jobs) = effective_jobs {
-        let jobs_str = jobs.to_string();
-        plan = plan.env_all("CARGO_BUILD_JOBS", &jobs_str);
+    if let Some(jobs) = build_jobs {
+        plan = plan.env_all("CARGO_BUILD_JOBS", jobs.to_string());
+    }
+    let test_threads = jobs_override
+        .or_else(|| parse_positive_env("CARGO_BUILD_JOBS"))
+        .or_else(|| parse_positive_env("SIMIT_MAX_JOBS"));
+    if let Some(threads) = test_threads {
+        let threads_str = threads.to_string();
         if env::var_os("NEXTEST_TEST_THREADS").is_none() {
-            plan = plan.env_all("NEXTEST_TEST_THREADS", &jobs_str);
+            plan = plan.env_all("NEXTEST_TEST_THREADS", &threads_str);
         }
         if env::var_os("RUST_TEST_THREADS").is_none() {
-            plan = plan.env_all("RUST_TEST_THREADS", &jobs_str);
+            plan = plan.env_all("RUST_TEST_THREADS", &threads_str);
         }
     }
 

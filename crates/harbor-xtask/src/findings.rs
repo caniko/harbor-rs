@@ -212,7 +212,7 @@ pub fn render_simit_findings_json(
                 ),
                 raw_evidence: EvidenceWire {
                     excerpt,
-                    exit_code: Some(1),
+                    exit_code: None,
                 },
                 diagnosis: DiagnosisWire {
                     status: "unknown",
