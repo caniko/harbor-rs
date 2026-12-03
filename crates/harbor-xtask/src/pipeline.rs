@@ -110,6 +110,26 @@ impl PipelinePlan {
         self
     }
 
+    /// Enable or disable stdout/stderr capture on every registered step.
+    #[must_use]
+    pub fn capture_all(mut self, enabled: bool) -> Self {
+        for step in &mut self.steps {
+            step.capture = enabled;
+        }
+        self
+    }
+
+    /// Add an environment variable override to every registered step.
+    #[must_use]
+    pub fn env_all(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let value = value.into();
+        for step in &mut self.steps {
+            step.env_add.push((key.clone(), value.clone()));
+        }
+        self
+    }
+
     #[must_use]
     pub fn steps(&self) -> &[CommandSpec] {
         &self.steps

@@ -54,6 +54,8 @@ impl HarborCiConfig {
             audit: self.audit,
             deny: self.deny,
             package: self.package,
+            no_fail_fast: false,
+            json_diagnostics: false,
         }
     }
 }
