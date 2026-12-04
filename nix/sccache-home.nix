@@ -62,6 +62,12 @@
 
   serviceEnvironment = lib.mapAttrsToList (name: value: "${name}=${value}") serviceEnv;
 
+  daemonStop = pkgs.writeShellScript "sccache-user-daemon-stop" ''
+    # systemd also runs ExecStop after idle exit, with MAINPID unset.
+    [ -n "''${MAINPID:-}" ] && [ -S "$SCCACHE_SERVER_UDS" ] || exit 0
+    exec ${pkgs.coreutils}/bin/env -u SCCACHE_START_SERVER ${cfg.package}/bin/sccache --stop-server
+  '';
+
   daemonLauncher = pkgs.writeShellScript "sccache-user-daemon-launcher" ''
     set -eu
 
@@ -377,7 +383,7 @@ in {
           ];
           ExecStart = daemonLauncher;
           ExecStartPost = "${sccacheService.waitForSocket} %t/${sccacheDefault.userSocketRel} ${toString sccacheDefault.startupTimeout}";
-          ExecStop = "${pkgs.coreutils}/bin/env -u SCCACHE_START_SERVER ${cfg.package}/bin/sccache --stop-server";
+          ExecStop = daemonStop;
           KillMode = "control-group";
         }
         // lib.optionalAttrs (cfg.environmentFile != null) {
