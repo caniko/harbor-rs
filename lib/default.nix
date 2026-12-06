@@ -34,6 +34,7 @@
   mkToolchain = import ./toolchain.nix {
     inherit crane mkBuildCachePolicy mkCargoConfig mkCargoHomeHook rustOverlay;
   };
+  mkRustLsp = import ./lsp.nix {inherit mkToolchain rustOverlay;};
   hardeningProfiles = import ./hardening-profiles.nix;
   mkSccacheLib = import ./sccache.nix {};
   packageTests =
@@ -61,7 +62,7 @@
     (import ./release-artifacts.nix {inherit (args) pkgs;}).mkReleaseBundle
     (builtins.removeAttrs args ["pkgs"]);
 in {
-  inherit mkBuildCachePolicy mkToolchain hardeningProfiles packageTests templateTests devShellTests mkCargoConfig;
+  inherit mkBuildCachePolicy mkToolchain mkRustLsp hardeningProfiles packageTests templateTests devShellTests mkCargoConfig;
   buildContract = import ./build-contract.nix {};
   inherit timezone;
   opencode =
