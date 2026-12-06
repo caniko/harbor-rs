@@ -115,4 +115,119 @@
       cmp ${zipArchive}/fixture.zip ${namedZoneZip}/fixture.zip
       touch "$out"
     '';
+
+  release-archive-directories = let
+    mkPackage = id:
+      pkgs.runCommand "archive-directory-fixture-${id}" {} ''
+        umask 077
+        mkdir -p "$out/tree/nested/empty"
+        printf '#!/bin/sh\nexit 0\n' > "$out/tree/nested/start"
+        chmod 0700 "$out/tree/nested/start"
+        printf 'data\n' > "$out/tree/nested/file with spaces"
+        printf 'note\n' > "$out/tree/nested/note"
+        ln -s 'nested/file with spaces' "$out/tree/link"
+        ln -s missing "$out/tree/dangling"
+        cp "$out/tree/nested/start" "$out/launcher"
+      '';
+    first = mkPackage "first";
+    second = mkPackage "second";
+    mkArchive = package: format: archiveTimezone: args:
+      self.lib.mkReleaseArchive ({
+          inherit pkgs package format archiveTimezone;
+          pname = "fixture";
+          version = "0.1.0";
+          name = "fixture.${format}";
+        }
+        // args);
+    directoryOnly = {directories = ["tree"];};
+    combined = source: {
+      entries."bin/launcher" = "launcher";
+      directories = [
+        "tree"
+        {
+          source = "tree";
+          destination = "overrides";
+          fileMode = "0640";
+          dirMode = "0750";
+          preserveExecutable = false;
+          executablePaths = ["nested/file with spaces"];
+        }
+        {
+          inherit source;
+          destination = "standalone";
+        }
+      ];
+    };
+    tarArchive = mkArchive first "tar.gz" "Europe/Istanbul" directoryOnly;
+    secondTar = mkArchive second "tar.gz" "UTC" directoryOnly;
+    zipArchive = mkArchive first "zip" "Europe/Istanbul" (combined first);
+    secondZip = mkArchive second "zip" "UTC" (combined second);
+    invalid =
+      [
+        {}
+        {directories = ["../tree"];}
+        {directories = ["tree" "tree"];}
+        {directories = ["tree" "tree/nested"];}
+        (directoryOnly // {entries."tree/nested/start" = "launcher";})
+        (directoryOnly // {entries.tree = "launcher";})
+        (directoryOnly
+          // {
+            validation = "static-elf";
+            system = "x86_64-linux";
+          })
+        {
+          directories = [
+            {
+              source = "tree";
+              destination = "tree";
+              executablePaths = ["../launcher"];
+            }
+          ];
+        }
+      ]
+      ++ map (destination: {
+        directories = [
+          {
+            source = "tree";
+            inherit destination;
+          }
+        ];
+      }) ["" "/tree" "tree/../other" "tree//nested"];
+  in
+    assert builtins.all (args: !(builtins.tryEval (mkArchive first "tar.gz" "UTC" args)).success) invalid;
+    assert tarArchive.rsHarborReleaseBinaries == [];
+    assert zipArchive.rsHarborReleaseBinaries == ["bin/launcher"];
+      pkgs.runCommand "check-release-archive-directories" {
+        nativeBuildInputs = [pkgs.coreutils pkgs.gnutar pkgs.gzip pkgs.unzip];
+      } ''
+        set -euo pipefail
+        export TZ=UTC
+        umask 022
+        cmp ${tarArchive}/fixture.tar.gz ${secondTar}/fixture.tar.gz
+        cmp ${zipArchive}/fixture.zip ${secondZip}/fixture.zip
+        mkdir tar-stage zip-stage
+        tar -xzf ${tarArchive}/fixture.tar.gz -C tar-stage
+        unzip -q ${zipArchive}/fixture.zip -d zip-stage
+
+        for stage in tar-stage zip-stage; do
+          test "$(stat -c %a "$stage/tree")" = 755
+          test "$(stat -c %a "$stage/tree/nested/empty")" = 755
+          test "$(stat -c %a "$stage/tree/nested/start")" = 755
+          test "$(stat -c %a "$stage/tree/nested/file with spaces")" = 644
+          test "$(cat "$stage/tree/link")" = data
+          test "$(readlink "$stage/tree/link")" = 'nested/file with spaces'
+          test "$(readlink "$stage/tree/dangling")" = missing
+        done
+        test "$(stat -c %Y tar-stage/tree/nested)" = 0
+        test "$(stat -c %Y tar-stage/tree/nested/start)" = 0
+        test "$(stat -c %Y tar-stage/tree/link)" = 0
+        test "$(stat -c %Y zip-stage/tree/nested/start)" = 315532800
+        test "$(stat -c %a zip-stage/bin/launcher)" = 755
+        test "$(stat -c %a zip-stage/overrides/nested)" = 750
+        test "$(stat -c %a zip-stage/overrides/nested/start)" = 640
+        test "$(cat zip-stage/standalone/tree/nested/note)" = note
+        test "$(stat -c %a zip-stage/overrides/nested/note)" = 640
+        test "$(stat -c %a "zip-stage/overrides/nested/file with spaces")" = 755
+        touch "$out"
+      '';
 }

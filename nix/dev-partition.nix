@@ -73,9 +73,6 @@ in {
         # superproject, this repository's own standalone.
         rootLock = builtins.fromJSON (builtins.readFile ((inputs.harborRoot or self).outPath + "/flake.lock"));
       })
-      // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (import ../checks/release-archives.nix {
-        inherit pkgs self system;
-      })
       // (import ./checks-dev-sandbox.nix {
         inherit pkgs;
         harborRsCli = rsHarborCli;

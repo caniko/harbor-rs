@@ -36,6 +36,12 @@ in
     inherit pkgs;
     harborLib = self.lib;
   }))
+  // pkgs.lib.optionalAttrs isLinux (import ./checks/release-archives.nix {
+    inherit pkgs self system;
+  })
+  // pkgs.lib.optionalAttrs isLinux (import ./checks/tauri.nix {
+    inherit pkgs self;
+  })
   // {
     mk-cache-pin = import ./nix/checks/cache-pin.nix {
       inherit pkgs nix-cache-pin;
@@ -1395,6 +1401,7 @@ in
       assert c ? mingwCC;
       assert c ? mingwBinutils;
       assert c ? winpthreads;
+      assert c ? mingwOpenssl;
       assert !(builtins.any (patch: baseNameOf patch == "fix-mingw-linking.patch") c.mingwOpenssl.patches);
       assert c ? windowsEnv;
       assert c ? windowsAarch64;

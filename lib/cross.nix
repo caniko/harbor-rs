@@ -171,30 +171,12 @@ else let
   # exposes it as `.outputHash`). Without it we fall back to the legacy
   # context-free string, which is correct only outside the sandbox / on a build
   # host where the SDK already lives on disk.
-  mkPinnedSdkFod = storePath: outputHash: let
-    fod = derivation {
-      inherit system;
-      name = "macosx-sdk-${osxSdkVersion}";
-      builder = "/bin/sh";
-      args = [
-        "-c"
-        "echo 'harbor-rs.mkCross: macOS SDK ${toString storePath} is not in the store and no sdkArchive was provided. Add the harbor-macos-sdk Attic cache as a (daemon) substituter so it can be fetched, or pass sdkArchive to mkCross.' >&2; exit 1"
-      ];
-      outputHashMode = "recursive";
-      outputHashAlgo = "sha256";
-      inherit outputHash;
+  mkPinnedSdkFod = storePath: outputHash:
+    import ./macos-sdk-pin.nix {
+      inherit system storePath outputHash;
+      sdkVersion = osxSdkVersion;
+      context = "mkCross";
     };
-  in
-    if fod.outPath != toString storePath
-    then
-      throw ''
-        harbor-rs.mkCross: reconstructed macOS SDK FOD resolves to
-          ${fod.outPath}
-        but macosSdkStorePath is
-          ${toString storePath}
-        Ensure macosSdkOutputHash and osxSdkVersion match the
-        harbor-macos-sdk-pin revision you locked.''
-    else fod;
 
   mkStorePathSdkRef = storePath: let
     path = toString storePath;

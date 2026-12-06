@@ -72,6 +72,7 @@ in {
   hooks = import ./hooks.nix {inherit harbor-meta;};
 
   mkRustNativeBuildInputs = import ./rust-native-build-inputs.nix;
+  inherit (import ./tauri.nix) mkTauriNativeLibraries mkTauriPackage;
   inherit mkCross;
   inherit mkCrossPackages;
   mkCrossPackageOutputs = import ./cross-package-outputs.nix {

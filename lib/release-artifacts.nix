@@ -82,7 +82,8 @@
     version,
     name,
     package,
-    entries,
+    entries ? {},
+    directories ? [],
     format ? "tar.gz",
     kind ? "binary",
     system ? null,
@@ -98,6 +99,71 @@
     };
     packageValue = require "archive package" package;
     entryNames = builtins.attrNames entries;
+    directorySpecs = map (directory: let
+      spec =
+        if builtins.isString directory
+        then {source = directory;}
+        else directory;
+      source = spec.source;
+      relativeSource = builtins.isString source;
+    in
+      assert lib.assertMsg (!relativeSource || common.validRelativePath source) "harbor-rs: invalid release directory source '${source}'";
+        spec
+        // {
+          destination =
+            spec.destination or (
+              if relativeSource
+              then source
+              else baseNameOf (toString source)
+            );
+          source =
+            if relativeSource
+            then "${packageValue}/${source}"
+            else source;
+        })
+    directories;
+    directoryNames = map (spec: spec.destination) directorySpecs;
+    validMode = mode: builtins.isString mode && builtins.match "0[0-7][0-7][0-7]" mode != null;
+    directorySources = lib.concatMapStringsSep "\n" ({
+      source,
+      destination,
+      fileMode ? "0644",
+      dirMode ? "0755",
+      executablePaths ? [],
+      preserveExecutable ? true,
+    }:
+      assert lib.assertMsg (common.validRelativePath destination) "harbor-rs: invalid release directory destination '${destination}'";
+      assert lib.assertMsg (lib.count (common.pathsOverlap destination) (entryNames ++ directoryNames) == 1) "harbor-rs: release directory '${destination}' overlaps another destination";
+      assert lib.assertMsg (validMode fileMode && validMode dirMode) "harbor-rs: release directory '${destination}' has an invalid mode";
+      assert lib.assertMsg (lib.all common.validRelativePath executablePaths) "harbor-rs: invalid executable path in release directory '${destination}'"; ''
+        directory="$stage"/${escapeShellArg destination}
+        mkdir -p -- "$directory"
+        cp -R -P --preserve=mode --no-preserve=ownership,timestamps -- ${escapeShellArg "${source}/."} "$directory"
+        ${
+          if preserveExecutable
+          then ''
+            find "$directory" -type f \( \
+              -perm /111 -exec chmod 0755 -- {} + -o \
+              ! -perm /111 -exec chmod ${escapeShellArg fileMode} -- {} + \
+            \)
+          ''
+          else ''
+            find "$directory" -type f -exec chmod ${escapeShellArg fileMode} -- {} +
+          ''
+        }
+        ${optionalString (executablePaths != []) ''
+          for executable in ${lib.escapeShellArgs executablePaths}; do
+            target="$directory/$executable"
+            if ! test -f "$target" || ! test "$(realpath --relative-to="$directory" -- "$target")" = "$executable"; then
+              printf 'release directory executable is not a regular file: %s\n' "$target" >&2
+              exit 1
+            fi
+            chmod 0755 -- "$target"
+          done
+        ''}
+        find "$directory" -type d -exec chmod ${escapeShellArg dirMode} -- {} +
+      '')
+    directorySpecs;
     executableEntry = name: let
       entry = entries.${name};
     in
@@ -133,7 +199,8 @@
     validationScript =
       if validation == "static-elf"
       then
-        assert lib.assertMsg (system != null) "harbor-rs: static-elf artifacts require system"; ''
+        assert lib.assertMsg (system != null) "harbor-rs: static-elf artifacts require system";
+        assert lib.assertMsg (entryNames != []) "harbor-rs: static-elf validation requires declared entries"; ''
           for binary in ${entryArgs}; do
             ${staticElfValidation {
             readelf = "readelf";
@@ -148,27 +215,33 @@
       if format == "tar.gz"
       then ''tar ${deterministicTarFlags} --mtime='@0' -czf "$out/${archiveName}" -C "$stage" .''
       else if format == "zip"
-      then ''cd "$stage" && find . -type f -print | LC_ALL=C sort | zip -X -q "$out/${archiveName}" -@''
+      then
+        if directories == []
+        then ''cd "$stage" && find . -type f -print | LC_ALL=C sort | zip -X -q "$out/${archiveName}" -@''
+        else ''cd "$stage" && find . -mindepth 1 -print0 | LC_ALL=C sort -z | xargs -0 zip -X -y -q "$out/${archiveName}"''
       else throw "harbor-rs: unsupported release archive format '${format}'";
   in
-    pkgs.runCommand "${pname}-${version}-${archiveName}-release-artifact" ((artifactPassthru meta (lib.filter executableEntry entryNames))
-      // timezoneEnv.env
-      // {
-        nativeBuildInputs = [pkgs.binutils pkgs.coreutils pkgs.findutils pkgs.gnugrep pkgs.gnutar pkgs.gzip pkgs.zip];
-      }) ''
-      set -euo pipefail
-      stage="$TMPDIR/stage"
-      ${timezoneEnv.validationScript}
-      umask 022
-      mkdir -p "$stage"
-      ${entrySources}
-      ${validationScript}
-      # ZIP cannot represent the Unix epoch; normalize all formats to its
-      # minimum timestamp before archiving. Tar still uses --mtime=@0.
-      find "$stage" -exec touch -h -t 198001010000.00 {} +
-      mkdir -p "$out"
-      ${archiveCommand}
-    '';
+    assert lib.assertMsg (entryNames != [] || directories != []) "harbor-rs: release archive requires entries or directories";
+    assert builtins.seq entrySources (builtins.seq directorySources (builtins.seq validationScript true));
+      pkgs.runCommand "${pname}-${version}-${archiveName}-release-artifact" ((artifactPassthru meta (lib.filter executableEntry entryNames))
+        // timezoneEnv.env
+        // {
+          nativeBuildInputs = [pkgs.binutils pkgs.coreutils pkgs.findutils pkgs.gnugrep pkgs.gnutar pkgs.gzip pkgs.zip];
+        }) ''
+        set -euo pipefail
+        stage="$TMPDIR/stage"
+        ${timezoneEnv.validationScript}
+        umask 022
+        mkdir -p "$stage"
+        ${entrySources}
+        ${directorySources}
+        ${validationScript}
+        # ZIP cannot represent the Unix epoch; normalize all formats to its
+        # minimum timestamp before archiving. Tar still uses --mtime=@0.
+        find "$stage" -exec touch -h -t 198001010000.00 {} +
+        mkdir -p "$out"
+        ${archiveCommand}
+      '';
 
   mkReleaseBundle = {
     pname,
