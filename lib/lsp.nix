@@ -37,8 +37,7 @@
     } ''
       mkdir -p "$out/bin"
       makeWrapper "${resolved.rustToolchain}/bin/rust-analyzer" "$out/bin/rust-analyzer" \
-        --suffix PATH : "${resolved.rustToolchain}/bin" \
-        --set-default RUST_SRC_PATH "${resolved.rustToolchain}/lib/rustlib/src/rust/library"
+        --suffix PATH : "${resolved.rustToolchain}/bin"
     '';
 in {
   rust-analyzer = rustAnalyzer;
