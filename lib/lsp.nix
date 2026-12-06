@@ -12,7 +12,7 @@
   toolchainProfile ? "nightly",
   cratesLsp ? pkgs.crates-lsp,
 }: let
-  isCross = pkgs.stdenv.hostPlatform.system != pkgs.stdenv.buildPlatform.system;
+  isCross = !(pkgs.lib.systems.equals pkgs.stdenv.hostPlatform pkgs.stdenv.buildPlatform);
   hostRustBin =
     if isCross && rustOverlay != null
     then rustOverlay.lib.mkRustBin {} pkgs
