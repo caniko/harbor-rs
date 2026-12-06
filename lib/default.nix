@@ -34,7 +34,7 @@
   mkToolchain = import ./toolchain.nix {
     inherit crane mkBuildCachePolicy mkCargoConfig mkCargoHomeHook rustOverlay;
   };
-  mkRustLsp = import ./lsp.nix {inherit mkToolchain;};
+  mkRustLsp = import ./lsp.nix {inherit mkToolchain rustOverlay;};
   hardeningProfiles = import ./hardening-profiles.nix;
   mkSccacheLib = import ./sccache.nix {};
   packageTests =
