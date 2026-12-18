@@ -19,7 +19,7 @@
       inputs.nixpkgs.follows = "nixpkgs-dev";
     };
     nix-opencode-lsp = {
-      url = "git+https://github.com/caniko/nix-opencode-lsp.git?ref=trunk";
+      url = "github:caniko/nix-opencode-lsp/trunk";
       inputs.nixpkgs.follows = "nixpkgs-dev";
     };
     # Only the mkCachePin check reads it; consumers pass their own source.

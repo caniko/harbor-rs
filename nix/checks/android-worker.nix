@@ -2,11 +2,24 @@
   nixpkgs,
   self,
   system,
+  hasHarborAndroid ? true,
 }: let
+  androidWorkerModule =
+    if hasHarborAndroid
+    then self.nixosModules.androidWorker
+    else
+      self.lib.mkAndroidWorkerModule {
+        mkAndroidSdk = {pkgs, ...}: {
+          androidsdk = pkgs.runCommand "fake-android-sdk" {} ''
+            mkdir -p "$out/libexec/android-sdk/platform-tools" "$out/libexec/android-sdk/emulator" "$out/libexec/android-sdk/cmdline-tools/latest/bin"
+            touch "$out/libexec/android-sdk/platform-tools/adb" "$out/libexec/android-sdk/emulator/emulator" "$out/libexec/android-sdk/cmdline-tools/latest/bin/avdmanager"
+          '';
+        };
+      };
   worker = nixpkgs.lib.nixosSystem {
     inherit system;
     modules = [
-      self.nixosModules.androidWorker
+      androidWorkerModule
       ({...}: {
         system.stateVersion = "26.05";
         boot.isContainer = true;

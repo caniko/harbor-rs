@@ -92,7 +92,10 @@ in {
         };
       }
       // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-        android-worker = import ./checks/android-worker.nix {inherit nixpkgs self system;};
+        android-worker = import ./checks/android-worker.nix {
+          inherit nixpkgs self system;
+          hasHarborAndroid = inputs ? harbor-android;
+        };
       };
   };
 }

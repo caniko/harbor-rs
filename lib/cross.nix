@@ -1,12 +1,22 @@
-# mkCross :: { pkgs, system, macosSdkStorePath?, sdkArchive?, macosSdk?, macosSdkOutputHash?, macosSdkEnvPath?, enableImpureMacosSdkEnv?, enableOsxcross?, osxSdkVersion? }
+# mkCross :: { pkgs, system, osxcross?, harbor-android?, enableAndroid?, macosSdkStorePath?, sdkArchive?, macosSdk?, macosSdkOutputHash?, macosSdkEnvPath?, enableImpureMacosSdkEnv?, enableOsxcross?, osxSdkVersion? }
 #         -> { mingwCC, mingwBinutils, winpthreads, mingwOpenssl, windowsEnv, windowsAarch64,
-#              linuxAarch64, macosSdk, osxcrossToolchain, osxcrossRustHelpers }
+#              linuxAarch64, macosSdk, osxcrossToolchain, osxcrossRustHelpers, androidLib }
 #
 # Build cross-compilation toolchains (MinGW for Windows x86_64, llvm-mingw UCRT
-# for Windows aarch64, aarch64 Linux GNU, osxcross for macOS).
-{osxcross}: {
+# for Windows aarch64, aarch64 Linux GNU, opt-in osxcross for macOS, opt-in
+# harbor-android for Android).
+{
+  osxcross ? null,
+  harbor-android ? null,
+}: let
+  defaultOsxcross = osxcross;
+  defaultHarborAndroid = harbor-android;
+in {
   pkgs,
   system,
+  osxcross ? defaultOsxcross,
+  harbor-android ? defaultHarborAndroid,
+  enableAndroid ? false,
   macosSdkStorePath ? null,
   sdkArchive ? null,
   macosSdk ? null,
@@ -264,16 +274,28 @@ else let
         Got: ${path}
       '';
 
+  requireOsxcross =
+    if osxcross != null
+    then osxcross
+    else
+      throw ''
+        harbor-rs.lib.mkCross: osxcross is now opt-in and no longer a mandatory root input of harbor-rs.
+        Add `github:caniko/harbor-rs?dir=cross-macos` to your flake inputs and use `harbor-rs-cross-macos.lib.mkCross`
+        (or pass `osxcross` explicitly to `harbor-rs.lib.mkCross`).
+      '';
+
   effectiveMacosSdk =
     if !enableOsxcross || !supportsOsxcross
     then null
+    else if osxcross == null
+    then requireOsxcross
     else if macosSdk != null
     then macosSdk
     else if macosSdkStorePath != null
     then mkStorePathSdkRef macosSdkStorePath
     else if sdkArchive != null
     then
-      osxcross.lib.${system}.mkMacosSdk {
+      requireOsxcross.lib.${system}.mkMacosSdk {
         inherit sdkArchive;
         sdkVersion = osxSdkVersion;
         outputHash = macosSdkOutputHash;
@@ -292,14 +314,25 @@ else let
 
   osxcrossToolchain =
     if enableOsxcross && supportsOsxcross
-    then osxcross.lib.${system}.mkOsxcross osxcrossArgs
+    then requireOsxcross.lib.${system}.mkOsxcross osxcrossArgs
     else null;
 
   osxcrossRustHelpers =
     if osxcrossToolchain != null
-    then osxcross.lib.${system}.mkRustHelpers osxcrossToolchain
+    then requireOsxcross.lib.${system}.mkRustHelpers osxcrossToolchain
     else null;
 
+  androidLib =
+    if !enableAndroid
+    then null
+    else if harbor-android != null
+    then harbor-android.lib or harbor-android
+    else
+      throw ''
+        harbor-rs.lib.mkCross: harbor-android is now opt-in and no longer a mandatory root input of harbor-rs.
+        Add `github:caniko/harbor-rs?dir=android` (or `github:caniko/harbor-android`) to your flake inputs and pass
+        `harbor-android` to `harbor-rs.lib.mkCross` (or use `harbor-rs-android.lib.mkCross`).
+      '';
   # Pre-built attrset of Windows cross-compilation env vars.
   # Consumers can merge this into mkShell when needed, without
   # polluting every dev shell unconditionally.
@@ -316,5 +349,5 @@ in {
   inherit linuxAarch64 windowsAarch64;
   macosSdk = effectiveMacosSdk;
   inherit osxcrossToolchain osxcrossRustHelpers;
-  inherit windowsEnv;
+  inherit windowsEnv androidLib;
 }

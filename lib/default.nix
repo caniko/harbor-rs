@@ -1,6 +1,6 @@
 {
   crane,
-  osxcross,
+  osxcross ? null,
   rustOverlay ? null,
   harbor-meta ? null,
   nixBundle ? null,
@@ -50,7 +50,7 @@
     then harbor-meta.devShellTests
     else throw "harbor-rs: dev-shell-test helpers require the harbor-meta flake input";
   dioxusLib = import ./dioxus.nix {inherit packageTests;};
-  mkCross = import ./cross.nix {inherit osxcross;};
+  mkCross = import ./cross.nix {inherit osxcross harbor-android;};
   mkCrossPackages = import ./cross-packages.nix {inherit mkToolchain;};
   mkReleaseArchive = args:
     (import ./release-artifacts.nix {
@@ -99,7 +99,12 @@ in {
         args.bundlers or (
           if nixBundle != null
           then builtins.mapAttrs (_: value: value.nix-bundle) nixBundle.bundlers
-          else throw "harbor-rs: mkPortableBinaryRelease requires nixBundle or bundlers"
+          else
+            throw ''
+              harbor-rs.lib.mkPortableBinaryRelease: nix-bundle is now opt-in and no longer a mandatory root input of harbor-rs.
+              Add `github:caniko/harbor-rs?dir=bundle` to your flake inputs and pass `bundlers = harbor-rs-bundle.lib.bundlers;`
+              (or use `harbor-rs-bundle.lib.mkPortableBinaryRelease`), or pass a per-artifact `bundler`.
+            ''
         );
     }).mkPortableBinaryRelease
     (builtins.removeAttrs args ["pkgs" "bundlers"]);
@@ -150,11 +155,16 @@ in {
 
   fetchMavenCache = import ./fetch-maven-cache.nix;
   mkAtticPush = import ./attic-push.nix;
+  mkAndroidWorkerModule = import ../nix/android-worker-module.nix;
   inherit
     (
       if harbor-android != null
       then harbor-android
-      else throw "harbor-rs: Android helpers require the harbor-android flake input"
+      else
+        throw ''
+          harbor-rs.lib: Android helpers are now opt-in and harbor-android is no longer a mandatory root input of harbor-rs.
+          Add `github:caniko/harbor-rs?dir=android` (or `github:caniko/harbor-android`) to your flake inputs.
+        ''
     )
     findLocalMavenCache
     mkAndroidApk
@@ -167,11 +177,18 @@ in {
     timeZone ? null,
     ...
   }:
-    timezone.withShell ({
-        inherit pkgs;
-        shell = harbor-android.mkAndroidDevShell (builtins.removeAttrs args ["timeZone"]);
-      }
-      // pkgs.lib.optionalAttrs (timeZone != null) {inherit timeZone;});
+    if harbor-android == null
+    then
+      throw ''
+        harbor-rs.lib.mkAndroidDevShell: Android helpers are now opt-in and harbor-android is no longer a mandatory root input of harbor-rs.
+        Add `github:caniko/harbor-rs?dir=android` (or `github:caniko/harbor-android`) to your flake inputs.
+      ''
+    else
+      timezone.withShell ({
+          inherit pkgs;
+          shell = harbor-android.mkAndroidDevShell (builtins.removeAttrs args ["timeZone"]);
+        }
+        // pkgs.lib.optionalAttrs (timeZone != null) {inherit timeZone;});
   mkAppImage = import ./appimage.nix {inherit packageTests;};
   mkPackageArtifactBuilder = import ./package-artifact-builder.nix {inherit packageTests;};
   mkChocoPackage = import ./choco-package.nix {inherit packageTests;};
