@@ -80,18 +80,18 @@
         ]
       },
       "locked": {
-        "lastModified": 1788975598,
-        "narHash": "sha256-e2uYv4RDL+/XSCE1Qi04iFJUY/LrKvYpOWSR+zz3SSU=",
-        "ref": "trunk",
-        "rev": "b158ee4c3cc9c0d6ca7ab2216906b51990699c8a",
-        "revCount": 9,
-        "type": "git",
-        "url": "https://github.com/caniko/nix-opencode-lsp.git"
+        "lastModified": 1794992589,
+        "narHash": "sha256-4vE4abJpio3Onnhsxp6pphGjLu/RBWxzEhpsUl4iVeI=",
+        "owner": "caniko",
+        "repo": "nix-opencode-lsp",
+        "rev": "ad46c19b7432a5ef85e97d1b094da462ac17cd39",
+        "type": "github"
       },
       "original": {
+        "owner": "caniko",
         "ref": "trunk",
-        "type": "git",
-        "url": "https://github.com/caniko/nix-opencode-lsp.git"
+        "repo": "nix-opencode-lsp",
+        "type": "github"
       }
     },
     "nixpkgs-dev": {

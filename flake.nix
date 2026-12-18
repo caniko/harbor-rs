@@ -13,24 +13,8 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    osxcross = {
-      url = "github:caniko/osxcross/flake";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
     harbor-meta = {
-      url = "git+https://github.com/caniko/harbor-meta.git?ref=trunk";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    harbor-android = {
-      url = "github:caniko/harbor-android/trunk";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.harbor-meta.follows = "harbor-meta";
-    };
-
-    nix-bundle = {
-      url = "github:nix-community/nix-bundle";
+      url = "github:caniko/harbor-meta/trunk";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -41,12 +25,17 @@
     nixpkgs,
     crane,
     rust-overlay,
-    osxcross,
     harbor-meta,
-    harbor-android,
-    nix-bundle,
     ...
   }: let
+    # Opt-in cross-compilation/bundling inputs live in dedicated sub-flakes
+    # (./cross-macos, ./android, ./bundle) so Linux Rust consumers never lock
+    # osxcross, harbor-android, or nix-bundle. The harbor superproject still
+    # injects them via `inputs` without declaring formal arguments here (a
+    # formal argument would make standalone Nix resolve it as a registry flake).
+    osxcross = inputs.osxcross or null;
+    harbor-android = inputs.harbor-android or null;
+    nix-bundle = inputs.nix-bundle or null;
     # harbor's superproject root passes itself; a formal argument would make
     # standalone Nix resolve it as a registry flake.
     harborRoot =
@@ -70,7 +59,10 @@
           rustOverlay = rust-overlay;
           harbor-meta = harbor-meta.lib;
           nixBundle = nix-bundle;
-          harbor-android = harbor-android.lib;
+          harbor-android =
+            if harbor-android != null
+            then harbor-android.lib
+            else null;
         };
         darwinTools =
           if inputs ? harborRoot
@@ -99,9 +91,21 @@
           sccache = import ./nix/sccache-module.nix;
           buildCache = import ./nix/build-cache-module.nix;
           buildPool = import ./nix/build-pool-module.nix {defaultPackage = system: self.packages.${system}.harbor-rs;};
-          androidWorker = import ./nix/android-worker-module.nix {inherit (self.lib) mkAndroidSdk;};
+          androidWorker = import ./nix/android-worker-module.nix {
+            mkAndroidSdk =
+              if harbor-android != null
+              then self.lib.mkAndroidSdk
+              else
+                _:
+                  throw ''
+                    harbor-rs.nixosModules.androidWorker: harbor-android is now opt-in and no longer a mandatory root input of harbor-rs.
+                    Add `github:caniko/harbor-rs?dir=android` to your flake inputs and import its `nixosModules.androidWorker`,
+                    or call `harbor-rs.lib.mkAndroidWorkerModule { inherit mkAndroidSdk; }`.
+                  '';
+          };
           mavenCache = import ./nix/maven-cache-module.nix;
           cargoHousekeeping = import ./nix/cargo-housekeeping-module.nix;
+          rust-housekeeping = import ./nix/rust-housekeeping-module.nix;
         };
 
         homeManagerModules.sccache = import ./nix/sccache-home.nix;
@@ -228,10 +232,14 @@
           inherit pkgs rsHarborCli;
         };
 
-        macosSdkTools = import ./nix/macos-sdk-tools.nix {
-          inherit pkgs rsHarborCli validateMacosSdk;
-          realizeMacosSdkBin = osxcross.packages.${system}.realize-macos-sdk;
-        };
+        macosSdkTools =
+          if osxcross != null
+          then
+            import ./nix/macos-sdk-tools.nix {
+              inherit pkgs rsHarborCli validateMacosSdk;
+              realizeMacosSdkBin = osxcross.packages.${system}.realize-macos-sdk;
+            }
+          else null;
 
         steamRuntimeTools = self.lib.mkSteamRuntimeTools {
           inherit pkgs rsHarborCli;
@@ -274,36 +282,43 @@
             else {}
           );
 
-        apps = {
-          publish-macos-sdk = {
-            type = "app";
-            program = "${macosSdkTools.publishMacosSdk}/bin/publish-macos-sdk";
+        apps =
+          (
+            if macosSdkTools != null
+            then {
+              publish-macos-sdk = {
+                type = "app";
+                program = "${macosSdkTools.publishMacosSdk}/bin/publish-macos-sdk";
+              };
+              realize-macos-sdk = {
+                type = "app";
+                program = "${macosSdkTools.realizeMacosSdkBin}/bin/realize-macos-sdk";
+              };
+            }
+            else {}
+          )
+          // {
+            validate-macos-sdk = {
+              type = "app";
+              program = "${validateMacosSdk}/bin/validate-macos-sdk";
+            };
+            stage-macos-universal = {
+              type = "app";
+              program = "${macosStaging.stager}/bin/stage-macos-universal";
+            };
+            generate-jetbrains-signing-material = {
+              type = "app";
+              program = "${self.lib.mkJetBrainsSigningMaterial {inherit pkgs;}}/bin/generate-jetbrains-signing-material";
+            };
+            harbor-opencode = {
+              type = "app";
+              program = "${harborOpencode}/bin/harbor-opencode";
+            };
+            compile-bench = {
+              type = "app";
+              program = "${compileBench.package}/bin/harbor-compile-bench";
+            };
           };
-          realize-macos-sdk = {
-            type = "app";
-            program = "${macosSdkTools.realizeMacosSdkBin}/bin/realize-macos-sdk";
-          };
-          validate-macos-sdk = {
-            type = "app";
-            program = "${validateMacosSdk}/bin/validate-macos-sdk";
-          };
-          stage-macos-universal = {
-            type = "app";
-            program = "${macosStaging.stager}/bin/stage-macos-universal";
-          };
-          generate-jetbrains-signing-material = {
-            type = "app";
-            program = "${self.lib.mkJetBrainsSigningMaterial {inherit pkgs;}}/bin/generate-jetbrains-signing-material";
-          };
-          harbor-opencode = {
-            type = "app";
-            program = "${harborOpencode}/bin/harbor-opencode";
-          };
-          compile-bench = {
-            type = "app";
-            program = "${compileBench.package}/bin/harbor-compile-bench";
-          };
-        };
       };
     };
 }

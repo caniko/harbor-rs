@@ -186,6 +186,44 @@ in
       assert cfg.systemd.timers.harbor-rs-cargo-housekeeping.timerConfig.OnCalendar == "weekly";
         pkgs.runCommand "check-cargo-housekeeping-module-shape" {} "touch $out";
 
+    rust-housekeeping-module-shape = let
+      cfg =
+        (nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [
+            self.nixosModules.rust-housekeeping
+            {
+              users.users.dev = {
+                isNormalUser = true;
+                home = "/srv/dev";
+              };
+              services.harborRs.rustHousekeeping = {
+                enable = true;
+                user = "dev";
+                roots = ["/srv/dev/projects"];
+                schedule = "daily";
+                retention = 14;
+                unitName = "custom-rust-housekeeping";
+              };
+            }
+          ];
+        }).config;
+      service = cfg.systemd.services.custom-rust-housekeeping;
+      execStarts =
+        if builtins.isList service.serviceConfig.ExecStart
+        then service.serviceConfig.ExecStart
+        else [service.serviceConfig.ExecStart];
+    in
+      assert service.serviceConfig.User == "dev";
+      assert service.environment.HOME == "/srv/dev";
+      assert service.environment.CARGO_HOME == "/srv/dev/.cargo";
+      assert builtins.length execStarts == 2;
+      assert pkgs.lib.hasInfix "--autoclean" (builtins.elemAt execStarts 0);
+      assert pkgs.lib.hasInfix "--time 14" (builtins.elemAt execStarts 1);
+      assert pkgs.lib.hasInfix "/srv/dev/projects" (builtins.elemAt execStarts 1);
+      assert cfg.systemd.timers.custom-rust-housekeeping.timerConfig.OnCalendar == ["daily"];
+        pkgs.runCommand "check-rust-housekeeping-module-shape" {} "touch $out";
+
     maven-cache-proxy-persistence = pkgs.testers.nixosTest {
       name = "maven-cache-proxy-persistence";
       nodes.machine = {pkgs, ...}: {
@@ -749,14 +787,15 @@ in
     harbor-rs-root-inputs-published = assert pkgs.lib.subtractLists rootInputNames [
       "crane"
       "flake-parts"
-      "harbor-android"
       "harbor-meta"
-      "nix-bundle"
       "nixpkgs"
-      "osxcross"
       "rust-overlay"
     ]
     == [];
+    assert (builtins.elem "harborRoot" rootInputNames)
+    || (!(builtins.elem "osxcross" rootInputNames)
+      && !(builtins.elem "harbor-android" rootInputNames)
+      && !(builtins.elem "nix-bundle" rootInputNames));
       pkgs.runCommand "check-harbor-rs-root-inputs-published" {} "touch $out";
 
     # mkToolchain returns expected attributes
@@ -1454,6 +1493,33 @@ in
       assert c.osxcrossToolchain == null;
       assert c.osxcrossRustHelpers == null;
         pkgs.runCommand "check-mkCross-osxcross-default-disabled-without-sdk" {} "touch $out";
+
+    # Opt-in cross inputs must throw clearly when omitted on standalone harbor-rs.
+    mkCross-opt-in-cross-errors = let
+      noOsxcross =
+        builtins.tryEval
+        (self.lib.mkCross {
+          inherit pkgs system;
+          osxcross = null;
+          enableOsxcross = true;
+        }).osxcrossToolchain;
+      noAndroid =
+        builtins.tryEval
+        (self.lib.mkCross {
+          inherit pkgs system;
+          harbor-android = null;
+          enableAndroid = true;
+        }).androidLib;
+      withAndroid = self.lib.mkCross {
+        inherit pkgs system;
+        harbor-android = {lib = {_type = "fake-harbor-android";};};
+        enableAndroid = true;
+      };
+    in
+      assert (system != "x86_64-linux") || !noOsxcross.success;
+      assert !noAndroid.success;
+      assert withAndroid.androidLib._type == "fake-harbor-android";
+        pkgs.runCommand "check-mkCross-opt-in-cross-errors" {} "touch $out";
 
     # mkCross enables osxcross from a pure macOS SDK ref without MACOS_SDK.
     mkCross-osxcross-enabled-with-macos-sdk-ref =
@@ -2544,13 +2610,15 @@ in
           pkgs.runCommand "check-mkCrossPackages-cross-targets" {} "touch $out"
       else pkgs.runCommand "check-mkCrossPackages-cross-targets-skipped" {} "touch $out";
 
-    # Compatibility: Android helpers now live in harbor-android and are re-exported.
+    # Android helpers moved to the opt-in ./android sub-flake; root re-exports
+    # remain present as attributes and throw clearly when harbor-android is omitted.
     harbor-android-reexports = assert self.lib ? mkAndroidSdk;
     assert self.lib ? mkAndroidDevShell;
     assert self.lib ? findLocalMavenCache;
     assert self.lib ? mkAndroidApk;
     assert self.lib ? mkAndroidApkDevBuilder;
     assert self.lib ? mkAndroidFlavorTable;
+    assert self.lib ? mkAndroidWorkerModule;
       pkgs.runCommand "check-harbor-android-reexports" {} "touch $out";
 
     # mkSteamRuntimeTools returns expected metadata and packages.

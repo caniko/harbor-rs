@@ -13,6 +13,19 @@
 
 ### Breaking
 
+- Flake interface: `osxcross`, `harbor-android`, and `nix-bundle` are no longer
+  mandatory root inputs of `harbor-rs`. Linux Rust consumers no longer inherit
+  their lock subgraphs (~200 nodes per consumer). They moved to dedicated opt-in
+  sub-flakes:
+  - macOS cross-compilation (`osxcross`, `publish-macos-sdk`, `realize-macos-sdk`):
+    add `github:caniko/harbor-rs?dir=cross-macos` (or pass `osxcross` explicitly
+    to `harbor-rs.lib.mkCross`).
+  - Android SDK/APK/worker helpers (`harbor-android`, `nixosModules.androidWorker`):
+    add `github:caniko/harbor-rs?dir=android` (or `github:caniko/harbor-android`),
+    or pass `harbor-android` to `harbor-rs.lib.mkCross` / `mkAndroidWorkerModule`.
+  - Portable `nix-bundle` releases (`nix-bundle`, `mkPortableBinaryRelease`):
+    add `github:caniko/harbor-rs?dir=bundle` and pass `bundlers` (or use
+    `harbor-rs-bundle.lib.mkPortableBinaryRelease`).
 - `mkToolchain` resolves toolchains through harbor-rs's own `rust-overlay`
   input on `pkgs.buildPackages`, not through the `rust-bin` of the consumer's
   `pkgs`. `pkgs` no longer needs rust-overlay, and a consumer's older overlay
@@ -37,6 +50,9 @@
 
 ### Added
 
+- `nixosModules.rust-housekeeping`: parameterized NixOS module for periodic
+  Cargo cache (`cargo-cache`) and workspace target-directory (`cargo-sweep`)
+  housekeeping with configurable `roots`, `schedule`, `retention`, and `unitName`.
 - `mkBrowserExtension` and `mkNativeMessagingHost` package Firefox and Floorp extensions and native messaging manifests.
 
 - `compile-bench` (`packages.compile-bench`, `apps.compile-bench`) measures a
