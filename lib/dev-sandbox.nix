@@ -73,7 +73,7 @@ in
     pkgs.writeShellApplication {
       inherit name;
       text = ''
-        exec ${lib.getExe harborRsCli} sandbox watch --profile ${profile} "$@"
+        exec ${lib.getExe' harborRsCli "harbor-rs"} sandbox watch --profile ${profile} "$@"
       '';
       derivationArgs.passthru = {inherit profile profileData;};
     }

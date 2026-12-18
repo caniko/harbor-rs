@@ -28,4 +28,5 @@ in
     nativeCheckInputs = [
       pkgs.git
     ];
+    meta.mainProgram = "harbor-rs";
   }
