@@ -105,24 +105,25 @@
     entryArgs = concatStringsSep " " (map escapeShellArg entryNames);
     entrySources = common.stageFiles {
       root = "$stage";
-      files = lib.mapAttrs (_: entry: let
-        spec =
-          if builtins.isString entry
-          then {
-            source = entry;
-            mode = "0755";
-          }
-          else entry;
-        source = spec.source;
-      in
-        spec
-        // {
-          source =
-            if builtins.isString source && !(lib.hasPrefix "/" source)
-            then "${packageValue}/${source}"
-            else source;
-        })
-      entries;
+      files =
+        lib.mapAttrs (_: entry: let
+          spec =
+            if builtins.isString entry
+            then {
+              source = entry;
+              mode = "0755";
+            }
+            else entry;
+          source = spec.source;
+        in
+          spec
+          // {
+            source =
+              if builtins.isString source && !(lib.hasPrefix "/" source)
+              then "${packageValue}/${source}"
+              else source;
+          })
+        entries;
     };
     meta = descriptor {
       inherit pname version;
@@ -177,21 +178,22 @@
     binstallTagPrefix ? "",
   }: let
     artifactValues = builtins.attrValues artifacts;
-    descriptors = map (artifact:
-      if builtins.isAttrs artifact && artifact ? rsHarborReleaseArtifact
-      then artifact.rsHarborReleaseArtifact
-      else {
-        schemaVersion = 2;
-        name = builtins.baseNameOf (toString artifact);
-        kind = "opaque";
-        format = "directory";
-        system = null;
-        rustTarget = null;
-        validation = "none";
-        consumable = false;
-        files = [];
-      })
-    artifactValues;
+    descriptors =
+      map (artifact:
+        if builtins.isAttrs artifact && artifact ? rsHarborReleaseArtifact
+        then artifact.rsHarborReleaseArtifact
+        else {
+          schemaVersion = 2;
+          name = builtins.baseNameOf (toString artifact);
+          kind = "opaque";
+          format = "directory";
+          system = null;
+          rustTarget = null;
+          validation = "none";
+          consumable = false;
+          files = [];
+        })
+      artifactValues;
     descriptorNames = map (artifact: artifact.name) descriptors;
     binstall = import ./binstall.nix {inherit lib;};
     binstallArchives = binstall.binaryArchives (lib.zipListsWith (descriptor: artifact:

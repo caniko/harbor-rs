@@ -99,31 +99,33 @@
     archiveTimezone ? "UTC",
     binstallTagPrefix ? "",
   }: let
-    archives = lib.mapAttrs (target: spec:
-      mkArchive target (spec
-        // {
-          inherit pname version;
-          archiveTimezone = spec.archiveTimezone or archiveTimezone;
-        }))
-    artifacts;
-    releaseArtifacts = lib.mapAttrs (target: archive: let
-      spec = artifacts.${target};
-      system = spec.system or target;
-      archiveName = "${pname}-${version}-${system}-musl.tar.gz";
-    in
-      (import ./release-artifacts.nix {inherit pkgs;}).mkReleaseArtifact {
-        inherit pname version system;
-        name = archiveName;
-        source = archive;
-        sourcePath = archiveName;
-        kind = "binary-archive";
-        format = "tar.gz";
-        rustTarget = spec.rustTarget or system;
-        validation = "static-archive";
-        consumable = true;
-        binaries = map (binary: "bin/${binary}") spec.binaries;
-      })
-    archives;
+    archives =
+      lib.mapAttrs (target: spec:
+        mkArchive target (spec
+          // {
+            inherit pname version;
+            archiveTimezone = spec.archiveTimezone or archiveTimezone;
+          }))
+      artifacts;
+    releaseArtifacts =
+      lib.mapAttrs (target: archive: let
+        spec = artifacts.${target};
+        system = spec.system or target;
+        archiveName = "${pname}-${version}-${system}-musl.tar.gz";
+      in
+        (import ./release-artifacts.nix {inherit pkgs;}).mkReleaseArtifact {
+          inherit pname version system;
+          name = archiveName;
+          source = archive;
+          sourcePath = archiveName;
+          kind = "binary-archive";
+          format = "tar.gz";
+          rustTarget = spec.rustTarget or system;
+          validation = "static-archive";
+          consumable = true;
+          binaries = map (binary: "bin/${binary}") spec.binaries;
+        })
+      archives;
     releaseBundle = (import ./release-artifacts.nix {inherit pkgs;}).mkReleaseBundle {
       inherit pname version binstallTagPrefix;
       artifacts = releaseArtifacts;

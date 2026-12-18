@@ -25,7 +25,8 @@
 assert pkgs.lib.assertMsg (name != "")
 "harbor-rs.mkRustCommandServiceModule: 'name' is required";
 assert pkgs.lib.assertMsg (executable != "")
-"harbor-rs.mkRustCommandServiceModule: 'executable' is required"; let
+"harbor-rs.mkRustCommandServiceModule: 'executable' is required";
+let
   inherit (pkgs.lib) optionalAttrs;
   profile =
     if builtins.isString hardening

@@ -77,9 +77,10 @@
         enableOsxcross = false;
       };
     in {
-      cross-macos-shape = assert c ? osxcrossToolchain;
-      assert c.osxcrossToolchain == null;
-        pkgs.runCommand "check-cross-macos-shape" {} "touch $out";
+      cross-macos-shape =
+        assert c ? osxcrossToolchain;
+        assert c.osxcrossToolchain == null;
+          pkgs.runCommand "check-cross-macos-shape" {} "touch $out";
     });
   };
 }
