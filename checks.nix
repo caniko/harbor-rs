@@ -221,7 +221,7 @@ in
       assert pkgs.lib.hasInfix "--autoclean" (builtins.elemAt execStarts 0);
       assert pkgs.lib.hasInfix "--time 14" (builtins.elemAt execStarts 1);
       assert pkgs.lib.hasInfix "/srv/dev/projects" (builtins.elemAt execStarts 1);
-      assert cfg.systemd.timers.custom-rust-housekeeping.timerConfig.OnCalendar == "daily";
+      assert cfg.systemd.timers.custom-rust-housekeeping.timerConfig.OnCalendar == ["daily"];
         pkgs.runCommand "check-rust-housekeeping-module-shape" {} "touch $out";
 
     maven-cache-proxy-persistence = pkgs.testers.nixosTest {
