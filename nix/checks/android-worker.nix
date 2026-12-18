@@ -20,7 +20,7 @@
     inherit system;
     modules = [
       androidWorkerModule
-      ({...}: {
+      (_: {
         system.stateVersion = "26.05";
         boot.isContainer = true;
         users.users.operator.isNormalUser = true;

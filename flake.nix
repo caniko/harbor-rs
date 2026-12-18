@@ -17,7 +17,6 @@
       url = "github:caniko/harbor-meta/trunk";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-
   };
 
   outputs = inputs @ {
@@ -299,27 +298,27 @@
             else {}
           )
           // {
-          validate-macos-sdk = {
-            type = "app";
-            program = "${validateMacosSdk}/bin/validate-macos-sdk";
+            validate-macos-sdk = {
+              type = "app";
+              program = "${validateMacosSdk}/bin/validate-macos-sdk";
+            };
+            stage-macos-universal = {
+              type = "app";
+              program = "${macosStaging.stager}/bin/stage-macos-universal";
+            };
+            generate-jetbrains-signing-material = {
+              type = "app";
+              program = "${self.lib.mkJetBrainsSigningMaterial {inherit pkgs;}}/bin/generate-jetbrains-signing-material";
+            };
+            harbor-opencode = {
+              type = "app";
+              program = "${harborOpencode}/bin/harbor-opencode";
+            };
+            compile-bench = {
+              type = "app";
+              program = "${compileBench.package}/bin/harbor-compile-bench";
+            };
           };
-          stage-macos-universal = {
-            type = "app";
-            program = "${macosStaging.stager}/bin/stage-macos-universal";
-          };
-          generate-jetbrains-signing-material = {
-            type = "app";
-            program = "${self.lib.mkJetBrainsSigningMaterial {inherit pkgs;}}/bin/generate-jetbrains-signing-material";
-          };
-          harbor-opencode = {
-            type = "app";
-            program = "${harborOpencode}/bin/harbor-opencode";
-          };
-          compile-bench = {
-            type = "app";
-            program = "${compileBench.package}/bin/harbor-compile-bench";
-          };
-        };
       };
     };
 }

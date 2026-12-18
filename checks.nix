@@ -1496,16 +1496,20 @@ in
 
     # Opt-in cross inputs must throw clearly when omitted on standalone harbor-rs.
     mkCross-opt-in-cross-errors = let
-      noOsxcross = builtins.tryEval (self.lib.mkCross {
-        inherit pkgs system;
-        osxcross = null;
-        enableOsxcross = true;
-      }).osxcrossToolchain;
-      noAndroid = builtins.tryEval (self.lib.mkCross {
-        inherit pkgs system;
-        harbor-android = null;
-        enableAndroid = true;
-      }).androidLib;
+      noOsxcross =
+        builtins.tryEval
+        (self.lib.mkCross {
+          inherit pkgs system;
+          osxcross = null;
+          enableOsxcross = true;
+        }).osxcrossToolchain;
+      noAndroid =
+        builtins.tryEval
+        (self.lib.mkCross {
+          inherit pkgs system;
+          harbor-android = null;
+          enableAndroid = true;
+        }).androidLib;
       withAndroid = self.lib.mkCross {
         inherit pkgs system;
         harbor-android = {lib = {_type = "fake-harbor-android";};};
