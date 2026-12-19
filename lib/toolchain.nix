@@ -324,6 +324,11 @@ let
       "stdenv"
     ];
 
+  forwardCargoTomlContents = args: args':
+    if args ? rsHarborCargoTomlContents && !(args ? cargoToml) && !(args ? cargoTomlContents)
+    then args' // {cargoTomlContents = args.rsHarborCargoTomlContents;}
+    else args';
+
   # Crane deprecated per-derivation `stdenv=`; apply it on craneLib instead.
   cranePrevFor = prev: args:
     if !(args ? stdenv)
@@ -465,7 +470,7 @@ let
           });
 
       mkCargoDerivation = args: let
-        raw = (cranePrevFor prev args).mkCargoDerivation (stripRsHarborCraneArgs args);
+        raw = (cranePrevFor prev args).mkCargoDerivation (forwardCargoTomlContents args (stripRsHarborCraneArgs args));
       in
         if buildCache == null
         then raw
@@ -490,7 +495,7 @@ let
           if args ? cargoArtifacts
           then []
           else patchCratesIoPathPatches args;
-        args' = stripRsHarborCraneArgs args;
+        args' = forwardCargoTomlContents args (stripRsHarborCraneArgs args);
         raw = (cranePrevFor prev args).buildPackage (
           if pathPatches != [] && !(args ? cargoArtifacts)
           then args' // {cargoArtifacts = null;}
@@ -526,7 +531,7 @@ let
         if args ? cargoArtifacts
         then []
         else patchCratesIoPathPatches args;
-      args' = stripRsHarborCraneArgs args;
+      args' = forwardCargoTomlContents args (stripRsHarborCraneArgs args);
     in
       (cranePrevFor prev args).buildPackage (
         if pathPatches != [] && !(args ? cargoArtifacts)
