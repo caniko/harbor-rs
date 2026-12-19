@@ -53,7 +53,8 @@ assert pkgs.lib.assertMsg (toolchainFile == null || (channel == null && date == 
 assert pkgs.lib.assertMsg (channel == null || builtins.elem channel ["nightly" "stable"])
 "harbor-rs: mkToolchain 'channel' must be \"nightly\" or \"stable\", got \"${toString channel}\"";
 assert pkgs.lib.assertMsg (date == null || date == "latest" || builtins.match "[0-9]{4}-[0-9]{2}-[0-9]{2}" date != null)
-"harbor-rs: mkToolchain 'date' must be \"latest\" or a YYYY-MM-DD string, got \"${toString date}\""; let
+"harbor-rs: mkToolchain 'date' must be \"latest\" or a YYYY-MM-DD string, got \"${toString date}\"";
+let
   profileToolchainFiles = {
     nightly = ../rust-toolchain.toml;
     stable = ../rust-toolchain-stable.toml;
@@ -323,6 +324,11 @@ assert pkgs.lib.assertMsg (date == null || date == "latest" || builtins.match "[
       "stdenv"
     ];
 
+  forwardCargoTomlContents = args: args':
+    if args ? rsHarborCargoTomlContents && !(args ? cargoToml) && !(args ? cargoTomlContents)
+    then args' // {cargoTomlContents = args.rsHarborCargoTomlContents;}
+    else args';
+
   # Crane deprecated per-derivation `stdenv=`; apply it on craneLib instead.
   cranePrevFor = prev: args:
     if !(args ? stdenv)
@@ -464,7 +470,7 @@ assert pkgs.lib.assertMsg (date == null || date == "latest" || builtins.match "[
           });
 
       mkCargoDerivation = args: let
-        raw = (cranePrevFor prev args).mkCargoDerivation (stripRsHarborCraneArgs args);
+        raw = (cranePrevFor prev args).mkCargoDerivation (forwardCargoTomlContents args (stripRsHarborCraneArgs args));
       in
         if buildCache == null
         then raw
@@ -489,7 +495,7 @@ assert pkgs.lib.assertMsg (date == null || date == "latest" || builtins.match "[
           if args ? cargoArtifacts
           then []
           else patchCratesIoPathPatches args;
-        args' = stripRsHarborCraneArgs args;
+        args' = forwardCargoTomlContents args (stripRsHarborCraneArgs args);
         raw = (cranePrevFor prev args).buildPackage (
           if pathPatches != [] && !(args ? cargoArtifacts)
           then args' // {cargoArtifacts = null;}
@@ -525,7 +531,7 @@ assert pkgs.lib.assertMsg (date == null || date == "latest" || builtins.match "[
         if args ? cargoArtifacts
         then []
         else patchCratesIoPathPatches args;
-      args' = stripRsHarborCraneArgs args;
+      args' = forwardCargoTomlContents args (stripRsHarborCraneArgs args);
     in
       (cranePrevFor prev args).buildPackage (
         if pathPatches != [] && !(args ? cargoArtifacts)

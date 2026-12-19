@@ -10,7 +10,8 @@ assert lib.assertMsg (builtins.isString url && url != "")
 assert lib.assertMsg (builtins.isPath sha256Path || builtins.isString sha256Path)
 "harbor-rs: fetchMavenCache `sha256Path` must be a path or string";
 assert lib.assertMsg (builtins.isString name && name != "")
-"harbor-rs: fetchMavenCache `name` must be a non-empty string"; let
+"harbor-rs: fetchMavenCache `name` must be a non-empty string";
+let
   rawHash =
     if builtins.pathExists sha256Path
     then builtins.readFile sha256Path

@@ -59,7 +59,8 @@ assert pkgs.lib.assertMsg (
   == null
   || (builtins.isInt devBuildOverrideOptLevel && devBuildOverrideOptLevel >= 0 && devBuildOverrideOptLevel <= 3)
 )
-"harbor-rs: mkCargoConfig 'devBuildOverrideOptLevel' must be null or 0-3"; let
+"harbor-rs: mkCargoConfig 'devBuildOverrideOptLevel' must be null or 0-3";
+let
   inherit (pkgs.lib) concatStringsSep hasInfix optionalString;
   inherit (builtins) filter length;
 

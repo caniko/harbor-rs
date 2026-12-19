@@ -60,7 +60,8 @@ in
   assert lib.assertMsg (builtins.isList targets)
   "harbor-rs: mkCrossPackages 'targets' must be a list of target names";
   assert lib.assertMsg (unknownTargets == [])
-  "harbor-rs: mkCrossPackages received unsupported target(s): ${lib.concatStringsSep ", " unknownTargets}. Supported: ${lib.concatStringsSep ", " supportedTargets}"; let
+  "harbor-rs: mkCrossPackages received unsupported target(s): ${lib.concatStringsSep ", " unknownTargets}. Supported: ${lib.concatStringsSep ", " supportedTargets}";
+  let
     mergeTargetArgs = base: target: let
       extra = targetArgs.${target} or {};
       appendFlags = extra.appendFlags or {};

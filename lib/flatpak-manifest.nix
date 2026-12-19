@@ -49,7 +49,8 @@ in
   && pname != ""
   || throw "mkFlatpakManifest: pname must be a non-empty string";
   assert builtins.isString desktopFile
-  || throw "mkFlatpakManifest: desktopFile must be a string"; let
+  || throw "mkFlatpakManifest: desktopFile must be a string";
+  let
     iconSources =
       if icon != null
       then [

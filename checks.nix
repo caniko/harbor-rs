@@ -619,9 +619,10 @@ in
           bundle = unionBundle;
           cargoToml = manifest alphaBins (builtins.replaceStrings ["{ version }/"] ["v{ version }/"] toml);
         };
-        hostArchives = builtins.filter (archive:
-          archive.system == "x86_64-linux" || archive.system == "x86_64-windows")
-        release.archives;
+        hostArchives =
+          builtins.filter (archive:
+            archive.system == "x86_64-linux" || archive.system == "x86_64-windows")
+          release.archives;
       in
         # One archive per declared target, named by Rust triple.
         assert archiveNames
@@ -777,26 +778,28 @@ in
     # optional Pages publisher lives in ./site, keeping the dependency graph
     # one-way when Plinth consumes harbor-rs. Root path inputs are equally
     # non-portable: a downstream lock cannot resolve them inside this source.
-    harbor-rs-root-inputs-no-consumer-site = assert !(builtins.elem "plinth" rootInputNames);
-    assert !rootHasPathInput;
-      pkgs.runCommand "check-harbor-rs-root-inputs-no-consumer-site" {} "touch $out";
+    harbor-rs-root-inputs-no-consumer-site =
+      assert !(builtins.elem "plinth" rootInputNames);
+      assert !rootHasPathInput;
+        pkgs.runCommand "check-harbor-rs-root-inputs-no-consumer-site" {} "touch $out";
 
     # Consumers `follows` these root inputs. Removing one is a breaking
     # flake-interface change: record it in CHANGELOG.md with a deprecation
     # note and the migration before dropping it here.
-    harbor-rs-root-inputs-published = assert pkgs.lib.subtractLists rootInputNames [
-      "crane"
-      "flake-parts"
-      "harbor-meta"
-      "nixpkgs"
-      "rust-overlay"
-    ]
-    == [];
-    assert (builtins.elem "harborRoot" rootInputNames)
-    || (!(builtins.elem "osxcross" rootInputNames)
-      && !(builtins.elem "harbor-android" rootInputNames)
-      && !(builtins.elem "nix-bundle" rootInputNames));
-      pkgs.runCommand "check-harbor-rs-root-inputs-published" {} "touch $out";
+    harbor-rs-root-inputs-published =
+      assert pkgs.lib.subtractLists rootInputNames [
+        "crane"
+        "flake-parts"
+        "harbor-meta"
+        "nixpkgs"
+        "rust-overlay"
+      ]
+      == [];
+      assert (builtins.elem "harborRoot" rootInputNames)
+      || (!(builtins.elem "osxcross" rootInputNames)
+        && !(builtins.elem "harbor-android" rootInputNames)
+        && !(builtins.elem "nix-bundle" rootInputNames));
+        pkgs.runCommand "check-harbor-rs-root-inputs-published" {} "touch $out";
 
     # mkToolchain returns expected attributes
     mkToolchain-shape = let
@@ -1862,46 +1865,47 @@ in
       touch "$out"
     '';
 
-    template-default = assert defaultTemplateSimit.flake
-    == {
-      scope = "full";
-      mode = "custom";
-      backend = "rust-crane";
-      toolchain_binding = "toolchain";
-      crane_lib_binding = "craneLib";
-      package_binding = "package";
-    };
-    assert pkgs.lib.hasInfix "treefmt-nix.follows" defaultTemplateFlake;
-    assert pkgs.lib.hasInfix "git-hooks.follows" defaultTemplateFlake;
-    assert pkgs.lib.hasInfix "treefmtEval.config.build.check self" defaultTemplateFlake;
-    assert pkgs.lib.hasInfix "pre-commit-check.shellHook" defaultTemplateFlake;
-    # Outputs must accept the full real input set (crane.follows still
-    # passes `crane`); a closed arg set rejects its own declared inputs.
-    assert pkgs.lib.hasInfix "..." defaultTemplateFlake;
-    assert pkgs.lib.hasInfix "edition = \"2021\"" defaultTemplateTreefmt;
-    assert pkgs.lib.hasInfix "mkRustHooks" defaultTemplateHooks;
-    assert pkgs.lib.hasInfix "inherit pkgs harbor" defaultTemplateFlake;
-      self.lib.templateTests.mkCheck {
-        inherit pkgs system;
-        flakeNix = ./templates/default/flake.nix;
-        inputs = {
-          inherit nixpkgs rust-overlay crane treefmt-nix git-hooks;
-          harbor = harborRoot;
-        };
-        requiredFiles = [
-          "flake.nix"
-          "Cargo.toml"
-          "Cargo.lock"
-          "src/main.rs"
-          "simit.toml"
-          "nix/treefmt.nix"
-          "nix/pre-commit.nix"
-        ];
-        requiredInputs = ["harbor" "treefmt-nix" "git-hooks"];
-        commands = ["cargo" "rustc" "rust-analyzer"];
-        hookContains = ["cargo config at"];
-        inherit (self.lib) devShellTests;
+    template-default =
+      assert defaultTemplateSimit.flake
+      == {
+        scope = "full";
+        mode = "custom";
+        backend = "rust-crane";
+        toolchain_binding = "toolchain";
+        crane_lib_binding = "craneLib";
+        package_binding = "package";
       };
+      assert pkgs.lib.hasInfix "treefmt-nix.follows" defaultTemplateFlake;
+      assert pkgs.lib.hasInfix "git-hooks.follows" defaultTemplateFlake;
+      assert pkgs.lib.hasInfix "treefmtEval.config.build.check self" defaultTemplateFlake;
+      assert pkgs.lib.hasInfix "pre-commit-check.shellHook" defaultTemplateFlake;
+      # Outputs must accept the full real input set (crane.follows still
+      # passes `crane`); a closed arg set rejects its own declared inputs.
+      assert pkgs.lib.hasInfix "..." defaultTemplateFlake;
+      assert pkgs.lib.hasInfix "edition = \"2021\"" defaultTemplateTreefmt;
+      assert pkgs.lib.hasInfix "mkRustHooks" defaultTemplateHooks;
+      assert pkgs.lib.hasInfix "inherit pkgs harbor" defaultTemplateFlake;
+        self.lib.templateTests.mkCheck {
+          inherit pkgs system;
+          flakeNix = ./templates/default/flake.nix;
+          inputs = {
+            inherit nixpkgs rust-overlay crane treefmt-nix git-hooks;
+            harbor = harborRoot;
+          };
+          requiredFiles = [
+            "flake.nix"
+            "Cargo.toml"
+            "Cargo.lock"
+            "src/main.rs"
+            "simit.toml"
+            "nix/treefmt.nix"
+            "nix/pre-commit.nix"
+          ];
+          requiredInputs = ["harbor" "treefmt-nix" "git-hooks"];
+          commands = ["cargo" "rustc" "rust-analyzer"];
+          hookContains = ["cargo config at"];
+          inherit (self.lib) devShellTests;
+        };
 
     template-default-package = let
       outputs = self.lib.templateTests.eval {
@@ -1917,47 +1921,48 @@ in
         touch "$out"
       '';
 
-    template-bevy = assert bevyTemplateSimit.flake
-    == {
-      scope = "full";
-      mode = "custom";
-      backend = "rust-crane";
-      toolchain_binding = "toolchain";
-      crane_lib_binding = "craneLib";
-      package_binding = "default";
-    };
-    assert pkgs.lib.hasInfix "treefmt-nix.follows" bevyTemplateFlake;
-    assert pkgs.lib.hasInfix "git-hooks.follows" bevyTemplateFlake;
-    assert pkgs.lib.hasInfix "treefmtEval.config.build.check self" bevyTemplateFlake;
-    assert pkgs.lib.hasInfix "pre-commit-check.shellHook" bevyTemplateFlake;
-    assert pkgs.lib.hasInfix "..." bevyTemplateFlake;
-    assert pkgs.lib.hasInfix "edition = \"2024\"" bevyTemplateTreefmt;
-    assert pkgs.lib.hasInfix "mkRustHooks" bevyTemplateHooks;
-    assert pkgs.lib.hasInfix "inherit pkgs harbor" bevyTemplateFlake;
-      self.lib.templateTests.mkCheck {
-        inherit pkgs system;
-        flakeNix = ./templates/bevy/flake.nix;
-        inputs = {
-          inherit nixpkgs rust-overlay crane treefmt-nix git-hooks;
-          harbor = harborRoot;
-        };
-        requiredFiles = [
-          "flake.nix"
-          "Cargo.toml"
-          "Cargo.lock"
-          "src/main.rs"
-          "nix/package.nix"
-          "nix/dev-shells.nix"
-          "nix/bevy-deps.nix"
-          "simit.toml"
-          "nix/treefmt.nix"
-          "nix/pre-commit.nix"
-        ];
-        requiredInputs = ["harbor" "treefmt-nix" "git-hooks"];
-        commands = ["cargo" "rustc" "rust-analyzer"];
-        hookContains = ["cargo config at"];
-        inherit (self.lib) devShellTests;
+    template-bevy =
+      assert bevyTemplateSimit.flake
+      == {
+        scope = "full";
+        mode = "custom";
+        backend = "rust-crane";
+        toolchain_binding = "toolchain";
+        crane_lib_binding = "craneLib";
+        package_binding = "default";
       };
+      assert pkgs.lib.hasInfix "treefmt-nix.follows" bevyTemplateFlake;
+      assert pkgs.lib.hasInfix "git-hooks.follows" bevyTemplateFlake;
+      assert pkgs.lib.hasInfix "treefmtEval.config.build.check self" bevyTemplateFlake;
+      assert pkgs.lib.hasInfix "pre-commit-check.shellHook" bevyTemplateFlake;
+      assert pkgs.lib.hasInfix "..." bevyTemplateFlake;
+      assert pkgs.lib.hasInfix "edition = \"2024\"" bevyTemplateTreefmt;
+      assert pkgs.lib.hasInfix "mkRustHooks" bevyTemplateHooks;
+      assert pkgs.lib.hasInfix "inherit pkgs harbor" bevyTemplateFlake;
+        self.lib.templateTests.mkCheck {
+          inherit pkgs system;
+          flakeNix = ./templates/bevy/flake.nix;
+          inputs = {
+            inherit nixpkgs rust-overlay crane treefmt-nix git-hooks;
+            harbor = harborRoot;
+          };
+          requiredFiles = [
+            "flake.nix"
+            "Cargo.toml"
+            "Cargo.lock"
+            "src/main.rs"
+            "nix/package.nix"
+            "nix/dev-shells.nix"
+            "nix/bevy-deps.nix"
+            "simit.toml"
+            "nix/treefmt.nix"
+            "nix/pre-commit.nix"
+          ];
+          requiredInputs = ["harbor" "treefmt-nix" "git-hooks"];
+          commands = ["cargo" "rustc" "rust-analyzer"];
+          hookContains = ["cargo config at"];
+          inherit (self.lib) devShellTests;
+        };
 
     # Template pre-commit files are thin forwarders to lib.hooks.mkRustHooks.
     # This evaluates both forwarders and pins the composed hook shapes: the
@@ -2612,14 +2617,15 @@ in
 
     # Android helpers moved to the opt-in ./android sub-flake; root re-exports
     # remain present as attributes and throw clearly when harbor-android is omitted.
-    harbor-android-reexports = assert self.lib ? mkAndroidSdk;
-    assert self.lib ? mkAndroidDevShell;
-    assert self.lib ? findLocalMavenCache;
-    assert self.lib ? mkAndroidApk;
-    assert self.lib ? mkAndroidApkDevBuilder;
-    assert self.lib ? mkAndroidFlavorTable;
-    assert self.lib ? mkAndroidWorkerModule;
-      pkgs.runCommand "check-harbor-android-reexports" {} "touch $out";
+    harbor-android-reexports =
+      assert self.lib ? mkAndroidSdk;
+      assert self.lib ? mkAndroidDevShell;
+      assert self.lib ? findLocalMavenCache;
+      assert self.lib ? mkAndroidApk;
+      assert self.lib ? mkAndroidApkDevBuilder;
+      assert self.lib ? mkAndroidFlavorTable;
+      assert self.lib ? mkAndroidWorkerModule;
+        pkgs.runCommand "check-harbor-android-reexports" {} "touch $out";
 
     # mkSteamRuntimeTools returns expected metadata and packages.
     # rsHarborCli is now required, so we pass the flake-built CLI here.
@@ -3370,11 +3376,12 @@ in
         pkgs.runCommand "check-isHarborAdapter-valid" {} "touch $out";
 
     # isHarborAdapter rejects invalid values
-    isHarborAdapter-invalid = assert !(self.lib.isHarborAdapter {});
-    assert !(self.lib.isHarborAdapter {_type = "wrong";});
-    assert !(self.lib.isHarborAdapter "string");
-    assert !(self.lib.isHarborAdapter 42);
-      pkgs.runCommand "check-isHarborAdapter-invalid" {} "touch $out";
+    isHarborAdapter-invalid =
+      assert !(self.lib.isHarborAdapter {});
+      assert !(self.lib.isHarborAdapter {_type = "wrong";});
+      assert !(self.lib.isHarborAdapter "string");
+      assert !(self.lib.isHarborAdapter 42);
+        pkgs.runCommand "check-isHarborAdapter-invalid" {} "touch $out";
 
     # mkAtticPush returns a valid app attrset
     mkAtticPush-shape = let

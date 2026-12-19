@@ -53,15 +53,16 @@
     archives,
     tagPrefix ? "",
   }: let
-    entries = lib.concatMap (archive:
-      map (target:
-        lib.nameValuePair target {
-          pkg-url = "{ repo }/releases/download/${tagPrefix}{ version }/${lib.replaceStrings [version] ["{ version }"] archive.name}";
-          pkg-fmt = pkgFmt.${archive.format};
-          bin-dir = binDir archive;
-        })
-      (rustTargets archive))
-    archives;
+    entries =
+      lib.concatMap (archive:
+        map (target:
+          lib.nameValuePair target {
+            pkg-url = "{ repo }/releases/download/${tagPrefix}{ version }/${lib.replaceStrings [version] ["{ version }"] archive.name}";
+            pkg-fmt = pkgFmt.${archive.format};
+            bin-dir = binDir archive;
+          })
+        (rustTargets archive))
+      archives;
     targets = map (entry: entry.name) entries;
   in
     assert lib.assertMsg (archives != []) "harbor-rs: binstall metadata needs at least one binary archive";
@@ -99,14 +100,15 @@
     package = manifest.package or {};
     toml = toToml bundle.binstall;
     bins = crateBins cargoToml;
-    missing = lib.concatMap (archive: let
-      shipped = map baseNameOf archive.binaries;
-      ext = lib.optionalString (lib.hasSuffix "-windows" archive.system) ".exe";
-    in
-      if archive.binaries == null
-      then ["${archive.name} records no binaries; pass binaries to mkReleaseArtifact"]
-      else map (bin: "${archive.name} lacks ${bin}${ext}") (builtins.filter (bin: !(builtins.elem "${bin}${ext}" shipped)) bins))
-    bundle.binstallArchives;
+    missing =
+      lib.concatMap (archive: let
+        shipped = map baseNameOf archive.binaries;
+        ext = lib.optionalString (lib.hasSuffix "-windows" archive.system) ".exe";
+      in
+        if archive.binaries == null
+        then ["${archive.name} records no binaries; pass binaries to mkReleaseArtifact"]
+        else map (bin: "${archive.name} lacks ${bin}${ext}") (builtins.filter (bin: !(builtins.elem "${bin}${ext}" shipped)) bins))
+      bundle.binstallArchives;
     matches = package ? repository && (package.metadata.binstall or null) == bundle.binstall && missing == [];
   in
     pkgs.runCommand "binstall-metadata-check" {

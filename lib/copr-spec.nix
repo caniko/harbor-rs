@@ -67,7 +67,8 @@ in
   && license != ""
   || throw "mkCoprSpec: license must be a non-empty string (RPM requires License:)";
   assert validAppId
-  || throw "mkCoprSpec: appId must be reverse-DNS format, got: ${toString appId}"; let
+  || throw "mkCoprSpec: appId must be reverse-DNS format, got: ${toString appId}";
+  let
     hasDesktop = desktopFile != null;
     hasIcon = icon != null;
     effectiveAppId =
