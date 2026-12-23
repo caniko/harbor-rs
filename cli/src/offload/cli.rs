@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::offload::artifacts::{
     ArtifactSignatureVerifier, Ed25519ArtifactSignatureVerifier, HostRuntimeSpec,
     LocalNixStoreVerifier, NixStoreRequisiteVerifier, default_artifact_cache_root,
-    execute_verified_artifact, fetch_and_install_artifacts,
+    execute_verified_artifact_with_env, fetch_and_install_artifacts,
 };
 use crate::offload::cargo_config::{
     HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs,
@@ -35,13 +35,14 @@ use crate::offload::diagnostics::{
 use crate::offload::local::{LocalDispatchMode, run_local_cargo};
 use crate::offload::nextest::{
     HostAffinityPolicy, HostFixtureProbe, LocalFixtureProbe, TestId, TestPartitionPlan,
-    apply_intersected_nextest_filterset, canonicalize_nextest_test_id, parse_ignored_policy,
-    parse_nextest_libtest_json_executed_with_inventory, parse_nextest_list_json,
-    partition_nextest_inventory, reconcile_partitions,
+    apply_intersected_nextest_filterset, canonicalize_nextest_test_id, intersect_nextest_filterset,
+    parse_ignored_policy, parse_nextest_libtest_json_executed_with_inventory,
+    parse_nextest_list_json, partition_nextest_inventory, reconcile_partitions,
 };
 use crate::offload::policy::{
     EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
-    evaluate_remote_eligibility, infer_repo_id, resolve_offload_mode, select_capable_pool,
+    evaluate_remote_eligibility, infer_repo_id, resolve_cargo_run_env, resolve_offload_mode,
+    select_capable_pool,
 };
 use crate::offload::snapshot::{
     DEFAULT_ZSTD_LEVEL, find_git_workspace_root, pack_missing_blobs_zstd, report_omitted_untracked,
@@ -874,30 +875,64 @@ fn run_cargo_offload(
 
     let test_filter = if authorized.operation == OffloadOperation::CargoNextest {
         if let Some(plan) = &pre_partition {
+            let mut payload = plan.remote_filter_payload();
             if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.remote_tests) {
-                remote_argv = apply_intersected_nextest_filterset(&remote_argv, &expr);
+                let intersected = intersect_nextest_filterset(&remote_argv, &expr);
+                remote_argv = intersected.argv;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "effectiveFilterExpr".to_string(),
+                        serde_json::Value::String(intersected.combined_expr),
+                    );
+                    if let Some(user_expr) = intersected.user_filter_expr {
+                        obj.insert(
+                            "userFilterExpr".to_string(),
+                            serde_json::Value::String(user_expr),
+                        );
+                    }
+                }
             }
-            Some(plan.remote_filter_payload())
+            Some(payload)
         } else {
             let deny_expr = ctx.affinity_policy.hard_local_deny_filter_expr();
-            remote_argv = apply_intersected_nextest_filterset(&remote_argv, &deny_expr);
-            Some(serde_json::json!({
+            let intersected = intersect_nextest_filterset(&remote_argv, &deny_expr);
+            remote_argv = intersected.argv;
+            let mut payload = serde_json::json!({
                 "policyVersion": ctx.affinity_policy.version,
                 "repoId": repo_id,
                 "ignoredPolicy": parse_ignored_policy(&cargo_args.args),
                 "excludeExpr": deny_expr,
-            }))
+                "effectiveFilterExpr": intersected.combined_expr,
+            });
+            if let Some(user_expr) = intersected.user_filter_expr
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert(
+                    "userFilterExpr".to_string(),
+                    serde_json::Value::String(user_expr),
+                );
+            }
+            Some(payload)
         }
     } else {
         None
     };
 
     let mut outputs = Vec::new();
-    if authorized.operation == OffloadOperation::CargoRun
-        || (authorized.operation == OffloadOperation::CargoBuild && args.fetch_artifacts)
-    {
+    if authorized.operation == OffloadOperation::CargoRun {
         if let Some(bin) = &authorized.requested_bin {
             outputs.push(bin.clone());
+        } else {
+            outputs.push("executables".to_string());
+        }
+    } else if authorized.operation == OffloadOperation::CargoBuild && args.fetch_artifacts {
+        if !authorized.requested_bins.is_empty()
+            && authorized
+                .requested_bins
+                .iter()
+                .all(|b| !b.contains(['*', '?', '[']))
+        {
+            outputs.extend(authorized.requested_bins.iter().cloned());
         } else {
             outputs.push("executables".to_string());
         }
@@ -945,11 +980,7 @@ fn run_cargo_offload(
     #[cfg(target_os = "linux")]
     let _sig_guards = install_cancel_signal_handlers(&cancel_flag);
 
-    let repo_dirname = workspace_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("repo");
-    let remote_workspace_prefix = format!("/workspace/{repo_dirname}");
+    let remote_workspace_prefix = remote_workspace_prefix_for_repo(&repo_id, &workspace_root);
 
     let terminal = if let Some(term) = terminal_from_recovery {
         validate_terminal_for_operation(
@@ -1034,7 +1065,7 @@ fn run_cargo_offload(
             &request_id,
             &snapshot.manifest_digest,
             authorized.operation,
-            authorized.requested_bin.as_deref(),
+            &authorized.requested_bins,
             &terminal,
             &ctx.host_runtime,
             sig_verifier,
@@ -1047,7 +1078,20 @@ fn run_cargo_offload(
             let exe = verified
                 .first()
                 .context("remote `cargo run` succeeded but returned zero verified executables")?;
-            final_exit_code = execute_verified_artifact(exe, &ctx.cwd, &authorized.local_run_args)?;
+            let cargo_env = resolve_cargo_run_env(
+                &workspace_root,
+                &ctx.cwd,
+                authorized.manifest_rel_path.as_deref(),
+                authorized.selected_package.as_deref(),
+                &exe.name,
+                &ctx.cargo_bin,
+            );
+            final_exit_code = execute_verified_artifact_with_env(
+                exe,
+                &ctx.cwd,
+                &authorized.local_run_args,
+                &cargo_env,
+            )?;
         }
         installed_artifacts = verified.into_iter().map(|v| v.installed_path).collect();
     }
@@ -1060,6 +1104,19 @@ fn run_cargo_offload(
         fallback_reason: None,
         installed_artifacts,
     })
+}
+
+/// Derive the worker's remote workspace prefix (`/workspace/<repo>`) using the
+/// same repository-ID tail convention as `worker.rs`.
+#[must_use]
+pub fn remote_workspace_prefix_for_repo(repo_id: &str, workspace_root: &Path) -> String {
+    let repo_dirname = repo_id
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .or_else(|| workspace_root.file_name().and_then(|s| s.to_str()))
+        .unwrap_or("repo");
+    format!("/workspace/{repo_dirname}")
 }
 
 fn offline_dispatch_mode(rt: &ResolvedRuntime, policy: TrustPolicy) -> LocalDispatchMode {
@@ -1219,17 +1276,23 @@ fn consume_remote_execution_events(
         }
         let remaining = idle_timeout.saturating_sub(elapsed);
         let prev_seq = after_seq;
-        let stream_res = client.stream_events(request_id, after_seq, remaining, |ev| {
-            dispatch_event_record(
-                ev,
-                operation,
-                expected_manifest_digest,
-                expected_pod_uid,
-                remote_prefix,
-                local_root,
-                &mut terminal,
-            )
-        });
+        let stream_res = client.stream_events_cancellable(
+            request_id,
+            after_seq,
+            remaining,
+            Some(cancel_flag),
+            |ev| {
+                dispatch_event_record(
+                    ev,
+                    operation,
+                    expected_manifest_digest,
+                    expected_pod_uid,
+                    remote_prefix,
+                    local_root,
+                    &mut terminal,
+                )
+            },
+        );
 
         match stream_res {
             Ok(last_seq) => {
@@ -1238,6 +1301,10 @@ fn consume_remote_execution_events(
                     after_seq = last_seq;
                     last_activity = Instant::now();
                     backoff_ms = 25;
+                }
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+                    bail!("offload request `{request_id}` cancelled by signal");
                 }
                 if let Some(term) = terminal {
                     return Ok(term);
@@ -1255,8 +1322,16 @@ fn consume_remote_execution_events(
                     return Ok(term);
                 }
             }
+            Err(BrokerError::Cancelled) => {
+                let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+                bail!("offload request `{request_id}` cancelled by signal");
+            }
             Err(BrokerError::Protocol(msg)) => bail!("{msg}"),
             Err(err) => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+                    bail!("offload request `{request_id}` cancelled by signal");
+                }
                 consecutive_transport_errors += 1;
                 if consecutive_transport_errors > 5 {
                     bail!("remote request `{request_id}` lost broker connectivity: {err}");
@@ -1275,10 +1350,16 @@ fn consume_remote_execution_events(
                 }
             }
         }
-        let sleep_dur = Duration::from_millis(backoff_ms)
+        let mut sleep_remaining = Duration::from_millis(backoff_ms)
             .min(idle_timeout.saturating_sub(last_activity.elapsed()));
-        if !sleep_dur.is_zero() {
-            std::thread::sleep(sleep_dur);
+        while !sleep_remaining.is_zero() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+                bail!("offload request `{request_id}` cancelled by signal");
+            }
+            let slice = sleep_remaining.min(Duration::from_millis(50));
+            std::thread::sleep(slice);
+            sleep_remaining = sleep_remaining.saturating_sub(slice);
         }
         backoff_ms = (backoff_ms * 2).min(500);
     }

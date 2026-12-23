@@ -306,7 +306,11 @@ impl WorkerReconstructor {
             if prev.lease.pod_uid != lease.pod_uid && (!prev.active || !prev.clean_handoff) {
                 invalidated_reasons.push(StateInvalidationReason::WriterDiscontinuity);
             }
-        } else if self.paths.target_dir().exists() || self.paths.build_dir().exists() {
+        } else if self.paths.target_dir().exists()
+            || self.paths.build_dir().exists()
+            || self.paths.home_dir().exists()
+            || self.paths.cache_dir().exists()
+        {
             invalidated_reasons.push(StateInvalidationReason::MissingOrCorruptStateManifest);
         }
 
@@ -320,17 +324,21 @@ impl WorkerReconstructor {
             0
         };
 
-        // 5. Invalidate `/state/{target,build}` whenever continuity is broken.
+        // 5. Invalidate `/state/{target,build,home,cache}` whenever continuity is broken
+        //    so a sticky volume reassigned across owners/affinity keys can never carry
+        //    attacker-controlled `.config/nix/nix.conf` or user cache files into the next
+        //    `nix develop` invocation.
         if invalidated_reasons.is_empty() {
             fs::create_dir_all(self.paths.target_dir())?;
             fs::create_dir_all(self.paths.build_dir())?;
+            fs::create_dir_all(self.paths.home_dir())?;
+            fs::create_dir_all(self.paths.cache_dir())?;
         } else {
             reset_state_subdir(&self.paths.target_dir())?;
             reset_state_subdir(&self.paths.build_dir())?;
+            reset_state_subdir(&self.paths.home_dir())?;
+            reset_state_subdir(&self.paths.cache_dir())?;
         }
-        fs::create_dir_all(self.paths.home_dir())?;
-        fs::create_dir_all(self.paths.cache_dir())?;
-
         // 6. Compute monotonic timestamp for any modified/new files:
         //    `mtime >= max(worker_now, max(last_build_mtime, disk_target_max_mtime) + 1ms)`.
         let prev_mtime_ns = prev_state
@@ -775,9 +783,14 @@ fn max_mtime_in_dir(dir: &Path) -> u128 {
 }
 
 fn reset_state_subdir(dir: &Path) -> Result<()> {
-    if dir.exists() {
-        fs::remove_dir_all(dir)
-            .with_context(|| format!("invalidate state dir `{}`", dir.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            fs::remove_file(dir)
+                .with_context(|| format!("remove non-dir state entry `{}`", dir.display()))?;
+        } else {
+            fs::remove_dir_all(dir)
+                .with_context(|| format!("invalidate state dir `{}`", dir.display()))?;
+        }
     }
     fs::create_dir_all(dir).with_context(|| format!("recreate state dir `{}`", dir.display()))?;
     Ok(())
@@ -1857,35 +1870,83 @@ mod pod {
             if flag == "--locked" {
                 continue;
             }
+            let is_run_only_value_flag = matches!(
+                flag,
+                "--test-threads"
+                    | "--jobs"
+                    | "-j"
+                    | "--retries"
+                    | "--flaky-result"
+                    | "--max-fail"
+                    | "--run-ignored"
+                    | "--status-level"
+                    | "--final-status-level"
+                    | "--failure-output"
+                    | "--success-output"
+                    | "--max-progress-running"
+                    | "--stress-count"
+                    | "--stress-duration"
+                    | "--rerun"
+                    | "-R"
+                    | "--debugger"
+                    | "--tracer"
+                    | "--message-format-version"
+                    | "--show-progress"
+            );
+            let is_run_only_short_attached = (arg.starts_with("-j") && arg.len() > 2)
+                || (arg.starts_with("-R") && arg.len() > 2);
             if matches!(flag, "--message-format" | "--no-tests")
-                || (listing
-                    && matches!(
-                        flag,
-                        "--test-threads"
-                            | "--retries"
-                            | "--run-ignored"
-                            | "--status-level"
-                            | "--final-status-level"
-                    ))
+                || (listing && is_run_only_value_flag)
             {
                 if !arg.contains('=') {
                     args.next().context("missing Cargo option value")?;
                 }
                 continue;
             }
-            if listing && matches!(flag, "--fail-fast" | "--no-fail-fast" | "--no-capture") {
+            if listing
+                && (is_run_only_short_attached
+                    || matches!(
+                        flag,
+                        "--fail-fast"
+                            | "--no-fail-fast"
+                            | "--no-capture"
+                            | "--nocapture"
+                            | "--no-run"
+                            | "--hide-progress-bar"
+                            | "--no-input-handler"
+                            | "--no-output-indent"
+                    ))
+            {
                 continue;
             }
-            if listing
-                && arg == "-E"
-                && let Some(expr) = args.as_slice().first()
-                && job
-                    .test_filter
-                    .as_ref()
-                    .is_some_and(|f| f["excludeExpr"] == *expr || f["filterExpr"] == *expr)
-            {
-                args.next();
-                continue;
+            if listing {
+                let filter_val = if arg == "-E" || arg == "--filterset" {
+                    args.as_slice().first().map(|s| (s.as_str(), true))
+                } else if let Some(v) = arg
+                    .strip_prefix("--filterset=")
+                    .or_else(|| arg.strip_prefix("-E="))
+                {
+                    Some((v, false))
+                } else if arg.starts_with("-E") && arg.len() > 2 {
+                    Some((&arg[2..], false))
+                } else {
+                    None
+                };
+                if let Some((expr, consumes_next)) = filter_val
+                    && let Some(tf) = job.test_filter.as_ref()
+                    && (tf["effectiveFilterExpr"] == expr
+                        || tf["excludeExpr"] == expr
+                        || tf["filterExpr"] == expr)
+                {
+                    if consumes_next {
+                        args.next();
+                    }
+                    if let Some(user_expr) = tf["userFilterExpr"].as_str().filter(|s| !s.is_empty())
+                    {
+                        cmd.args(["-E", user_expr]);
+                    }
+                    continue;
+                }
             }
             cmd.arg(arg);
         }

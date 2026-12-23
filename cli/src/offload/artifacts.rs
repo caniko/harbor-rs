@@ -319,22 +319,103 @@ pub struct VerifiedArtifact {
     pub elf: Option<ElfInspection>,
 }
 
-/// Select the exact artifact(s) permitted for `operation` and `requested_bin`.
+/// Match a Cargo target selector pattern (`*`, `?`, or `[...]` character class,
+/// or exact name when no glob metacharacters appear).
+#[must_use]
+pub fn matches_cargo_target_pattern(pattern: &str, candidate: &str) -> bool {
+    if !pattern.contains(['*', '?', '[']) {
+        return pattern == candidate;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let c: Vec<char> = candidate.chars().collect();
+    glob_match_slice(&p, &c)
+}
+
+fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
+    let mut pat_idx = 0usize;
+    let mut text_idx = 0usize;
+    let mut star_pat_idx: Option<usize> = None;
+    let mut star_text_idx = 0usize;
+    while text_idx < text.len() {
+        if pat_idx < pat.len() && pat[pat_idx] == '*' {
+            star_pat_idx = Some(pat_idx);
+            star_text_idx = text_idx;
+            pat_idx += 1;
+        } else if pat_idx < pat.len() && (pat[pat_idx] == '?' || pat[pat_idx] == text[text_idx]) {
+            pat_idx += 1;
+            text_idx += 1;
+        } else if pat_idx < pat.len()
+            && pat[pat_idx] == '['
+            && let Some((matched, consumed)) = match_char_class(&pat[pat_idx + 1..], text[text_idx])
+            && matched
+        {
+            pat_idx += 1 + consumed;
+            text_idx += 1;
+        } else if let Some(saved_pat) = star_pat_idx {
+            pat_idx = saved_pat + 1;
+            star_text_idx += 1;
+            text_idx = star_text_idx;
+        } else {
+            return false;
+        }
+    }
+    while pat_idx < pat.len() && pat[pat_idx] == '*' {
+        pat_idx += 1;
+    }
+    pat_idx == pat.len()
+}
+
+fn match_char_class(rest: &[char], ch: char) -> Option<(bool, usize)> {
+    let mut idx = 0usize;
+    let negated = if matches!(rest.first(), Some('!' | '^')) {
+        idx += 1;
+        true
+    } else {
+        false
+    };
+    let mut matched = false;
+    let start = idx;
+    while idx < rest.len() {
+        if rest[idx] == ']' && idx > start {
+            return Some((if negated { !matched } else { matched }, idx + 1));
+        }
+        if idx + 2 < rest.len() && rest[idx + 1] == '-' && rest[idx + 2] != ']' {
+            if ch >= rest[idx] && ch <= rest[idx + 2] {
+                matched = true;
+            }
+            idx += 3;
+        } else {
+            if ch == rest[idx] {
+                matched = true;
+            }
+            idx += 1;
+        }
+    }
+    None
+}
+
+/// Select the exact artifact(s) permitted for `operation` and `requested_bins`.
 ///
 /// For `cargo run`:
 /// - When `--bin <NAME>` / `--example <NAME>` was requested, selects ONLY that exact name
 ///   (refusing missing or duplicate matches).
 /// - When no `--bin` was specified, requires an unambiguous single artifact (refusing 0 or >1).
-pub fn select_artifacts_for_operation<'a>(
+///
+/// For `cargo build --fetch-artifacts`:
+/// - Supports multiple `--bin` / `--example` selectors and Cargo glob patterns (`tool-*`).
+/// - When no selector was specified, selects all returned executable artifacts.
+pub fn select_artifacts_for_targets<'a>(
     operation: OffloadOperation,
-    requested_bin: Option<&str>,
+    requested_bins: &[String],
     artifacts: &'a [ArtifactDescriptor],
 ) -> Result<Vec<&'a ArtifactDescriptor>> {
     match operation {
         OffloadOperation::CargoRun => {
-            if let Some(target_name) = requested_bin {
-                let matches: Vec<&ArtifactDescriptor> =
-                    artifacts.iter().filter(|a| a.name == target_name).collect();
+            if let Some(target_name) = requested_bins.last() {
+                let matches: Vec<&ArtifactDescriptor> = artifacts
+                    .iter()
+                    .filter(|a| a.name == *target_name)
+                    .collect();
                 match matches.len() {
                     1 => Ok(matches),
                     0 => bail!(
@@ -355,24 +436,43 @@ pub fn select_artifacts_for_operation<'a>(
             }
         }
         OffloadOperation::CargoBuild => {
-            if let Some(target_name) = requested_bin {
-                let matches: Vec<&ArtifactDescriptor> =
-                    artifacts.iter().filter(|a| a.name == target_name).collect();
-                if matches.is_empty() {
+            if requested_bins.is_empty() {
+                return Ok(artifacts.iter().collect());
+            }
+            for pattern in requested_bins {
+                if !artifacts
+                    .iter()
+                    .any(|a| matches_cargo_target_pattern(pattern, &a.name))
+                {
                     bail!(
-                        "remote `cargo build --fetch-artifacts` did not return requested target `{target_name}`"
+                        "remote `cargo build --fetch-artifacts` did not return requested target `{pattern}`"
                     );
                 }
-                Ok(matches)
-            } else {
-                Ok(artifacts.iter().collect())
             }
+            Ok(artifacts
+                .iter()
+                .filter(|a| {
+                    requested_bins
+                        .iter()
+                        .any(|pattern| matches_cargo_target_pattern(pattern, &a.name))
+                })
+                .collect())
         }
         _ => bail!(
             "artifact fetching is forbidden for operation `{}`",
             operation.as_str()
         ),
     }
+}
+
+/// Select the exact artifact(s) permitted for `operation` and an optional single `requested_bin`.
+pub fn select_artifacts_for_operation<'a>(
+    operation: OffloadOperation,
+    requested_bin: Option<&str>,
+    artifacts: &'a [ArtifactDescriptor],
+) -> Result<Vec<&'a ArtifactDescriptor>> {
+    let targets: Vec<String> = requested_bin.into_iter().map(ToString::to_string).collect();
+    select_artifacts_for_targets(operation, &targets, artifacts)
 }
 
 /// Resolve the local artifact installation root (`$XDG_CACHE_HOME/harbor-rs/artifacts`).
@@ -641,7 +741,7 @@ pub fn fetch_and_install_artifacts(
     request_id: &str,
     expected_manifest_digest: &str,
     operation: OffloadOperation,
-    requested_bin: Option<&str>,
+    requested_bins: &[String],
     terminal: &TerminalResult,
     host: &HostRuntimeSpec,
     sig_verifier: &dyn ArtifactSignatureVerifier,
@@ -651,7 +751,7 @@ pub fn fetch_and_install_artifacts(
 ) -> Result<Vec<VerifiedArtifact>> {
     validate_cache_root_outside_workspace(cache_root, workspace_root)?;
 
-    let selected = select_artifacts_for_operation(operation, requested_bin, &terminal.artifacts)?;
+    let selected = select_artifacts_for_targets(operation, requested_bins, &terminal.artifacts)?;
     if selected.is_empty() {
         return Ok(Vec::new());
     }
@@ -710,22 +810,46 @@ pub fn execute_verified_artifact(
     local_cwd: &Path,
     local_run_args: &[String],
 ) -> Result<i32> {
+    execute_verified_artifact_with_env(artifact, local_cwd, local_run_args, &BTreeMap::new())
+}
+
+/// Execute a verified locally installed executable inside the local working directory
+/// and dev-shell environment, populating Cargo's runtime `CARGO*` package metadata
+/// variables and passing post-`--` arguments kept strictly local.
+pub fn execute_verified_artifact_with_env(
+    artifact: &VerifiedArtifact,
+    local_cwd: &Path,
+    local_run_args: &[String],
+    cargo_env: &BTreeMap<String, String>,
+) -> Result<i32> {
     if artifact.elf.is_none() && cfg!(target_os = "linux") {
         bail!(
             "refusing to execute unverified non-ELF artifact `{}`",
             artifact.installed_path.display()
         );
     }
-    let status = Command::new(&artifact.installed_path)
-        .current_dir(local_cwd)
-        .args(local_run_args)
-        .status()
-        .with_context(|| {
-            format!(
-                "failed to execute verified artifact `{}`",
-                artifact.installed_path.display()
-            )
-        })?;
+    let mut attempt = 0u32;
+    let status = loop {
+        let mut cmd = Command::new(&artifact.installed_path);
+        cmd.current_dir(local_cwd)
+            .envs(cargo_env)
+            .args(local_run_args);
+        match cmd.status() {
+            Ok(status) => break status,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to execute verified artifact `{}`",
+                        artifact.installed_path.display()
+                    )
+                });
+            }
+        }
+    };
     Ok(status.code().unwrap_or(1))
 }
 

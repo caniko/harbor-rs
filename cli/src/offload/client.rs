@@ -9,6 +9,7 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -57,6 +58,8 @@ pub enum BrokerError {
     Conflict { reason: String },
     /// Ambiguous transport/EOF/timeout or `502`/`503`/`504` upstream failure AFTER `start` was transmitted.
     AmbiguousStart(String),
+    /// Caller interrupted the request via SIGINT/SIGTERM.
+    Cancelled,
     /// Unexpected HTTP status or malformed payload.
     Protocol(String),
 }
@@ -81,6 +84,7 @@ impl std::fmt::Display for BrokerError {
             Self::AmbiguousStart(msg) => {
                 write!(f, "ambiguous start acknowledgement: {msg}")
             }
+            Self::Cancelled => write!(f, "broker request cancelled by signal"),
             Self::Protocol(msg) => write!(f, "broker protocol error: {msg}"),
         }
     }
@@ -343,11 +347,32 @@ impl BrokerClient {
         request_id: &str,
         after_seq: u64,
         idle_timeout: Duration,
+        on_event: F,
+    ) -> std::result::Result<u64, BrokerError>
+    where
+        F: FnMut(EventRecord) -> Result<()>,
+    {
+        self.stream_events_cancellable(request_id, after_seq, idle_timeout, None, on_event)
+    }
+
+    /// Stream ordered NDJSON events while polling `cancel_flag` on bounded read slices
+    /// and between every event so SIGINT/SIGTERM aborts promptly even on quiet or
+    /// continuously emitting long-lived streams.
+    #[cfg(unix)]
+    pub fn stream_events_cancellable<F>(
+        &self,
+        request_id: &str,
+        after_seq: u64,
+        idle_timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
         mut on_event: F,
     ) -> std::result::Result<u64, BrokerError>
     where
         F: FnMut(EventRecord) -> Result<()>,
     {
+        if is_cancelled(cancel_flag) {
+            return Err(BrokerError::Cancelled);
+        }
         let deadline = Instant::now() + idle_timeout;
         let mut stream = self.connect_verified(deadline, idle_timeout)?;
         let path = format!("/v1/requests/{request_id}/events?after={after_seq}");
@@ -360,13 +385,12 @@ impl BrokerClient {
         stream
             .write_all(req.as_bytes())
             .map_err(|e| BrokerError::Unavailable(format!("write events request: {e}")))?;
-        stream
-            .set_read_timeout(Some(idle_timeout))
-            .map_err(|e| BrokerError::Unavailable(e.to_string()))?;
 
         let idle_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
-        let (head, leftover) = read_http_head(&mut stream, Some(deadline), idle_ms, false)?;
-        let mut chained = BufReader::new(Cursor::new(leftover).chain(stream));
+        let (head, leftover) =
+            read_http_head_cancellable(&mut stream, Some(deadline), idle_ms, false, cancel_flag)?;
+        let body_reader = CancellableUnixReader::new(stream, idle_timeout, cancel_flag);
+        let mut chained = BufReader::new(Cursor::new(leftover).chain(body_reader));
         if head.status != 200 {
             let body = read_chained_body(&mut chained, &head);
             return Err(map_http_error(head.status, &body));
@@ -376,13 +400,13 @@ impl BrokerClient {
         if head.chunked {
             let mut chunk_reader = ChunkedReader::new(&mut chained);
             let mut line_reader = BufReader::new(&mut chunk_reader);
-            consume_ndjson_lines(&mut line_reader, &mut last_seq, &mut on_event)?;
+            consume_ndjson_lines(&mut line_reader, &mut last_seq, cancel_flag, &mut on_event)?;
         } else if let Some(len) = head.content_length {
             let mut limited = (&mut chained).take(len);
             let mut line_reader = BufReader::new(&mut limited);
-            consume_ndjson_lines(&mut line_reader, &mut last_seq, &mut on_event)?;
+            consume_ndjson_lines(&mut line_reader, &mut last_seq, cancel_flag, &mut on_event)?;
         } else {
-            consume_ndjson_lines(&mut chained, &mut last_seq, &mut on_event)?;
+            consume_ndjson_lines(&mut chained, &mut last_seq, cancel_flag, &mut on_event)?;
         }
         Ok(last_seq)
     }
@@ -391,9 +415,25 @@ impl BrokerClient {
     #[cfg(not(unix))]
     pub fn stream_events<F>(
         &self,
+        request_id: &str,
+        after_seq: u64,
+        idle_timeout: Duration,
+        on_event: F,
+    ) -> std::result::Result<u64, BrokerError>
+    where
+        F: FnMut(EventRecord) -> Result<()>,
+    {
+        self.stream_events_cancellable(request_id, after_seq, idle_timeout, None, on_event)
+    }
+
+    /// Non-Unix stub for cancellable event streaming.
+    #[cfg(not(unix))]
+    pub fn stream_events_cancellable<F>(
+        &self,
         _request_id: &str,
         _after_seq: u64,
         _idle_timeout: Duration,
+        _cancel_flag: Option<&AtomicBool>,
         _on_event: F,
     ) -> std::result::Result<u64, BrokerError>
     where
@@ -703,6 +743,98 @@ fn refresh_stream_read_timeout(
     Ok(())
 }
 
+#[cfg(unix)]
+const STREAM_CANCEL_POLL_SLICE: Duration = Duration::from_millis(100);
+
+fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
+    cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+#[cfg(unix)]
+struct CancellableUnixReader<'a> {
+    stream: std::os::unix::net::UnixStream,
+    idle_timeout: Duration,
+    last_activity: Instant,
+    cancel_flag: Option<&'a AtomicBool>,
+}
+
+#[cfg(unix)]
+impl<'a> CancellableUnixReader<'a> {
+    fn new(
+        stream: std::os::unix::net::UnixStream,
+        idle_timeout: Duration,
+        cancel_flag: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            idle_timeout,
+            last_activity: Instant::now(),
+            cancel_flag,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Read for CancellableUnixReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if is_cancelled(self.cancel_flag) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "cancelled by signal",
+                ));
+            }
+            let elapsed = self.last_activity.elapsed();
+            if elapsed >= self.idle_timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "event stream idle timeout exceeded",
+                ));
+            }
+            let rem = self.idle_timeout.saturating_sub(elapsed);
+            let slice = if self.cancel_flag.is_some() {
+                rem.min(STREAM_CANCEL_POLL_SLICE)
+            } else {
+                rem
+            };
+            self.stream.set_read_timeout(Some(slice))?;
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.last_activity = Instant::now();
+                    }
+                    return Ok(n);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if is_cancelled(self.cancel_flag) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "cancelled by signal",
+                        ));
+                    }
+                    if self.last_activity.elapsed() >= self.idle_timeout {
+                        return Err(e);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    if is_cancelled(self.cancel_flag) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "cancelled by signal",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Read HTTP/1.1 response headers with strict absolute deadline enforcement on EVERY
 /// raw `read()` call so slow-loris 1-byte tricklers can never outlive `deadline`.
 /// Returns `(HttpHead, leftover_body_bytes)`.
@@ -713,16 +845,73 @@ fn read_http_head(
     budget_ms: u64,
     ambiguous_after_send: bool,
 ) -> std::result::Result<(HttpHead, Vec<u8>), BrokerError> {
+    read_http_head_cancellable(stream, deadline, budget_ms, ambiguous_after_send, None)
+}
+
+#[cfg(unix)]
+fn read_http_head_cancellable(
+    stream: &mut std::os::unix::net::UnixStream,
+    deadline: Option<Instant>,
+    budget_ms: u64,
+    ambiguous_after_send: bool,
+    cancel_flag: Option<&AtomicBool>,
+) -> std::result::Result<(HttpHead, Vec<u8>), BrokerError> {
     const MAX_HEADER_BYTES: usize = 64 * 1024;
     let start = Instant::now();
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
 
     let header_end = loop {
-        refresh_stream_read_timeout(stream, deadline, budget_ms, ambiguous_after_send)?;
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| map_io_error(&e, start, budget_ms, ambiguous_after_send))?;
+        if is_cancelled(cancel_flag) {
+            return Err(BrokerError::Cancelled);
+        }
+        if let Some(dl) = deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return Err(if ambiguous_after_send {
+                    BrokerError::AmbiguousStart(
+                        "timed out waiting for start acknowledgement".to_string(),
+                    )
+                } else {
+                    BrokerError::BudgetExceeded {
+                        elapsed_ms: budget_ms,
+                        budget_ms,
+                    }
+                });
+            }
+            let rem = dl.saturating_duration_since(now);
+            let slice = if cancel_flag.is_some() {
+                rem.min(STREAM_CANCEL_POLL_SLICE)
+            } else {
+                rem
+            };
+            stream
+                .set_read_timeout(Some(slice))
+                .map_err(|e| BrokerError::Unavailable(e.to_string()))?;
+        }
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e)
+                if cancel_flag.is_some()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+            {
+                if is_cancelled(cancel_flag) {
+                    return Err(BrokerError::Cancelled);
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Err(map_io_error(&e, start, budget_ms, ambiguous_after_send));
+                }
+                continue;
+            }
+            Err(e) => return Err(map_io_error(&e, start, budget_ms, ambiguous_after_send)),
+        };
         if n == 0 {
             return Err(if ambiguous_after_send {
                 BrokerError::AmbiguousStart("connection closed before HTTP response".to_string())
@@ -1006,6 +1195,7 @@ fn map_http_error(status: u16, body: &[u8]) -> BrokerError {
 fn consume_ndjson_lines<R, F>(
     reader: &mut R,
     last_seq: &mut u64,
+    cancel_flag: Option<&AtomicBool>,
     on_event: &mut F,
 ) -> std::result::Result<(), BrokerError>
 where
@@ -1014,10 +1204,20 @@ where
 {
     let mut line = String::new();
     loop {
+        if is_cancelled(cancel_flag) {
+            return Err(BrokerError::Cancelled);
+        }
         line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| BrokerError::Unavailable(format!("read event stream: {e}")))?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) if is_cancelled(cancel_flag) => {
+                let _ = e;
+                return Err(BrokerError::Cancelled);
+            }
+            Err(e) => {
+                return Err(BrokerError::Unavailable(format!("read event stream: {e}")));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -1031,6 +1231,9 @@ where
             *last_seq = ev.seq;
         }
         on_event(ev).map_err(|e| BrokerError::Protocol(e.to_string()))?;
+        if is_cancelled(cancel_flag) {
+            return Err(BrokerError::Cancelled);
+        }
     }
     Ok(())
 }

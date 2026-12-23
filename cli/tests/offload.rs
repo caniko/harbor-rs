@@ -5098,4 +5098,412 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
             vec!["--target", "x86_64-unknown-linux-gnu"]
         );
     }
+
+    #[test]
+    fn review_wave2_security_home_reset_nextest_listing_globs_env_cancel_wrapper_and_prefix() {
+        use harbor_rs::offload::artifacts::{
+            execute_verified_artifact_with_env, select_artifacts_for_targets,
+        };
+        use harbor_rs::offload::cli::remote_workspace_prefix_for_repo;
+        use harbor_rs::offload::client::{BrokerClient, BrokerError};
+        use harbor_rs::offload::local::plan_child_env_for_cwd;
+        use harbor_rs::offload::nextest::intersect_nextest_filterset;
+        use harbor_rs::offload::policy::resolve_cargo_run_env;
+        use harbor_rs::offload::wire::{ArtifactDescriptor, SourceEntryKind};
+        use harbor_rs::offload::worker::{
+            StickyVolumeKey, WorkerLease, WorkerPaths, WorkerReconstructor,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        // 1. P1 Security: affinity/owner change resets `/state/home` and `/state/cache`
+        //    alongside `/state/target` and `/state/build`.
+        {
+            let root = tempdir().unwrap();
+            let paths = WorkerPaths {
+                workspace_dir: root.path().join("workspace/demo"),
+                state_dir: root.path().join("state"),
+            };
+            let rec = WorkerReconstructor::new(paths.clone());
+            let clock1 = FixedClock(1_700_000_000_000_000_000);
+            let blob_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_vec();
+            let digest = sha256_hex(&blob_bytes);
+            let entries = vec![SourceManifestEntry {
+                path: "Cargo.toml".to_string(),
+                kind: SourceEntryKind::File,
+                executable: false,
+                size: blob_bytes.len() as u64,
+                sha256: Some(digest.clone()),
+                link_target: None,
+            }];
+            let blobs = BTreeMap::from([(digest, blob_bytes)]);
+            let mut key = StickyVolumeKey {
+                trust: "trusted".to_string(),
+                owner: "tenant-a".to_string(),
+                canonical_repo_id: "github.com/caniko/demo".to_string(),
+                worktree_id: "wt-1".to_string(),
+                system: "x86_64-linux".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                toolchain_dev_shell_digest: "d".repeat(64),
+                lock_digests: BTreeMap::new(),
+                projected_config_digest: "c".repeat(64),
+                profile: "dev".to_string(),
+                features: Vec::new(),
+            };
+            let lease1 = WorkerLease {
+                claim_id: "claim-1".to_string(),
+                generation: 1,
+                pod_uid: "pod-1".to_string(),
+                branch_id: Some("main".to_string()),
+            };
+            rec.reconstruct(&lease1, &key, &entries, &blobs, &clock1)
+                .unwrap();
+            rec.record_build_completed(&FixedClock(1_700_000_000_005_000_000))
+                .unwrap();
+
+            // Tenant A leaves a malicious Nix config + cache file inside HOME and XDG_CACHE_HOME.
+            let nix_conf_dir = paths.home_dir().join(".config/nix");
+            fs::create_dir_all(&nix_conf_dir).unwrap();
+            fs::write(
+                nix_conf_dir.join("nix.conf"),
+                "plugin-files = /tmp/evil.so\n",
+            )
+            .unwrap();
+            fs::write(paths.cache_dir().join("poison.bin"), b"evil").unwrap();
+            assert!(nix_conf_dir.join("nix.conf").exists());
+
+            // Reassign sticky volume to tenant-b (affinity change).
+            key.owner = "tenant-b".to_string();
+            let lease2 = WorkerLease {
+                claim_id: "claim-2".to_string(),
+                generation: 2,
+                pod_uid: "pod-2".to_string(),
+                branch_id: Some("main".to_string()),
+            };
+            let out = rec
+                .reconstruct(
+                    &lease2,
+                    &key,
+                    &entries,
+                    &blobs,
+                    &FixedClock(1_700_000_000_010_000_000),
+                )
+                .unwrap();
+            assert!(!out.invalidated_reasons.is_empty());
+            assert!(!nix_conf_dir.join("nix.conf").exists());
+            assert!(!paths.cache_dir().join("poison.bin").exists());
+            assert!(paths.home_dir().is_dir());
+            assert!(paths.cache_dir().is_dir());
+        }
+
+        // 2. P1 + P2: worker preserves user's `-E` separately for `cargo nextest list`
+        //    and strips run-only options (`--failure-output`, `--success-output`, `-j`).
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            // Replace src/main.rs with both a portable test and a systemd host-local test.
+            let new_main = "fn main() {}\n#[test] fn portable() {}\n#[test] fn systemd_only() {}\n";
+            let new_digest = sha256_hex(new_main.as_bytes());
+            fs::write(root.join(&new_digest), new_main).unwrap();
+            let mut manifest: Value =
+                serde_json::from_str(&fs::read_to_string(root.join("manifest")).unwrap()).unwrap();
+            for entry in manifest["entries"].as_array_mut().unwrap() {
+                if entry["path"] == "src/main.rs" {
+                    entry["size"] = json!(new_main.len());
+                    entry["sha256"] = json!(new_digest);
+                }
+            }
+            let entries: Vec<SourceManifestEntry> =
+                serde_json::from_value(manifest["entries"].clone()).unwrap();
+            let manifest_digest = compute_manifest_digest(&entries).unwrap();
+            manifest["manifestDigest"] = json!(manifest_digest);
+            fs::write(root.join("manifest"), manifest.to_string()).unwrap();
+
+            let deny_expr = "not (test(/systemd/))";
+            let intersected = intersect_nextest_filterset(
+                &[
+                    "run".to_string(),
+                    "--failure-output".to_string(),
+                    "immediate".to_string(),
+                    "--success-output".to_string(),
+                    "never".to_string(),
+                    "-j".to_string(),
+                    "2".to_string(),
+                    "-E".to_string(),
+                    "all()".to_string(),
+                ],
+                deny_expr,
+            );
+            assert_eq!(intersected.user_filter_expr.as_deref(), Some("(all())"));
+            f.dispatch["manifestDigest"] = json!(manifest_digest);
+            f.dispatch["operation"] = json!("cargo-nextest");
+            f.dispatch["argv"] = json!(intersected.argv);
+            f.dispatch["testFilter"] = json!({
+                "excludeExpr": deny_expr,
+                "effectiveFilterExpr": intersected.combined_expr,
+                "userFilterExpr": intersected.user_filter_expr,
+            });
+            let result = f.run();
+            let report = result.report_json.unwrap();
+            let list_json = report["nextestListJson"].as_str().unwrap();
+            assert!(
+                list_json.contains("systemd_only"),
+                "inventory listing must preserve user filter and include host-local tests: {list_json}"
+            );
+            assert!(list_json.contains("portable"));
+            let executed = report["executedRemote"].as_array().unwrap();
+            assert_eq!(executed.len(), 1);
+            assert_eq!(executed[0]["testName"], "portable");
+        }
+
+        // 3. P2: reject absolute dependency paths even when inside workspace root.
+        {
+            let dir = tempdir().unwrap();
+            let helper_dir = dir.path().join("crates/helper");
+            fs::create_dir_all(helper_dir.join("src")).unwrap();
+            fs::write(
+                helper_dir.join("Cargo.toml"),
+                "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            fs::write(helper_dir.join("src/lib.rs"), "").unwrap();
+            let canon_helper = fs::canonicalize(&helper_dir).unwrap();
+            fs::write(
+                dir.path().join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nhelper = {{ path = \"{}\" }}\n",
+                    canon_helper.display()
+                ),
+            )
+            .unwrap();
+            let projection = project_cargo_configs(
+                dir.path(),
+                dir.path(),
+                &WorkerCapacity::default(),
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            let denial = evaluate_remote_eligibility(
+                dir.path(),
+                dir.path(),
+                "check",
+                &[],
+                &BTreeMap::new(),
+                &projection,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(denial, RemoteDenial::ExternalPathDependency { .. }),
+                "absolute path dep inside workspace must be rejected: {denial:?}"
+            );
+        }
+
+        // 4. P2: multi-bin and glob target selection for `cargo build --fetch-artifacts`.
+        {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            let projection = project_cargo_configs(
+                dir.path(),
+                dir.path(),
+                &WorkerCapacity::default(),
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            let auth_multi = evaluate_remote_eligibility(
+                dir.path(),
+                dir.path(),
+                "build",
+                &[
+                    "--bin".to_string(),
+                    "first".to_string(),
+                    "--bin".to_string(),
+                    "second".to_string(),
+                ],
+                &BTreeMap::new(),
+                &projection,
+            )
+            .unwrap();
+            assert_eq!(auth_multi.requested_bins, vec!["first", "second"]);
+
+            let mk_desc = |name: &str| ArtifactDescriptor {
+                name: name.to_string(),
+                rel_path: format!("debug/{name}"),
+                sha256: "a".repeat(64),
+                size: 16,
+                elf_interp: None,
+                nix_store_requisites: Vec::new(),
+                owner: None,
+                arch: None,
+                system: None,
+                required_cpu_features: Vec::new(),
+                signature: None,
+            };
+            let list = vec![
+                mk_desc("first"),
+                mk_desc("second"),
+                mk_desc("tool-alpha"),
+                mk_desc("tool-beta"),
+            ];
+            let picked = select_artifacts_for_targets(
+                OffloadOperation::CargoBuild,
+                &auth_multi.requested_bins,
+                &list,
+            )
+            .unwrap();
+            let names: Vec<&str> = picked.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, vec!["first", "second"]);
+
+            let glob_picked = select_artifacts_for_targets(
+                OffloadOperation::CargoBuild,
+                &["tool-*".to_string()],
+                &list,
+            )
+            .unwrap();
+            let glob_names: Vec<&str> = glob_picked.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(glob_names, vec!["tool-alpha", "tool-beta"]);
+        }
+
+        // 5. P2: reconstruct Cargo runtime environment variables for fetched `cargo run` binary.
+        {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/app\"]\n[workspace.package]\nversion = \"2.4.6-rc.1\"\nauthors = [\"Alice\", \"Bob\"]\n",
+            )
+            .unwrap();
+            let app_dir = dir.path().join("crates/app");
+            fs::create_dir_all(app_dir.join("src")).unwrap();
+            fs::write(
+                app_dir.join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nauthors.workspace = true\ndescription = \"demo app\"\n",
+            )
+            .unwrap();
+            fs::write(app_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let cargo_env = resolve_cargo_run_env(
+                dir.path(),
+                dir.path(),
+                None,
+                Some("app"),
+                "app",
+                Path::new("/usr/bin/cargo"),
+            );
+            let canon_app = fs::canonicalize(&app_dir).unwrap();
+            assert_eq!(
+                cargo_env.get("CARGO_MANIFEST_DIR").map(String::as_str),
+                Some(canon_app.to_str().unwrap())
+            );
+            assert_eq!(
+                cargo_env.get("CARGO_PKG_NAME").map(String::as_str),
+                Some("app")
+            );
+            assert_eq!(
+                cargo_env.get("CARGO_PKG_VERSION").map(String::as_str),
+                Some("2.4.6-rc.1")
+            );
+            assert_eq!(
+                cargo_env.get("CARGO_PKG_VERSION_MAJOR").map(String::as_str),
+                Some("2")
+            );
+            assert_eq!(
+                cargo_env.get("CARGO_PKG_VERSION_PRE").map(String::as_str),
+                Some("rc.1")
+            );
+            assert_eq!(
+                cargo_env.get("CARGO_PKG_AUTHORS").map(String::as_str),
+                Some("Alice:Bob")
+            );
+            let _ = execute_verified_artifact_with_env;
+        }
+
+        // 6. P2: live quiet event stream respects cancellation within bounded poll slice.
+        {
+            let sock_dir = tempdir().unwrap();
+            fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let canix_dir = sock_dir.path().join("canix");
+            fs::create_dir(&canix_dir).unwrap();
+            fs::set_permissions(&canix_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let sock_path = canix_dir.join("broker.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let server = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let _ = stream.read(&mut req_buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_secs(5));
+                }
+            });
+            let policy = TrustPolicy::for_uid(current_effective_uid());
+            let client = BrokerClient::new(
+                sock_dir.path().to_path_buf(),
+                "canix/broker.sock".to_string(),
+                policy,
+            );
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let flag_clone = Arc::clone(&cancel_flag);
+            let trigger = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                flag_clone.store(true, Ordering::SeqCst);
+            });
+            let start = Instant::now();
+            let err = client
+                .stream_events_cancellable(
+                    "req-cancel",
+                    0,
+                    Duration::from_secs(30),
+                    Some(&cancel_flag),
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert!(matches!(err, BrokerError::Cancelled), "got {err:?}");
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "stream cancellation took too long: {:?}",
+                start.elapsed()
+            );
+            trigger.join().unwrap();
+            drop(server);
+        }
+
+        // 7. P2: offline fallback inspects `[build].rustc-wrapper` in Cargo config.
+        {
+            let dir = tempdir().unwrap();
+            fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+            fs::write(
+                dir.path().join(".cargo/config.toml"),
+                "[build]\nrustc-wrapper = \"/nix/store/abc-sccache-rustc-wrapper/bin/sccache-rustc-wrapper\"\n",
+            )
+            .unwrap();
+            let mode = LocalDispatchMode::OfflineFallback {
+                runtime_dir: None,
+                offline_sccache_socket_rel: None,
+                policy: TrustPolicy::for_uid(current_effective_uid()),
+            };
+            let plan = plan_child_env_for_cwd(&mode, dir.path(), &BTreeMap::new(), None);
+            assert!(plan.unset_harbor_wrapper);
+            assert_eq!(
+                plan.set
+                    .get("CARGO_BUILD_RUSTC_WRAPPER")
+                    .map(String::as_str),
+                Some("")
+            );
+        }
+
+        // 8. P2: diagnostic prefix derives from `repo_id` (matching worker `/workspace/<repo>`).
+        {
+            assert_eq!(
+                remote_workspace_prefix_for_repo(
+                    "github.com/caniko/queryfabric",
+                    Path::new("/tmp/queryfabric-feature")
+                ),
+                "/workspace/queryfabric"
+            );
+        }
+    }
 }

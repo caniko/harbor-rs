@@ -82,8 +82,13 @@ pub struct AuthorizedInvocation {
     pub local_run_args: Vec<String>,
     /// Explicit `-j` / `--jobs` / `--test-threads` passed on the CLI, if any.
     pub explicit_cli_jobs: Option<u32>,
-    /// Explicitly requested executable name (`--bin <NAME>` or `--example <NAME>`) for `cargo run`.
+    /// Explicitly requested single executable name (`--bin <NAME>` or `--example <NAME>`)
+    /// for `cargo run` (or a single non-glob build selector).
     pub requested_bin: Option<String>,
+    /// Full ordered list of `--bin` / `--example` selectors (including multi-target and globs).
+    pub requested_bins: Vec<String>,
+    /// Explicitly selected package name (`-p` / `--package`), if any.
+    pub selected_package: Option<String>,
     /// Requested `--target` triples from CLI / env / config.
     pub target_triples: Vec<String>,
     /// Optional explicit `--manifest-path` normalized relative to workspace root.
@@ -259,6 +264,7 @@ pub fn evaluate_remote_eligibility(
 
     let mut explicit_cli_jobs: Option<u32> = None;
     let mut requested_bin = None;
+    let mut requested_bins = Vec::new();
     let mut selected_package = None;
     let mut has_cli_target = false;
     let mut target_triples = Vec::new();
@@ -322,13 +328,13 @@ pub fn evaluate_remote_eligibility(
             continue;
         }
         if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--bin") {
-            requested_bin = Some(val.clone());
+            requested_bins.push(val.clone());
             rewritten_cargo_args.push("--bin".to_string());
             rewritten_cargo_args.push(val);
             continue;
         }
         if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--example") {
-            requested_bin = Some(val.clone());
+            requested_bins.push(val.clone());
             rewritten_cargo_args.push("--example".to_string());
             rewritten_cargo_args.push(val);
             continue;
@@ -350,18 +356,23 @@ pub fn evaluate_remote_eligibility(
         idx += 1;
     }
 
-    if operation == OffloadOperation::CargoRun
-        && requested_bin.is_none()
-        && let Some(default_run) = resolve_default_run_bin(
-            &canonical_root,
-            &canonical_cwd,
-            manifest_rel_path.as_deref(),
-            selected_package.as_deref(),
-        )
-    {
-        requested_bin = Some(default_run.clone());
-        rewritten_cargo_args.push("--bin".to_string());
-        rewritten_cargo_args.push(default_run);
+    if operation == OffloadOperation::CargoRun {
+        requested_bin = requested_bins.last().cloned();
+        if requested_bin.is_none()
+            && let Some(default_run) = resolve_default_run_bin(
+                &canonical_root,
+                &canonical_cwd,
+                manifest_rel_path.as_deref(),
+                selected_package.as_deref(),
+            )
+        {
+            requested_bin = Some(default_run.clone());
+            requested_bins.push(default_run.clone());
+            rewritten_cargo_args.push("--bin".to_string());
+            rewritten_cargo_args.push(default_run);
+        }
+    } else if requested_bins.len() == 1 && !requested_bins[0].contains(['*', '?', '[']) {
+        requested_bin = Some(requested_bins[0].clone());
     }
 
     if let Some(env_target) = env_vars.get("CARGO_BUILD_TARGET") {
@@ -435,6 +446,8 @@ pub fn evaluate_remote_eligibility(
         local_run_args,
         explicit_cli_jobs,
         requested_bin,
+        requested_bins,
+        selected_package,
         target_triples,
         manifest_rel_path,
     })
@@ -728,11 +741,16 @@ fn check_dep_table(
             .and_then(Item::as_str);
         if let Some(raw_path) = path_str {
             let dep_path = Path::new(raw_path);
-            let joined = if dep_path.is_absolute() {
-                dep_path.to_path_buf()
-            } else {
-                manifest_dir.join(dep_path)
-            };
+            // Absolute path dependencies cannot survive relocation to `/workspace/<repo>`
+            // on the remote worker even if they point inside the local checkout.
+            if dep_path.is_absolute() {
+                return Err(RemoteDenial::ExternalPathDependency {
+                    manifest: rel_manifest.to_string(),
+                    dep: dep_name.to_string(),
+                    path: raw_path.to_string(),
+                });
+            }
+            let joined = manifest_dir.join(dep_path);
             let normalized = lexical_normalize(&joined);
             let escapes = !normalized.starts_with(canonical_root)
                 || (normalized.exists()
@@ -843,6 +861,283 @@ fn resolve_default_run_bin(
         }
     }
     None
+}
+
+/// Reconstruct Cargo's runtime `CARGO*` package environment variables for local
+/// execution of a remotely built `cargo run` executable using local checkout paths.
+#[must_use]
+pub fn resolve_cargo_run_env(
+    workspace_root: &Path,
+    local_cwd: &Path,
+    manifest_rel_path: Option<&str>,
+    selected_package: Option<&str>,
+    bin_name: &str,
+    cargo_bin: &Path,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("CARGO".to_string(), cargo_bin.display().to_string());
+
+    let canonical_root =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_cwd = fs::canonicalize(local_cwd).unwrap_or_else(|_| local_cwd.to_path_buf());
+    let Some((manifest_path, pkg_doc)) = find_target_package_manifest(
+        &canonical_root,
+        &canonical_cwd,
+        manifest_rel_path,
+        selected_package,
+        bin_name,
+    ) else {
+        return env;
+    };
+    let Some(manifest_dir) = manifest_path.parent() else {
+        return env;
+    };
+    let ws_doc = read_regular_file_bounded(&canonical_root.join("Cargo.toml"), 2 * 1024 * 1024)
+        .ok()
+        .and_then(|t| t.parse::<DocumentMut>().ok());
+    let ws_pkg = ws_doc
+        .as_ref()
+        .and_then(|d| d.get("workspace"))
+        .and_then(Item::as_table_like)
+        .and_then(|w| w.get("package"))
+        .and_then(Item::as_table_like);
+    let Some(pkg) = pkg_doc.get("package").and_then(Item::as_table_like) else {
+        return env;
+    };
+
+    env.insert(
+        "CARGO_MANIFEST_DIR".to_string(),
+        manifest_dir.display().to_string(),
+    );
+    env.insert(
+        "CARGO_MANIFEST_PATH".to_string(),
+        manifest_path.display().to_string(),
+    );
+    if let Some(name) = pkg.get("name").and_then(Item::as_str) {
+        env.insert("CARGO_PKG_NAME".to_string(), name.to_string());
+    }
+    let version = resolve_pkg_string(pkg, ws_pkg, "version").unwrap_or_default();
+    env.insert("CARGO_PKG_VERSION".to_string(), version.clone());
+    let (major, minor, patch, pre) = split_semver_components(&version);
+    env.insert("CARGO_PKG_VERSION_MAJOR".to_string(), major);
+    env.insert("CARGO_PKG_VERSION_MINOR".to_string(), minor);
+    env.insert("CARGO_PKG_VERSION_PATCH".to_string(), patch);
+    env.insert("CARGO_PKG_VERSION_PRE".to_string(), pre);
+
+    let authors = resolve_pkg_string_list(pkg, ws_pkg, "authors").join(":");
+    env.insert("CARGO_PKG_AUTHORS".to_string(), authors);
+    env.insert(
+        "CARGO_PKG_DESCRIPTION".to_string(),
+        resolve_pkg_string(pkg, ws_pkg, "description").unwrap_or_default(),
+    );
+    env.insert(
+        "CARGO_PKG_HOMEPAGE".to_string(),
+        resolve_pkg_string(pkg, ws_pkg, "homepage").unwrap_or_default(),
+    );
+    env.insert(
+        "CARGO_PKG_REPOSITORY".to_string(),
+        resolve_pkg_string(pkg, ws_pkg, "repository").unwrap_or_default(),
+    );
+    env.insert(
+        "CARGO_PKG_LICENSE".to_string(),
+        resolve_pkg_string(pkg, ws_pkg, "license").unwrap_or_default(),
+    );
+    env.insert(
+        "CARGO_PKG_LICENSE_FILE".to_string(),
+        resolve_pkg_string(pkg, ws_pkg, "license-file").unwrap_or_default(),
+    );
+    env.insert(
+        "CARGO_PKG_RUST_VERSION".to_string(),
+        resolve_pkg_string(pkg, ws_pkg, "rust-version").unwrap_or_default(),
+    );
+    let readme = match pkg.get("readme") {
+        Some(item) if item.as_bool() == Some(true) => "README.md".to_string(),
+        Some(item) if item.as_bool() == Some(false) => String::new(),
+        _ => resolve_pkg_string(pkg, ws_pkg, "readme").unwrap_or_default(),
+    };
+    env.insert("CARGO_PKG_README".to_string(), readme);
+    env
+}
+
+fn find_target_package_manifest(
+    canonical_root: &Path,
+    canonical_cwd: &Path,
+    manifest_rel_path: Option<&str>,
+    selected_package: Option<&str>,
+    bin_name: &str,
+) -> Option<(PathBuf, DocumentMut)> {
+    let start_manifest = if let Some(rel) = manifest_rel_path {
+        canonical_root.join(rel)
+    } else {
+        let mut cur = Some(canonical_cwd);
+        let mut found = None;
+        while let Some(dir) = cur {
+            let candidate = dir.join("Cargo.toml");
+            if candidate.is_file() {
+                found = Some(candidate);
+                break;
+            }
+            if dir == canonical_root {
+                break;
+            }
+            cur = dir.parent();
+        }
+        found?
+    };
+    let text = read_regular_file_bounded(&start_manifest, 2 * 1024 * 1024).ok()?;
+    let doc = text.parse::<DocumentMut>().ok()?;
+    if let Some(pkg) = doc.get("package").and_then(Item::as_table_like) {
+        let matches_selected = selected_package.is_none_or(|wanted| {
+            pkg.get("name")
+                .and_then(Item::as_str)
+                .is_some_and(|name| name == wanted)
+        });
+        if matches_selected {
+            return Some((start_manifest, doc));
+        }
+    }
+    let ws_manifest = canonical_root.join("Cargo.toml");
+    let ws_doc = if ws_manifest == start_manifest {
+        doc
+    } else {
+        read_regular_file_bounded(&ws_manifest, 2 * 1024 * 1024)
+            .ok()?
+            .parse::<DocumentMut>()
+            .ok()?
+    };
+    let ws_members = ws_doc
+        .get("workspace")
+        .and_then(Item::as_table_like)
+        .and_then(|w| w.get("members"))
+        .and_then(Item::as_array)?;
+    let mut fallback = None;
+    for member in ws_members.iter().filter_map(toml_edit::Value::as_str) {
+        for candidate in expand_member_manifests(canonical_root, member) {
+            let Ok(m_text) = read_regular_file_bounded(&candidate, 2 * 1024 * 1024) else {
+                continue;
+            };
+            let Ok(m_doc) = m_text.parse::<DocumentMut>() else {
+                continue;
+            };
+            let Some(pkg) = m_doc.get("package").and_then(Item::as_table_like) else {
+                continue;
+            };
+            let pkg_name = pkg.get("name").and_then(Item::as_str).unwrap_or("");
+            if let Some(wanted) = selected_package {
+                if pkg_name == wanted {
+                    return Some((candidate, m_doc));
+                }
+                continue;
+            }
+            if member_declares_executable(&candidate, &m_doc, pkg_name, bin_name) {
+                return Some((candidate, m_doc));
+            }
+            if fallback.is_none() && pkg_name == bin_name {
+                fallback = Some((candidate, m_doc));
+            }
+        }
+    }
+    fallback
+}
+
+fn member_declares_executable(
+    manifest_path: &Path,
+    doc: &DocumentMut,
+    pkg_name: &str,
+    bin_name: &str,
+) -> bool {
+    for section in ["bin", "example"] {
+        if let Some(items) = doc.get(section).and_then(Item::as_array_of_tables)
+            && items
+                .iter()
+                .any(|t| t.get("name").and_then(Item::as_str) == Some(bin_name))
+        {
+            return true;
+        }
+    }
+    let Some(dir) = manifest_path.parent() else {
+        return false;
+    };
+    if pkg_name == bin_name && dir.join("src/main.rs").is_file() {
+        return true;
+    }
+    dir.join("src/bin").join(format!("{bin_name}.rs")).is_file()
+        || dir.join("src/bin").join(bin_name).join("main.rs").is_file()
+        || dir
+            .join("examples")
+            .join(format!("{bin_name}.rs"))
+            .is_file()
+        || dir
+            .join("examples")
+            .join(bin_name)
+            .join("main.rs")
+            .is_file()
+}
+
+fn resolve_pkg_string(
+    pkg: &dyn TableLike,
+    ws_pkg: Option<&dyn TableLike>,
+    key: &str,
+) -> Option<String> {
+    let item = pkg.get(key)?;
+    if let Some(s) = item.as_str() {
+        return Some(s.to_string());
+    }
+    if item
+        .as_table_like()
+        .and_then(|t| t.get("workspace"))
+        .and_then(Item::as_bool)
+        == Some(true)
+    {
+        return ws_pkg
+            .and_then(|w| w.get(key))
+            .and_then(Item::as_str)
+            .map(ToString::to_string);
+    }
+    None
+}
+
+fn resolve_pkg_string_list(
+    pkg: &dyn TableLike,
+    ws_pkg: Option<&dyn TableLike>,
+    key: &str,
+) -> Vec<String> {
+    let Some(item) = pkg.get(key) else {
+        return Vec::new();
+    };
+    if let Some(arr) = item.as_array() {
+        return arr
+            .iter()
+            .filter_map(toml_edit::Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+    }
+    if item
+        .as_table_like()
+        .and_then(|t| t.get("workspace"))
+        .and_then(Item::as_bool)
+        == Some(true)
+        && let Some(arr) = ws_pkg.and_then(|w| w.get(key)).and_then(Item::as_array)
+    {
+        return arr
+            .iter()
+            .filter_map(toml_edit::Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn split_semver_components(version: &str) -> (String, String, String, String) {
+    let without_build = version.split('+').next().unwrap_or("");
+    let (core, pre) = without_build
+        .split_once('-')
+        .map_or((without_build, ""), |(c, p)| (c, p));
+    let mut parts = core.split('.');
+    let major = parts.next().unwrap_or("").to_string();
+    let minor = parts.next().unwrap_or("").to_string();
+    let patch = parts.next().unwrap_or("").to_string();
+    (major, minor, patch, pre.to_string())
 }
 
 fn validate_manifest_inside_root(

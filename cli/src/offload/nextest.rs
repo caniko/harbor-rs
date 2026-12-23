@@ -598,8 +598,27 @@ pub fn parse_nextest_libtest_json_executed(stdout: &str) -> BTreeSet<TestId> {
 /// `restriction` using logical intersection (`((u1) | (u2)) & (restriction)`), replacing the
 /// caller's separate `-E` / `--filterset` flags so nextest's union semantics across multiple
 /// `-E` flags cannot bypass the host-affinity or partition boundary.
+/// Intersected nextest filterset result preserving the caller's original `-E` /
+/// `--filterset` selection separately from the combined remote-restricted expression
+/// so the worker's `cargo nextest list` inventory uses ONLY the user's filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntersectedNextestFilterset {
+    /// Rewritten argv with `-E <combined_expr>` replacing caller filter flags.
+    pub argv: Vec<String>,
+    /// Exact combined filter expression written into `argv`.
+    pub combined_expr: String,
+    /// Union of the caller's original `-E` / `--filterset` flags, if any.
+    pub user_filter_expr: Option<String>,
+}
+
+/// Intersect a nextest filterset `restriction` with any caller-supplied `-E` /
+/// `--filterset` arguments, returning both the rewritten argv and the separated
+/// user filter expression for inventory listing.
 #[must_use]
-pub fn apply_intersected_nextest_filterset(argv: &[String], restriction: &str) -> Vec<String> {
+pub fn intersect_nextest_filterset(
+    argv: &[String],
+    restriction: &str,
+) -> IntersectedNextestFilterset {
     let mut out = Vec::with_capacity(argv.len() + 2);
     let mut user_filters = Vec::new();
     let mut idx = 0usize;
@@ -636,19 +655,32 @@ pub fn apply_intersected_nextest_filterset(argv: &[String], restriction: &str) -
         idx += 1;
     }
 
-    let combined = if user_filters.is_empty() {
-        restriction.to_string()
+    let (user_filter_expr, combined_expr) = if user_filters.is_empty() {
+        (None, restriction.to_string())
     } else {
         let user_union = user_filters
             .iter()
             .map(|expr| format!("({expr})"))
             .collect::<Vec<_>>()
             .join(" | ");
-        format!("({user_union}) & ({restriction})")
+        let combined = format!("({user_union}) & ({restriction})");
+        (Some(user_union), combined)
     };
     let insert_pos = out.iter().position(|a| a == "--").unwrap_or(out.len());
-    out.splice(insert_pos..insert_pos, ["-E".to_string(), combined]);
-    out
+    out.splice(
+        insert_pos..insert_pos,
+        ["-E".to_string(), combined_expr.clone()],
+    );
+    IntersectedNextestFilterset {
+        argv: out,
+        combined_expr,
+        user_filter_expr,
+    }
+}
+
+#[must_use]
+pub fn apply_intersected_nextest_filterset(argv: &[String], restriction: &str) -> Vec<String> {
+    intersect_nextest_filterset(argv, restriction).argv
 }
 
 /// Probe interface for host-local hardware/service fixtures.
