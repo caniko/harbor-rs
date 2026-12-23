@@ -11,6 +11,7 @@ use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::offload::cargo_config::{
     CargoProjectionReport, is_apple_target, read_regular_file_bounded,
+    resolve_local_cargo_config_env,
 };
 use crate::offload::wire::{OffloadOperation, PoolStatus, WireOffloadMode};
 
@@ -883,8 +884,9 @@ fn resolve_default_run_bin(
     None
 }
 
-/// Reconstruct Cargo's runtime `CARGO*` package environment variables for local
-/// execution of a remotely built `cargo run` executable using local checkout paths.
+/// Reconstruct Cargo's runtime `[env]` configuration and `CARGO*` package
+/// environment variables for local execution of a remotely built `cargo run`
+/// executable using local checkout paths and the current process environment.
 #[must_use]
 pub fn resolve_cargo_run_env(
     workspace_root: &Path,
@@ -894,12 +896,37 @@ pub fn resolve_cargo_run_env(
     bin_name: &str,
     cargo_bin: &Path,
 ) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    env.insert("CARGO".to_string(), cargo_bin.display().to_string());
+    let parent_env: BTreeMap<String, String> = std::env::vars().collect();
+    resolve_cargo_run_env_with_parent(
+        workspace_root,
+        local_cwd,
+        manifest_rel_path,
+        selected_package,
+        bin_name,
+        cargo_bin,
+        &parent_env,
+    )
+}
 
+/// Reconstruct Cargo's runtime `[env]` configuration (respecting `force` and
+/// `relative` semantics against `parent_env`) and `CARGO*` package metadata
+/// variables for local execution of a remotely built `cargo run` executable.
+#[must_use]
+pub fn resolve_cargo_run_env_with_parent(
+    workspace_root: &Path,
+    local_cwd: &Path,
+    manifest_rel_path: Option<&str>,
+    selected_package: Option<&str>,
+    bin_name: &str,
+    cargo_bin: &Path,
+    parent_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let canonical_root =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let canonical_cwd = fs::canonicalize(local_cwd).unwrap_or_else(|_| local_cwd.to_path_buf());
+    let mut env = resolve_local_cargo_config_env(&canonical_cwd, parent_env);
+    env.insert("CARGO".to_string(), cargo_bin.display().to_string());
+
     let Some((manifest_path, pkg_doc)) = find_target_package_manifest(
         &canonical_root,
         &canonical_cwd,

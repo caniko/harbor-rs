@@ -810,7 +810,10 @@ pub fn execute_verified_artifact(
     local_cwd: &Path,
     local_run_args: &[String],
 ) -> Result<i32> {
-    execute_verified_artifact_with_env(artifact, local_cwd, local_run_args, &BTreeMap::new())
+    let parent_env: BTreeMap<String, String> = std::env::vars().collect();
+    let config_env =
+        crate::offload::cargo_config::resolve_local_cargo_config_env(local_cwd, &parent_env);
+    execute_verified_artifact_with_env(artifact, local_cwd, local_run_args, &config_env)
 }
 
 /// Execute a verified locally installed executable inside the local working directory

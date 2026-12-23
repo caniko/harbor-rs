@@ -41,8 +41,8 @@ use crate::offload::nextest::{
 };
 use crate::offload::policy::{
     EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
-    evaluate_remote_eligibility, infer_repo_id, resolve_cargo_run_env, resolve_offload_mode,
-    select_capable_pool,
+    evaluate_remote_eligibility, infer_repo_id, resolve_cargo_run_env_with_parent,
+    resolve_offload_mode, select_capable_pool,
 };
 use crate::offload::snapshot::{
     DEFAULT_ZSTD_LEVEL, find_git_workspace_root, pack_missing_blobs_zstd, report_omitted_untracked,
@@ -1164,19 +1164,26 @@ fn run_cargo_offload(
             let exe = verified
                 .first()
                 .context("remote `cargo run` succeeded but returned zero verified executables")?;
-            let cargo_env = resolve_cargo_run_env(
+            let mut effective_parent: BTreeMap<String, String> = std::env::vars().collect();
+            for (k, v) in &ctx.env_vars {
+                effective_parent.insert(k.clone(), v.clone());
+            }
+            let cargo_env = resolve_cargo_run_env_with_parent(
                 &workspace_root,
                 &ctx.cwd,
                 authorized.manifest_rel_path.as_deref(),
                 authorized.selected_package.as_deref(),
                 &exe.name,
                 &ctx.cargo_bin,
+                &effective_parent,
             );
+            let mut run_env = ctx.env_vars.clone();
+            run_env.extend(cargo_env);
             final_exit_code = execute_verified_artifact_with_env(
                 exe,
                 &ctx.cwd,
                 &authorized.local_run_args,
-                &cargo_env,
+                &run_env,
             )?;
         }
         installed_artifacts = verified.into_iter().map(|v| v.installed_path).collect();

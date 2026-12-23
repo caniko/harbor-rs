@@ -6219,4 +6219,239 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             );
         }
     }
+
+    #[test]
+    fn review_wave5_cargo_run_config_env_and_non_relocatable_absolute_paths() {
+        use harbor_rs::offload::artifacts::{
+            VerifiedArtifact, execute_verified_artifact, execute_verified_artifact_with_env,
+            inspect_elf_bytes,
+        };
+        use harbor_rs::offload::policy::resolve_cargo_run_env_with_parent;
+        type AbsConfigBuilder = fn(&Path) -> String;
+
+        // 1. P2: Effective local Cargo `[env]` settings (plain, override/`force`, `relative`,
+        //    `include` order, nested `.cargo/config.toml` precedence, and `$CARGO_HOME`) are
+        //    resolved and applied to fetched `cargo run` executables while Cargo package metadata
+        //    retains precedence.
+        {
+            let ws = tempdir().unwrap();
+            init_cargo_git_repo(ws.path());
+            fs::create_dir_all(ws.path().join(".cargo")).unwrap();
+            fs::create_dir_all(ws.path().join("inc/nested")).unwrap();
+            fs::create_dir_all(ws.path().join("sub/.cargo")).unwrap();
+            fs::create_dir_all(ws.path().join("home")).unwrap();
+            fs::write(
+                ws.path().join("inc/nested/a.toml"),
+                "[env]\nINC_ORDER = \"from_a\"\nREL_INC = { value = \"data/x\", relative = true }\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.path().join("inc/nested/b.toml"),
+                "[env]\nINC_ORDER = \"from_b\"\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.path().join(".cargo/config.toml"),
+                concat!(
+                    "include = [\"../inc/nested/a.toml\", \"../inc/nested/b.toml\"]\n",
+                    "[env]\n",
+                    "OFFLOAD_REVIEW_CONFIG_VALUE = \"configured\"\n",
+                    "EXIST_NOFORCE = \"from_config\"\n",
+                    "EXIST_FORCE = { value = \"forced_config\", force = true }\n",
+                    "REL_ROOT = { value = \"assets/y\", relative = true }\n",
+                    "HIGHER_WINS = \"from_root\"\n",
+                    "CARGO_PKG_NAME = { value = \"overridden_pkg\", force = true }\n",
+                ),
+            )
+            .unwrap();
+            fs::write(
+                ws.path().join("sub/.cargo/config.toml"),
+                "[env]\nHIGHER_WINS = \"from_sub\"\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.path().join("home/config.toml"),
+                "[env]\nCARGO_HOME_VAR = \"from_home\"\nOFFLOAD_REVIEW_CONFIG_VALUE = \"from_home\"\n",
+            )
+            .unwrap();
+
+            let canon_ws = fs::canonicalize(ws.path()).unwrap();
+            let mut parent_env = BTreeMap::new();
+            parent_env.insert(
+                "CARGO_HOME".to_string(),
+                canon_ws.join("home").display().to_string(),
+            );
+            parent_env.insert("EXIST_NOFORCE".to_string(), "from_parent".to_string());
+            parent_env.insert("EXIST_FORCE".to_string(), "from_parent".to_string());
+
+            let cargo_env = resolve_cargo_run_env_with_parent(
+                ws.path(),
+                &ws.path().join("sub"),
+                Some("Cargo.toml"),
+                Some("demo"),
+                "demo",
+                Path::new("/usr/bin/cargo"),
+                &parent_env,
+            );
+            assert_eq!(
+                cargo_env
+                    .get("OFFLOAD_REVIEW_CONFIG_VALUE")
+                    .map(String::as_str),
+                Some("configured")
+            );
+            assert!(
+                !cargo_env.contains_key("EXIST_NOFORCE"),
+                "non-forced [env] must not override existing parent env: {cargo_env:?}"
+            );
+            assert_eq!(
+                cargo_env.get("EXIST_FORCE").map(String::as_str),
+                Some("forced_config")
+            );
+            assert_eq!(
+                cargo_env.get("REL_ROOT").map(String::as_str),
+                Some(canon_ws.join("assets/y").to_str().unwrap())
+            );
+            assert_eq!(
+                cargo_env.get("REL_INC").map(String::as_str),
+                Some(canon_ws.join("inc/data/x").to_str().unwrap())
+            );
+            assert_eq!(
+                cargo_env.get("INC_ORDER").map(String::as_str),
+                Some("from_b")
+            );
+            assert_eq!(
+                cargo_env.get("HIGHER_WINS").map(String::as_str),
+                Some("from_sub")
+            );
+            assert_eq!(
+                cargo_env.get("CARGO_HOME_VAR").map(String::as_str),
+                Some("from_home")
+            );
+            assert_eq!(
+                cargo_env.get("CARGO_PKG_NAME").map(String::as_str),
+                Some("demo")
+            );
+
+            // Verify the fetched executable actually observes `[env]` when executed locally.
+            let sh_path = which::which("sh").unwrap_or_else(|_| PathBuf::from("/bin/sh"));
+            let sh_bytes = fs::read(&sh_path).unwrap();
+            let artifact = VerifiedArtifact {
+                name: "demo".to_string(),
+                sha256: "0".repeat(64),
+                size: sh_bytes.len() as u64,
+                installed_path: sh_path,
+                elf: inspect_elf_bytes(&sh_bytes).ok(),
+            };
+            let out_file = ws.path().join("env-check.txt");
+            let mut exec_env = parent_env;
+            exec_env.extend(cargo_env);
+            let code = execute_verified_artifact_with_env(
+                &artifact,
+                &ws.path().join("sub"),
+                &[
+                    "-c".to_string(),
+                    format!(
+                        "printf '%s|%s|%s|%s\\n' \"$OFFLOAD_REVIEW_CONFIG_VALUE\" \"$EXIST_NOFORCE\" \"$EXIST_FORCE\" \"$REL_ROOT\" > '{}'",
+                        out_file.display()
+                    ),
+                ],
+                &exec_env,
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            let observed = fs::read_to_string(&out_file).unwrap();
+            assert_eq!(
+                observed.trim(),
+                format!(
+                    "configured|from_parent|forced_config|{}",
+                    canon_ws.join("assets/y").display()
+                )
+            );
+
+            // Direct `execute_verified_artifact` also loads local Cargo `[env]`.
+            let direct_out = ws.path().join("direct-env-check.txt");
+            let direct_code = execute_verified_artifact(
+                &artifact,
+                &ws.path().join("sub"),
+                &[
+                    "-c".to_string(),
+                    format!(
+                        "printf '%s|%s\\n' \"$OFFLOAD_REVIEW_CONFIG_VALUE\" \"$HIGHER_WINS\" > '{}'",
+                        direct_out.display()
+                    ),
+                ],
+            )
+            .unwrap();
+            assert_eq!(direct_code, 0);
+            assert_eq!(
+                fs::read_to_string(&direct_out).unwrap().trim(),
+                "configured|from_sub"
+            );
+        }
+
+        // 2. P2: Absolute `[source.<name>].directory` and `[patch.<reg>.<dep>].path` inside
+        //    the local checkout cannot survive relocation to `/workspace/<repo>`, so client
+        //    projection and eligibility reject them before start (allowing Auto local fallback).
+        let abs_cases: [(&str, AbsConfigBuilder, &str); 2] = [
+            (
+                "absolute_source_directory",
+                |root: &Path| {
+                    format!(
+                        "[source.vendored-sources]\ndirectory = \"{}\"\n",
+                        root.join("vendor").display()
+                    )
+                },
+                "source.vendored-sources.directory",
+            ),
+            (
+                "absolute_patch_path",
+                |root: &Path| {
+                    format!(
+                        "[patch.crates-io]\nfoo = {{ path = \"{}\" }}\n",
+                        root.join("patches/foo").display()
+                    )
+                },
+                "patch.crates-io.foo.path",
+            ),
+        ];
+        for (label, cfg_body, expected_key) in abs_cases {
+            let ws = tempdir().unwrap();
+            init_cargo_git_repo(ws.path());
+            fs::create_dir_all(ws.path().join(".cargo")).unwrap();
+            fs::create_dir_all(ws.path().join("vendor")).unwrap();
+            fs::create_dir_all(ws.path().join("patches/foo")).unwrap();
+            let canon_ws = fs::canonicalize(ws.path()).unwrap();
+            fs::write(ws.path().join(".cargo/config.toml"), cfg_body(&canon_ws)).unwrap();
+
+            let proj = project_cargo_configs(
+                ws.path(),
+                ws.path(),
+                &WorkerCapacity::default(),
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            assert!(
+                !proj.eligible_for_remote,
+                "{label} must be ineligible for remote offload"
+            );
+            assert!(
+                proj.conflicts.iter().any(|c| c.key == expected_key),
+                "{label} conflicts: {:?}",
+                proj.conflicts
+            );
+            let err = evaluate_remote_eligibility(
+                ws.path(),
+                ws.path(),
+                "check",
+                &[],
+                &BTreeMap::new(),
+                &proj,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("non-relocatable absolute"),
+                "{label} expected non-relocatable absolute denial, got: {err}"
+            );
+        }
+    }
 }

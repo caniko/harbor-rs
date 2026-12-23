@@ -788,12 +788,19 @@ fn project_single_document(
                         .and_then(Item::as_str)
                         && path_escapes_snapshot(canonical_root, config_base_dir, raw_path)
                     {
+                        let reason = if Path::new(raw_path).is_absolute() {
+                            format!(
+                                "non-relocatable absolute [patch] path `{raw_path}` cannot resolve under remote worker root; stay local"
+                            )
+                        } else {
+                            format!(
+                                "external [patch] path `{raw_path}` lies outside snapshot root; stay local"
+                            )
+                        };
                         conflicts.push(ProjectionConflict {
                             file: rel_path.to_string(),
                             key: format!("patch.{registry}.{dep_name}.path"),
-                            reason: format!(
-                                "external [patch] path `{raw_path}` lies outside snapshot root; stay local"
-                            ),
+                            reason,
                         });
                     }
                 }
@@ -808,12 +815,19 @@ fn project_single_document(
                 .and_then(Item::as_str)
                 && path_escapes_snapshot(canonical_root, config_base_dir, raw_dir)
             {
+                let reason = if Path::new(raw_dir).is_absolute() {
+                    format!(
+                        "non-relocatable absolute [source] directory `{raw_dir}` cannot resolve under remote worker root; stay local"
+                    )
+                } else {
+                    format!(
+                        "external [source] directory `{raw_dir}` lies outside snapshot root; stay local"
+                    )
+                };
                 conflicts.push(ProjectionConflict {
                     file: rel_path.to_string(),
                     key: format!("source.{src_name}.directory"),
-                    reason: format!(
-                        "external [source] directory `{raw_dir}` lies outside snapshot root; stay local"
-                    ),
+                    reason,
                 });
             }
         }
@@ -831,17 +845,200 @@ fn cargo_config_relative_base<'a>(abs_config_path: &'a Path, canonical_root: &'a
 
 fn path_escapes_snapshot(canonical_root: &Path, base_dir: &Path, raw: &str) -> bool {
     let p = Path::new(raw);
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    };
+    // Absolute paths cannot survive relocation to `/workspace/<repo>` on the remote
+    // worker even when they point inside the local checkout.
+    if p.is_absolute() {
+        return true;
+    }
+    let joined = base_dir.join(p);
     let normalized = lexical_normalize(&joined);
     if !normalized.starts_with(canonical_root) {
         return true;
     }
     normalized.exists()
         && fs::canonicalize(&normalized).map_or(true, |c| !c.starts_with(canonical_root))
+}
+
+#[derive(Debug, Clone, Default)]
+struct CargoEnvEntry {
+    value: Option<String>,
+    value_base_dir: Option<PathBuf>,
+    force: Option<bool>,
+    relative: Option<bool>,
+}
+
+/// Resolve the effective local Cargo `[env]` table for `local_cwd`, matching
+/// Cargo's hierarchical config precedence, `include` expansion, `force`
+/// override rules, and `relative = true` path resolution.
+#[must_use]
+pub fn resolve_local_cargo_config_env(
+    local_cwd: &Path,
+    parent_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let canonical_cwd = fs::canonicalize(local_cwd).unwrap_or_else(|_| local_cwd.to_path_buf());
+    let mut high_to_low_roots = Vec::new();
+    let mut visited_cargo_dirs = BTreeSet::new();
+
+    for ancestor in canonical_cwd.ancestors() {
+        let cargo_dir = ancestor.join(".cargo");
+        if cargo_dir.is_dir() {
+            let canon_dir = fs::canonicalize(&cargo_dir).unwrap_or_else(|_| cargo_dir.clone());
+            visited_cargo_dirs.insert(canon_dir);
+            if let Some(cfg) = pick_cargo_config_in_dir(&cargo_dir) {
+                high_to_low_roots.push(cfg);
+            }
+        }
+    }
+
+    let cargo_home = parent_env
+        .get("CARGO_HOME")
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                canonical_cwd.join(p)
+            }
+        })
+        .or_else(|| {
+            parent_env
+                .get("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+
+    if let Some(home_dir) = cargo_home
+        && home_dir.is_dir()
+    {
+        let canon_home = fs::canonicalize(&home_dir).unwrap_or_else(|_| home_dir.clone());
+        if visited_cargo_dirs.insert(canon_home)
+            && let Some(cfg) = pick_cargo_config_in_dir(&home_dir)
+        {
+            high_to_low_roots.push(cfg);
+        }
+    }
+
+    let mut entries: BTreeMap<String, CargoEnvEntry> = BTreeMap::new();
+    let mut active_stack: Vec<PathBuf> = Vec::new();
+    for cfg_path in high_to_low_roots.into_iter().rev() {
+        merge_cargo_config_env_file(&cfg_path, &mut entries, &mut active_stack, 0);
+    }
+
+    let mut out = BTreeMap::new();
+    for (key, entry) in entries {
+        let Some(raw_val) = entry.value else {
+            continue;
+        };
+        let force = entry.force.unwrap_or(false);
+        if !force && parent_env.contains_key(&key) {
+            continue;
+        }
+        let resolved = if entry.relative.unwrap_or(false) {
+            let base = entry
+                .value_base_dir
+                .unwrap_or_else(|| canonical_cwd.clone());
+            base.join(&raw_val).display().to_string()
+        } else {
+            raw_val
+        };
+        out.insert(key, resolved);
+    }
+    out
+}
+
+fn pick_cargo_config_in_dir(dir: &Path) -> Option<PathBuf> {
+    let legacy = dir.join("config");
+    if fs::metadata(&legacy).is_ok_and(|m| m.is_file()) {
+        return Some(legacy);
+    }
+    let modern = dir.join("config.toml");
+    if fs::metadata(&modern).is_ok_and(|m| m.is_file()) {
+        return Some(modern);
+    }
+    None
+}
+
+fn cargo_config_env_relative_root(config_path: &Path) -> PathBuf {
+    // Cargo resolves `[env]` `relative = true` against the grandparent of the logical
+    // config path (the directory containing `.cargo/` for `.cargo/config.toml`, and
+    // likewise the parent of the directory containing any included config file).
+    config_path
+        .parent()
+        .and_then(Path::parent)
+        .or_else(|| config_path.parent())
+        .unwrap_or(config_path)
+        .to_path_buf()
+}
+
+fn merge_cargo_config_env_file(
+    config_path: &Path,
+    entries: &mut BTreeMap<String, CargoEnvEntry>,
+    active_stack: &mut Vec<PathBuf>,
+    depth: usize,
+) {
+    if depth >= 32 {
+        return;
+    }
+    let canon = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    if active_stack.contains(&canon) {
+        return;
+    }
+    let Ok(raw) = read_regular_file_bounded(config_path, MAX_CARGO_CONFIG_BYTES) else {
+        return;
+    };
+    let Ok(doc) = raw.parse::<DocumentMut>() else {
+        return;
+    };
+
+    active_stack.push(canon);
+    if let Some(inc_item) = doc.get("include")
+        && let Ok(specs) = extract_include_paths(inc_item)
+    {
+        let parent_dir = config_path.parent().unwrap_or(config_path);
+        for (inc_raw, _optional) in specs {
+            if inc_raw.is_empty() || inc_raw.contains('\0') {
+                continue;
+            }
+            let inc_path = Path::new(&inc_raw);
+            let next_path = if inc_path.is_absolute() {
+                inc_path.to_path_buf()
+            } else {
+                lexical_normalize(&parent_dir.join(inc_path))
+            };
+            merge_cargo_config_env_file(&next_path, entries, active_stack, depth + 1);
+        }
+    }
+
+    if let Some(env_table) = doc.get("env").and_then(Item::as_table_like) {
+        let file_root = cargo_config_env_relative_root(config_path);
+        for (key, item) in env_table.iter() {
+            if let Some(s) = item.as_str() {
+                entries.insert(
+                    key.to_string(),
+                    CargoEnvEntry {
+                        value: Some(s.to_string()),
+                        value_base_dir: Some(file_root.clone()),
+                        force: Some(false),
+                        relative: Some(false),
+                    },
+                );
+            } else if let Some(tbl) = item.as_table_like() {
+                let slot = entries.entry(key.to_string()).or_default();
+                if let Some(v) = tbl.get("value").and_then(Item::as_str) {
+                    slot.value = Some(v.to_string());
+                    slot.value_base_dir = Some(file_root.clone());
+                }
+                if let Some(f) = tbl.get("force").and_then(Item::as_bool) {
+                    slot.force = Some(f);
+                }
+                if let Some(r) = tbl.get("relative").and_then(Item::as_bool) {
+                    slot.relative = Some(r);
+                }
+            }
+        }
+    }
+    active_stack.pop();
 }
 
 #[must_use]
