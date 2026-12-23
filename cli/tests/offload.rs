@@ -5457,17 +5457,18 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
 
         // 5. P2: reconstruct Cargo runtime environment variables for fetched `cargo run` binary.
         {
-            let dir = tempdir().unwrap();
+            let repo = tempdir().unwrap();
+            let dir = tempfile::tempdir_in(repo.path()).unwrap();
             fs::write(
                 dir.path().join("Cargo.toml"),
-                "[workspace]\nmembers = [\"crates/app\"]\n[workspace.package]\nversion = \"2.4.6-rc.1\"\nauthors = [\"Alice\", \"Bob\"]\n",
+                "[workspace]\nmembers = [\"crates/app\"]\n[workspace.package]\nversion = \"2.4.6-rc.1\"\nauthors = [\"Alice\", \"Bob\"]\ndescription = \"demo app\"\n",
             )
             .unwrap();
             let app_dir = dir.path().join("crates/app");
             fs::create_dir_all(app_dir.join("src")).unwrap();
             fs::write(
                 app_dir.join("Cargo.toml"),
-                "[package]\nname = \"app\"\nversion.workspace = true\nauthors.workspace = true\ndescription = \"demo app\"\n",
+                "[package]\nname = \"app\"\nversion.workspace = true\nauthors.workspace = true\ndescription.workspace = true\n",
             )
             .unwrap();
             fs::write(app_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -5504,6 +5505,22 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
                 cargo_env.get("CARGO_PKG_AUTHORS").map(String::as_str),
                 Some("Alice:Bob")
             );
+            // The Git root can sit above the Cargo workspace.
+            let nested = resolve_cargo_run_env(
+                repo.path(),
+                dir.path(),
+                None,
+                Some("app"),
+                "app",
+                Path::new("/usr/bin/cargo"),
+            );
+            assert_eq!(nested["CARGO_PKG_VERSION"], "2.4.6-rc.1");
+            assert_eq!(nested["CARGO_PKG_VERSION_MAJOR"], "2");
+            assert_eq!(nested["CARGO_PKG_VERSION_MINOR"], "4");
+            assert_eq!(nested["CARGO_PKG_VERSION_PATCH"], "6");
+            assert_eq!(nested["CARGO_PKG_VERSION_PRE"], "rc.1");
+            assert_eq!(nested["CARGO_PKG_AUTHORS"], "Alice:Bob");
+            assert_eq!(nested["CARGO_PKG_DESCRIPTION"], "demo app");
             let _ = execute_verified_artifact_with_env;
         }
 

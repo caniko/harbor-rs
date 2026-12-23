@@ -1606,12 +1606,10 @@ pub fn resolve_cargo_run_env_with_parent(
     let Some(manifest_dir) = manifest_path.parent() else {
         return env;
     };
-    let ws_doc = read_regular_file_bounded(&canonical_root.join("Cargo.toml"), 2 * 1024 * 1024)
-        .ok()
-        .and_then(|t| t.parse::<DocumentMut>().ok());
-    let ws_pkg = ws_doc
+    let workspace = find_enclosing_workspace_root(&canonical_root, &manifest_path, &pkg_doc);
+    let ws_pkg = workspace
         .as_ref()
-        .and_then(|d| d.get("workspace"))
+        .and_then(|(_, doc)| doc.get("workspace"))
         .and_then(Item::as_table_like)
         .and_then(|w| w.get("package"))
         .and_then(Item::as_table_like);
