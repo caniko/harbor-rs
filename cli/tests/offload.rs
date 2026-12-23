@@ -9509,4 +9509,247 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 if key == "CARGO_RESOLVER_LOCKFILE_PATH"
         ));
     }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Wave 12 virtual workspace implicit default-run, default-members, glob/exclude, and ambiguity regression test."
+    )]
+    fn review_wave12_virtual_workspace_default_run_and_default_members() {
+        use harbor_rs::offload::cargo_config::{
+            HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs,
+        };
+        use harbor_rs::offload::policy::{
+            RemoteDenial, evaluate_remote_eligibility, resolve_cargo_run_env_with_parent,
+        };
+
+        let empty_env = BTreeMap::new();
+
+        // 1. Virtual workspace with a single member having 2 bins and `default-run = "first"`.
+        let ws = tempdir().unwrap();
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(ws.path().join("crates/app/src/bin")).unwrap();
+        fs::write(
+            ws.path().join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndefault-run = \"first\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("crates/app/src/bin/first.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("crates/app/src/bin/second.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        let proj = project_cargo_configs(
+            ws.path(),
+            ws.path(),
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        let auth = evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj)
+            .expect("virtual workspace single-member default-run must be eligible");
+        assert_eq!(auth.requested_bin.as_deref(), Some("first"));
+        assert_eq!(auth.remote_argv, vec!["--bin", "first"]);
+        let run_env = resolve_cargo_run_env_with_parent(
+            ws.path(),
+            ws.path(),
+            None,
+            None,
+            "first",
+            Path::new("cargo"),
+            &empty_env,
+        );
+        assert_eq!(
+            run_env.get("CARGO_PKG_NAME").map(String::as_str),
+            Some("app")
+        );
+
+        // 2. Adding a library-only member keeps `app`'s `default-run = "first"` unambiguous.
+        fs::create_dir_all(ws.path().join("crates/corelib/src")).unwrap();
+        fs::write(
+            ws.path().join("crates/corelib/Cargo.toml"),
+            "[package]\nname = \"corelib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("crates/corelib/src/lib.rs"),
+            "pub fn x() {}\n",
+        )
+        .unwrap();
+        let auth_with_lib =
+            evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj)
+                .expect("virtual workspace lib + default-run member must stay eligible");
+        assert_eq!(auth_with_lib.requested_bin.as_deref(), Some("first"));
+        assert_eq!(auth_with_lib.remote_argv, vec!["--bin", "first"]);
+
+        // 3. Adding a second member that ALSO defines a binary named `first` makes unqualified
+        //    `cargo run` ambiguous (stays local); setting `default-members = ["crates/app"]`
+        //    disambiguates it and binds both `--bin first` and `CARGO_PKG_NAME = "app"`.
+        fs::create_dir_all(ws.path().join("crates/other/src/bin")).unwrap();
+        fs::write(
+            ws.path().join("crates/other/Cargo.toml"),
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("crates/other/src/bin/first.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj),
+            Err(RemoteDenial::UnsupportedOperation { ref subcommand, .. }) if subcommand == "run"
+        ));
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\ndefault-members = [\"crates/app\"]\n",
+        )
+        .unwrap();
+        let auth_dm =
+            evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj)
+                .expect("default-members must disambiguate default-run");
+        assert_eq!(auth_dm.requested_bin.as_deref(), Some("first"));
+        assert_eq!(auth_dm.remote_argv, vec!["--bin", "first"]);
+        let dm_env = resolve_cargo_run_env_with_parent(
+            ws.path(),
+            ws.path(),
+            None,
+            None,
+            "first",
+            Path::new("cargo"),
+            &empty_env,
+        );
+        assert_eq!(
+            dm_env.get("CARGO_PKG_NAME").map(String::as_str),
+            Some("app")
+        );
+
+        // 4. Two selected members both declaring `default-run` must refuse so auto mode stays local,
+        //    while explicit `-p other` invoked from inside `crates/app` resolves `other`'s default-run.
+        fs::write(
+            ws.path().join("crates/other/Cargo.toml"),
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndefault-run = \"other_bin\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj),
+            Err(RemoteDenial::UnsupportedOperation { ref subcommand, .. }) if subcommand == "run"
+        ));
+        let auth_cross_member = evaluate_remote_eligibility(
+            ws.path(),
+            &ws.path().join("crates/app"),
+            "run",
+            &["-p".to_string(), "other".to_string()],
+            &empty_env,
+            &proj,
+        )
+        .expect("cargo run -p other from crates/app must resolve other's default-run");
+        assert_eq!(
+            auth_cross_member.requested_bin.as_deref(),
+            Some("other_bin")
+        );
+        assert_eq!(
+            auth_cross_member.remote_argv,
+            vec!["--package", "other", "--bin", "other_bin"]
+        );
+
+        // 5. Non-virtual workspace root with `default-members = ["crates/app"]` vs `["."]` vs absent.
+        fs::create_dir_all(ws.path().join("src/bin")).unwrap();
+        fs::write(ws.path().join("src/bin/root_one.rs"), "fn main() {}\n").unwrap();
+        fs::write(ws.path().join("src/bin/root_two.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndefault-run = \"root_one\"\n\
+             [workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\ndefault-members = [\"crates/app\"]\n",
+        )
+        .unwrap();
+        let auth_nv_member =
+            evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj)
+                .unwrap();
+        assert_eq!(auth_nv_member.requested_bin.as_deref(), Some("first"));
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndefault-run = \"root_one\"\n\
+             [workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\ndefault-members = [\".\"]\n",
+        )
+        .unwrap();
+        let auth_nv_dot =
+            evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj)
+                .unwrap();
+        assert_eq!(auth_nv_dot.requested_bin.as_deref(), Some("root_one"));
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[package]\nname = \"rootlib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [workspace]\nresolver = \"2\"\nmembers = [\"crates/app\"]\n",
+        )
+        .unwrap();
+        let auth_nv_lib =
+            evaluate_remote_eligibility(ws.path(), ws.path(), "run", &[], &empty_env, &proj)
+                .unwrap();
+        assert_eq!(
+            auth_nv_lib.requested_bin, None,
+            "non-virtual root without default-members must not pull in member default-run"
+        );
+
+        // 6. Nested glob `members = ["crates/*/pkg"]` + `exclude = ["crates/skip/pkg"]`.
+        let glob_ws = tempdir().unwrap();
+        fs::write(
+            glob_ws.path().join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/pkg\"]\nexclude = [\"crates/skip/pkg\"]\n",
+        )
+        .unwrap();
+        for name in ["keep", "skip"] {
+            let pkg_dir = glob_ws.path().join(format!("crates/{name}/pkg"));
+            fs::create_dir_all(pkg_dir.join("src/bin")).unwrap();
+            fs::write(
+                pkg_dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndefault-run = \"{name}_one\"\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                pkg_dir.join(format!("src/bin/{name}_one.rs")),
+                "fn main() {}\n",
+            )
+            .unwrap();
+            fs::write(
+                pkg_dir.join(format!("src/bin/{name}_two.rs")),
+                "fn main() {}\n",
+            )
+            .unwrap();
+        }
+        let glob_proj = project_cargo_configs(
+            glob_ws.path(),
+            glob_ws.path(),
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        let auth_glob = evaluate_remote_eligibility(
+            glob_ws.path(),
+            glob_ws.path(),
+            "run",
+            &[],
+            &empty_env,
+            &glob_proj,
+        )
+        .expect("nested glob workspace with exclude must resolve keep_one");
+        assert_eq!(auth_glob.requested_bin.as_deref(), Some("keep_one"));
+        assert_eq!(auth_glob.remote_argv, vec!["--bin", "keep_one"]);
+    }
 }

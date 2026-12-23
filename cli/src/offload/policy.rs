@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, TableLike};
+use walkdir::WalkDir;
 
 use crate::offload::cargo_config::{
     CargoProjectionReport, inspect_external_cargo_configs, is_apple_target,
@@ -394,7 +395,7 @@ pub fn evaluate_remote_eligibility(
                 &canonical_cwd,
                 manifest_rel_path.as_deref(),
                 selected_package.as_deref(),
-            )
+            )?
         {
             requested_bin = Some(default_run.clone());
             requested_bins.push(default_run.clone());
@@ -973,41 +974,196 @@ fn check_dep_table(
 }
 
 fn expand_member_manifests(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut pat = pattern.trim();
+    while let Some(stripped) = pat.strip_prefix("./") {
+        pat = stripped;
+    }
+    pat = pat.trim_end_matches('/');
+    if pat.is_empty() || pat == "." {
+        let candidate = base.join("Cargo.toml");
+        return if fs::symlink_metadata(&candidate).is_ok() {
+            vec![candidate]
+        } else {
+            Vec::new()
+        };
+    }
+    if !pat.contains(['*', '?']) {
+        let candidate = base.join(pat).join("Cargo.toml");
+        return if fs::symlink_metadata(&candidate).is_ok() {
+            vec![candidate]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() {
+        return Vec::new();
+    }
+    let mut walk = WalkDir::new(base).sort_by_file_name();
+    if !pat_segs.contains(&"**") {
+        walk = walk.max_depth(pat_segs.len());
+    }
     let mut out = Vec::new();
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        let dir = base.join(prefix);
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("Cargo.toml");
-                if fs::symlink_metadata(&candidate).is_ok() {
-                    out.push(candidate);
-                }
-            }
+    let mut seen = BTreeSet::new();
+    let iter = walk.into_iter().filter_entry(|e| {
+        if e.depth() == 0 {
+            return true;
         }
-    } else if !pattern.contains('*') {
-        let candidate = base.join(pattern).join("Cargo.toml");
-        if fs::symlink_metadata(&candidate).is_ok() {
-            out.push(candidate);
+        e.file_type().is_dir() && !matches!(e.file_name().to_str(), Some(".git" | "target"))
+    });
+    for entry in iter.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Ok(rel) = posix_rel_path(base, entry.path()) else {
+            continue;
+        };
+        let dir_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if glob_segments_match(&pat_segs, &dir_segs) {
+            let candidate = entry.path().join("Cargo.toml");
+            if fs::symlink_metadata(&candidate).is_ok() && seen.insert(candidate.clone()) {
+                out.push(candidate);
+            }
         }
     }
     out
 }
 
-fn resolve_default_run_bin(
+fn collect_workspace_manifests(
+    ws_dir: &Path,
+    ws_tbl: &dyn TableLike,
+    array_key: &str,
+    canonical_root: &Path,
+) -> Vec<(PathBuf, DocumentMut)> {
+    let Some(patterns) = ws_tbl.get(array_key).and_then(Item::as_array) else {
+        return Vec::new();
+    };
+    let excludes: Vec<&str> = ws_tbl
+        .get("exclude")
+        .and_then(Item::as_array)
+        .map(|arr| arr.iter().filter_map(toml_edit::Value::as_str).collect())
+        .unwrap_or_default();
+    let canon_ws_dir = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pattern in patterns.iter().filter_map(toml_edit::Value::as_str) {
+        for candidate in expand_member_manifests(&canon_ws_dir, pattern) {
+            let Ok(canon) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canon.starts_with(canonical_root) || !seen.insert(canon.clone()) {
+                continue;
+            }
+            if let Some(member_dir) = canon.parent()
+                && let Ok(rel_member) = posix_rel_path(&canon_ws_dir, member_dir)
+                && !rel_member.is_empty()
+                && excludes
+                    .iter()
+                    .any(|ex| workspace_exclude_matches(ex, &rel_member))
+            {
+                continue;
+            }
+            let Ok(m_text) = read_regular_file_bounded(&canon, 2 * 1024 * 1024) else {
+                continue;
+            };
+            let Ok(m_doc) = m_text.parse::<DocumentMut>() else {
+                continue;
+            };
+            if m_doc.get("package").and_then(Item::as_table_like).is_some() {
+                out.push((canon, m_doc));
+            }
+        }
+    }
+    out
+}
+
+fn find_enclosing_workspace_root(
+    canonical_root: &Path,
+    target_manifest: &Path,
+    target_doc: &DocumentMut,
+) -> Option<(PathBuf, DocumentMut)> {
+    if target_doc
+        .get("workspace")
+        .and_then(Item::as_table_like)
+        .is_some()
+    {
+        return Some((target_manifest.to_path_buf(), target_doc.clone()));
+    }
+    let target_dir = target_manifest.parent()?;
+    if let Some(ws_raw) = target_doc
+        .get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|pkg| pkg.get("workspace"))
+        .and_then(Item::as_str)
+    {
+        let ws_candidate = if Path::new(ws_raw).is_absolute() {
+            PathBuf::from(ws_raw)
+        } else {
+            target_dir.join(ws_raw)
+        };
+        let ws_canon = fs::canonicalize(&ws_candidate).ok()?;
+        if !ws_canon.starts_with(canonical_root) {
+            return None;
+        }
+        let ws_manifest = fs::canonicalize(ws_canon.join("Cargo.toml")).ok()?;
+        if !ws_manifest.starts_with(canonical_root) {
+            return None;
+        }
+        let ws_text = read_regular_file_bounded(&ws_manifest, 2 * 1024 * 1024).ok()?;
+        let ws_doc = ws_text.parse::<DocumentMut>().ok()?;
+        return Some((ws_manifest, ws_doc));
+    }
+    let mut anc = target_dir.parent();
+    while let Some(dir) = anc {
+        if !dir.starts_with(canonical_root) {
+            break;
+        }
+        let anc_manifest = dir.join("Cargo.toml");
+        if fs::symlink_metadata(&anc_manifest).is_ok()
+            && let Ok(anc_canon) = fs::canonicalize(&anc_manifest)
+            && anc_canon.starts_with(canonical_root)
+            && let Ok(anc_text) = read_regular_file_bounded(&anc_canon, 2 * 1024 * 1024)
+            && let Ok(anc_doc) = anc_text.parse::<DocumentMut>()
+            && let Some(ws_tbl) = anc_doc.get("workspace").and_then(Item::as_table_like)
+        {
+            let rel_target = posix_rel_path(dir, target_dir).ok()?;
+            let is_excluded = ws_tbl
+                .get("exclude")
+                .and_then(Item::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(toml_edit::Value::as_str)
+                        .any(|pat| workspace_exclude_matches(pat, &rel_target))
+                });
+            return if is_excluded {
+                None
+            } else {
+                Some((anc_canon, anc_doc))
+            };
+        }
+        if dir == canonical_root {
+            break;
+        }
+        anc = dir.parent();
+    }
+    None
+}
+
+fn discover_start_manifest(
     canonical_root: &Path,
     canonical_cwd: &Path,
     manifest_rel_path: Option<&str>,
-    selected_package: Option<&str>,
-) -> Option<String> {
+) -> Option<(PathBuf, DocumentMut)> {
     let manifest_path = if let Some(rel) = manifest_rel_path {
-        canonical_root.join(rel)
+        fs::canonicalize(canonical_root.join(rel)).ok()?
     } else {
         let mut cur = Some(canonical_cwd);
         let mut found = None;
         while let Some(dir) = cur {
             let candidate = dir.join("Cargo.toml");
             if candidate.is_file() {
-                found = Some(candidate);
+                found = fs::canonicalize(&candidate).ok();
                 break;
             }
             if dir == canonical_root {
@@ -1017,52 +1173,146 @@ fn resolve_default_run_bin(
         }
         found?
     };
+    if !manifest_path.starts_with(canonical_root) {
+        return None;
+    }
     let text = read_regular_file_bounded(&manifest_path, 2 * 1024 * 1024).ok()?;
     let doc = text.parse::<DocumentMut>().ok()?;
-    if let Some(pkg) = doc.get("package").and_then(Item::as_table_like) {
-        let matches_selected = selected_package.is_none_or(|wanted| {
-            let wanted_name = package_spec_name(wanted);
-            pkg.get("name")
-                .and_then(Item::as_str)
-                .is_some_and(|name| name == wanted_name)
-        });
-        if matches_selected {
-            return pkg
-                .get("default-run")
-                .and_then(Item::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-        }
-    }
-    if let Some(wanted) = selected_package
-        && let Some(ws) = doc.get("workspace").and_then(Item::as_table_like)
-        && let Some(members) = ws.get("members").and_then(Item::as_array)
-    {
+    Some((manifest_path, doc))
+}
+
+fn resolve_selected_run_packages(
+    canonical_root: &Path,
+    canonical_cwd: &Path,
+    manifest_rel_path: Option<&str>,
+    selected_package: Option<&str>,
+) -> Vec<(PathBuf, DocumentMut)> {
+    let Some((start_manifest, start_doc)) =
+        discover_start_manifest(canonical_root, canonical_cwd, manifest_rel_path)
+    else {
+        return Vec::new();
+    };
+
+    if let Some(wanted) = selected_package {
         let wanted_name = package_spec_name(wanted);
-        let ws_dir = manifest_path.parent()?;
-        for member in members.iter().filter_map(toml_edit::Value::as_str) {
-            for candidate in expand_member_manifests(ws_dir, member) {
-                let Ok(m_text) = read_regular_file_bounded(&candidate, 2 * 1024 * 1024) else {
-                    continue;
-                };
-                let Ok(m_doc) = m_text.parse::<DocumentMut>() else {
-                    continue;
-                };
-                if let Some(pkg) = m_doc.get("package").and_then(Item::as_table_like)
-                    && pkg.get("name").and_then(Item::as_str) == Some(wanted_name)
+        if let Some(pkg) = start_doc.get("package").and_then(Item::as_table_like)
+            && pkg.get("name").and_then(Item::as_str) == Some(wanted_name)
+        {
+            return vec![(start_manifest, start_doc)];
+        }
+        if let Some((ws_manifest, ws_doc)) =
+            find_enclosing_workspace_root(canonical_root, &start_manifest, &start_doc)
+        {
+            if let Some(pkg) = ws_doc.get("package").and_then(Item::as_table_like)
+                && pkg.get("name").and_then(Item::as_str) == Some(wanted_name)
+            {
+                return vec![(ws_manifest, ws_doc)];
+            }
+            if let Some(ws_dir) = ws_manifest.parent()
+                && let Some(ws_tbl) = ws_doc.get("workspace").and_then(Item::as_table_like)
+            {
+                for (m_path, m_doc) in
+                    collect_workspace_manifests(ws_dir, ws_tbl, "members", canonical_root)
                 {
-                    return pkg
-                        .get("default-run")
+                    if m_doc
+                        .get("package")
+                        .and_then(Item::as_table_like)
+                        .and_then(|p| p.get("name"))
                         .and_then(Item::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
+                        == Some(wanted_name)
+                    {
+                        return vec![(m_path, m_doc)];
+                    }
                 }
             }
         }
+        return Vec::new();
     }
-    None
+
+    if let Some(ws_tbl) = start_doc.get("workspace").and_then(Item::as_table_like) {
+        let Some(ws_dir) = start_manifest.parent() else {
+            return Vec::new();
+        };
+        if ws_tbl.get("default-members").is_some() {
+            return collect_workspace_manifests(ws_dir, ws_tbl, "default-members", canonical_root);
+        }
+        if start_doc
+            .get("package")
+            .and_then(Item::as_table_like)
+            .is_some()
+        {
+            return vec![(start_manifest, start_doc)];
+        }
+        return collect_workspace_manifests(ws_dir, ws_tbl, "members", canonical_root);
+    }
+
+    if start_doc
+        .get("package")
+        .and_then(Item::as_table_like)
+        .is_some()
+    {
+        vec![(start_manifest, start_doc)]
+    } else {
+        Vec::new()
+    }
+}
+
+fn resolve_default_run_bin(
+    canonical_root: &Path,
+    canonical_cwd: &Path,
+    manifest_rel_path: Option<&str>,
+    selected_package: Option<&str>,
+) -> std::result::Result<Option<String>, RemoteDenial> {
+    let selected = resolve_selected_run_packages(
+        canonical_root,
+        canonical_cwd,
+        manifest_rel_path,
+        selected_package,
+    );
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    for (idx, (_, doc)) in selected.iter().enumerate() {
+        if let Some(default_run) = doc
+            .get("package")
+            .and_then(Item::as_table_like)
+            .and_then(|pkg| pkg.get("default-run"))
+            .and_then(Item::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push((idx, default_run.to_string()));
+        }
+    }
+    match candidates.len() {
+        0 => Ok(None),
+        1 => {
+            let (owner_idx, default_run) = &candidates[0];
+            let colliding_member = selected.iter().enumerate().any(|(idx, (path, doc))| {
+                if idx == *owner_idx {
+                    return false;
+                }
+                let pkg_name = doc
+                    .get("package")
+                    .and_then(Item::as_table_like)
+                    .and_then(|p| p.get("name"))
+                    .and_then(Item::as_str)
+                    .unwrap_or("");
+                member_declares_bin(path, doc, pkg_name, default_run)
+            });
+            if colliding_member {
+                return Err(RemoteDenial::UnsupportedOperation {
+                    subcommand: "run".to_string(),
+                    reason: format!(
+                        "ambiguous workspace `default-run = \"{default_run}\"` matches binaries in multiple selected members; specify `--package` or run locally"
+                    ),
+                });
+            }
+            Ok(Some(default_run.clone()))
+        }
+        _ => Err(RemoteDenial::UnsupportedOperation {
+            subcommand: "run".to_string(),
+            reason: "multiple selected workspace members declare `default-run`; specify `--package` or `--bin`, or run locally".to_string(),
+        }),
+    }
 }
 
 /// Resolve the workspace-relative POSIX path of the `Cargo.lock` file required by
@@ -1424,79 +1674,101 @@ fn find_target_package_manifest(
     selected_package: Option<&str>,
     bin_name: &str,
 ) -> Option<(PathBuf, DocumentMut)> {
-    let start_manifest = if let Some(rel) = manifest_rel_path {
-        canonical_root.join(rel)
-    } else {
-        let mut cur = Some(canonical_cwd);
-        let mut found = None;
-        while let Some(dir) = cur {
-            let candidate = dir.join("Cargo.toml");
-            if candidate.is_file() {
-                found = Some(candidate);
-                break;
-            }
-            if dir == canonical_root {
-                break;
-            }
-            cur = dir.parent();
+    let selected = resolve_selected_run_packages(
+        canonical_root,
+        canonical_cwd,
+        manifest_rel_path,
+        selected_package,
+    );
+    if selected_package.is_some() && selected.len() == 1 {
+        return selected.into_iter().next();
+    }
+    let mut single_selected = None;
+    let mut fallback = None;
+    let only_one = selected.len() == 1;
+    for (candidate, m_doc) in selected {
+        let pkg_name = m_doc
+            .get("package")
+            .and_then(Item::as_table_like)
+            .and_then(|p| p.get("name"))
+            .and_then(Item::as_str)
+            .unwrap_or("");
+        if member_declares_executable(&candidate, &m_doc, pkg_name, bin_name) {
+            return Some((candidate, m_doc));
         }
-        found?
-    };
-    let text = read_regular_file_bounded(&start_manifest, 2 * 1024 * 1024).ok()?;
-    let doc = text.parse::<DocumentMut>().ok()?;
-    if let Some(pkg) = doc.get("package").and_then(Item::as_table_like) {
-        let matches_selected = selected_package.is_none_or(|wanted| {
-            let wanted_name = package_spec_name(wanted);
-            pkg.get("name")
-                .and_then(Item::as_str)
-                .is_some_and(|name| name == wanted_name)
-        });
-        if matches_selected {
-            return Some((start_manifest, doc));
+        if fallback.is_none() && pkg_name == bin_name {
+            fallback = Some((candidate, m_doc));
+        } else if only_one && single_selected.is_none() {
+            single_selected = Some((candidate, m_doc));
         }
     }
-    let ws_manifest = canonical_root.join("Cargo.toml");
-    let ws_doc = if ws_manifest == start_manifest {
-        doc
-    } else {
-        read_regular_file_bounded(&ws_manifest, 2 * 1024 * 1024)
-            .ok()?
-            .parse::<DocumentMut>()
-            .ok()?
-    };
-    let ws_members = ws_doc
-        .get("workspace")
-        .and_then(Item::as_table_like)
-        .and_then(|w| w.get("members"))
-        .and_then(Item::as_array)?;
-    let mut fallback = None;
-    for member in ws_members.iter().filter_map(toml_edit::Value::as_str) {
-        for candidate in expand_member_manifests(canonical_root, member) {
-            let Ok(m_text) = read_regular_file_bounded(&candidate, 2 * 1024 * 1024) else {
-                continue;
-            };
-            let Ok(m_doc) = m_text.parse::<DocumentMut>() else {
-                continue;
-            };
-            let Some(pkg) = m_doc.get("package").and_then(Item::as_table_like) else {
-                continue;
-            };
-            let pkg_name = pkg.get("name").and_then(Item::as_str).unwrap_or("");
-            if let Some(wanted) = selected_package {
-                if pkg_name == package_spec_name(wanted) {
-                    return Some((candidate, m_doc));
-                }
-                continue;
-            }
-            if member_declares_executable(&candidate, &m_doc, pkg_name, bin_name) {
+    if fallback.is_some() {
+        return fallback;
+    }
+    if single_selected.is_some() {
+        return single_selected;
+    }
+
+    let (start_manifest, start_doc) =
+        discover_start_manifest(canonical_root, canonical_cwd, manifest_rel_path)?;
+    let (ws_manifest, ws_doc) =
+        find_enclosing_workspace_root(canonical_root, &start_manifest, &start_doc)?;
+    let ws_dir = ws_manifest.parent()?;
+    let ws_tbl = ws_doc.get("workspace").and_then(Item::as_table_like)?;
+    for (candidate, m_doc) in collect_workspace_manifests(ws_dir, ws_tbl, "members", canonical_root)
+    {
+        let pkg_name = m_doc
+            .get("package")
+            .and_then(Item::as_table_like)
+            .and_then(|p| p.get("name"))
+            .and_then(Item::as_str)
+            .unwrap_or("");
+        if let Some(wanted) = selected_package {
+            if pkg_name == package_spec_name(wanted) {
                 return Some((candidate, m_doc));
             }
-            if fallback.is_none() && pkg_name == bin_name {
-                fallback = Some((candidate, m_doc));
-            }
+            continue;
+        }
+        if member_declares_executable(&candidate, &m_doc, pkg_name, bin_name) {
+            return Some((candidate, m_doc));
+        }
+        if fallback.is_none() && pkg_name == bin_name {
+            fallback = Some((candidate, m_doc));
         }
     }
     fallback
+}
+
+fn member_declares_bin(
+    manifest_path: &Path,
+    doc: &DocumentMut,
+    pkg_name: &str,
+    bin_name: &str,
+) -> bool {
+    if let Some(items) = doc.get("bin").and_then(Item::as_array_of_tables)
+        && items
+            .iter()
+            .any(|t| t.get("name").and_then(Item::as_str) == Some(bin_name))
+    {
+        return true;
+    }
+    let autobins = doc
+        .get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|p| p.get("autobins"))
+        .and_then(Item::as_bool)
+        .unwrap_or(true);
+    if !autobins {
+        return false;
+    }
+    let Some(dir) = manifest_path.parent() else {
+        return false;
+    };
+    if pkg_name == bin_name && dir.join("src/main.rs").is_file() {
+        return true;
+    }
+    dir.join("src/bin").join(format!("{bin_name}.rs")).is_file()
+        || dir.join("src/bin").join(bin_name).join("main.rs").is_file()
 }
 
 fn member_declares_executable(
