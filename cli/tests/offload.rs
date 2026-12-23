@@ -6454,4 +6454,484 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             );
         }
     }
+
+    #[test]
+    fn review_wave6_out_binary_cargo_run_args_nextest_norun_and_journal_security() {
+        use harbor_rs::offload::artifacts::{
+            HostRuntimeSpec, NixStoreRequisiteVerifier, verify_and_install_artifact_bytes,
+        };
+        use harbor_rs::offload::worker::prepare_worker_dev_shell_env;
+
+        struct AcceptNixStore;
+        impl NixStoreRequisiteVerifier for AcceptNixStore {
+            fn verify_store_path(&self, _store_root: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn verify_interpreter_file(&self, _interp_path: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. P2: Executables named `out` (at `target/debug/out`) are accepted by both worker
+        //    publication and client artifact verification, while intermediate directories
+        //    (`deps/`, `build/`, `out/`, `.fingerprint/`, `incremental/`) remain rejected.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let src = root.join("src");
+            let cargo_toml = "[package]\nname = \"out\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+            let cargo_lock = "version = 4\n[[package]]\nname = \"out\"\nversion = \"0.1.0\"\n";
+            let mut entries = Vec::new();
+            for (path, content) in [
+                (
+                    ".cargo/config.toml",
+                    "[build]\njobs = 2\n[net]\noffline = true\n",
+                ),
+                ("Cargo.lock", cargo_lock),
+                ("Cargo.toml", cargo_toml),
+                ("flake.lock", "{}"),
+                ("flake.nix", "{ outputs = _: {}; }"),
+                ("src/main.rs", "fn main() {}\n"),
+            ] {
+                let digest = sha256_hex(content.as_bytes());
+                fs::write(src.join(path), content).unwrap();
+                fs::write(root.join(&digest), content).unwrap();
+                entries.push(SourceManifestEntry {
+                    path: path.into(),
+                    kind: SourceEntryKind::File,
+                    executable: false,
+                    sha256: Some(digest),
+                    size: content.len() as u64,
+                    link_target: None,
+                });
+            }
+            let digest = compute_manifest_digest(&entries).unwrap();
+            fs::write(
+                root.join("manifest"),
+                json!({
+                    "claimId": "claim",
+                    "generation": 7,
+                    "manifestDigest": digest,
+                    "entries": entries,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let report = project_cargo_configs(
+                &src,
+                &src,
+                &WorkerCapacity {
+                    explicit_cli_jobs: Some(1),
+                    ..WorkerCapacity::default()
+                },
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            f.dispatch["manifestDigest"] = json!(digest);
+            f.dispatch["cargoProjection"] = report.to_wire_value_checked(None).unwrap();
+            f.dispatch["operation"] = json!("cargo-run");
+            f.dispatch["argv"] = json!(["--offline", "hello", "world"]);
+            let res = f.run();
+            assert_eq!(res.state, RequestState::Succeeded);
+            assert_eq!(res.artifacts.len(), 1);
+            assert_eq!(res.artifacts[0].name, "out");
+            assert_eq!(res.artifacts[0].rel_path, "debug/out");
+
+            // Client-side verification also accepts `debug/out` and still rejects `debug/deps/out`.
+            let (signer, sig_verifier) = test_ed25519_signer("gw-out");
+            let elf_bytes = fs::read(root.join("state/target/debug/out")).unwrap();
+            let mut desc = res.artifacts[0].clone();
+            desc.owner = Some("alice".to_string());
+            desc.signature = Some(sign_test_artifact(&signer, "gw-out", &digest, &res, &desc));
+            let ws_dir = tempdir().unwrap();
+            let cache_dir = tempdir().unwrap();
+            let mut host = HostRuntimeSpec::detect_production();
+            host.expected_owner = Some("alice".to_string());
+            let installed = verify_and_install_artifact_bytes(
+                &digest,
+                &res,
+                &desc,
+                &elf_bytes,
+                true,
+                &host,
+                &sig_verifier,
+                &AcceptNixStore,
+                cache_dir.path(),
+                ws_dir.path(),
+            )
+            .expect("client must accept executable target named `out`");
+            assert_eq!(installed.name, "out");
+
+            let mut bad_desc = desc;
+            bad_desc.rel_path = "debug/deps/out".to_string();
+            bad_desc.signature = Some(sign_test_artifact(
+                &signer, "gw-out", &digest, &res, &bad_desc,
+            ));
+            let err = verify_and_install_artifact_bytes(
+                &digest,
+                &res,
+                &bad_desc,
+                &elf_bytes,
+                true,
+                &host,
+                &sig_verifier,
+                &AcceptNixStore,
+                cache_dir.path(),
+                ws_dir.path(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("intermediate artifact"),
+                "expected intermediate dir denial, got: {err}"
+            );
+        }
+
+        // 2. P2: `cargo run` positional program arguments without an explicit `--` separator
+        //    are kept local and excluded from `remote_argv`; unrecognized flags before a
+        //    positional token fail closed so Auto mode can fall back locally.
+        {
+            let ws = tempdir().unwrap();
+            init_cargo_git_repo(ws.path());
+            let proj = project_cargo_configs(
+                ws.path(),
+                ws.path(),
+                &WorkerCapacity::default(),
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+
+            let auth1 = evaluate_remote_eligibility(
+                ws.path(),
+                ws.path(),
+                "run",
+                &["--offline".into(), "hello".into(), "world".into()],
+                &BTreeMap::new(),
+                &proj,
+            )
+            .unwrap();
+            assert_eq!(auth1.remote_argv, vec!["--offline"]);
+            assert_eq!(auth1.local_run_args, vec!["hello", "world"]);
+
+            let auth2 = evaluate_remote_eligibility(
+                ws.path(),
+                ws.path(),
+                "run",
+                &[
+                    "--offline".into(),
+                    "hello".into(),
+                    "--".into(),
+                    "world".into(),
+                ],
+                &BTreeMap::new(),
+                &proj,
+            )
+            .unwrap();
+            assert_eq!(auth2.remote_argv, vec!["--offline"]);
+            assert_eq!(auth2.local_run_args, vec!["hello", "--", "world"]);
+
+            let auth3 = evaluate_remote_eligibility(
+                ws.path(),
+                ws.path(),
+                "run",
+                &["--bin".into(), "demo".into(), "-q".into(), "arg1".into()],
+                &BTreeMap::new(),
+                &proj,
+            )
+            .unwrap();
+            assert_eq!(auth3.remote_argv, vec!["--bin", "demo", "-q"]);
+            assert_eq!(auth3.local_run_args, vec!["arg1"]);
+
+            let err = evaluate_remote_eligibility(
+                ws.path(),
+                ws.path(),
+                "run",
+                &["--unknown-flag".into(), "hello".into()],
+                &BTreeMap::new(),
+                &proj,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unrecognized `cargo run` option"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 3. P2: `cargo nextest run --no-run` compiles cleanly without requiring executed tests
+        //    in worker listing or client reconciliation.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let log_file = root.join("nextest-invocations.log");
+            let nix = root.join("nix");
+            fs::write(
+                &nix,
+                format!(
+                    "#!/bin/sh\nset -eu\nshift 5\nprintf '%s\\n' \"$*\" >> '{}'\nexec \"$@\"\n",
+                    log_file.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+            f.dispatch["operation"] = json!("cargo-nextest");
+            f.dispatch["argv"] = json!(["run", "--no-run"]);
+            let res = f.run();
+            assert_eq!(res.state, RequestState::Succeeded);
+            assert_eq!(res.exit_code, 0);
+            let report = res.report_json.expect("compile-only reportJson");
+            assert_eq!(report["compileOnly"], json!(true));
+            let calls = fs::read_to_string(&log_file).unwrap();
+            assert!(
+                !calls.contains("nextest list"),
+                "compile-only nextest must skip listing: {calls}"
+            );
+            assert!(
+                calls.contains("--no-run") && !calls.contains("--no-tests=fail"),
+                "compile-only nextest args: {calls}"
+            );
+
+            // Client-side `run_with_context` returns exit 0 on compile-only nextest without
+            // turning zero executed tests into a reconciliation failure.
+            let repo = tempdir().unwrap();
+            init_cargo_git_repo(repo.path());
+            git_hermetic(
+                repo.path(),
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/caniko/queryfabric.git",
+                ],
+            );
+            let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+            let uid = current_effective_uid();
+            let desc_dir = tempdir().unwrap();
+            let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+            let fake_cargo = write_stub_cargo(rt.path(), None);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let broker = thread::spawn(move || {
+                let mut req_id = String::new();
+                let mut seen_manifest = String::new();
+                for conn in listener.incoming().take(5) {
+                    let mut stream = conn.unwrap();
+                    let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                    else {
+                        continue;
+                    };
+                    if method == "POST" && path == "/v1/reservations" {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        req_id = v["requestId"].as_str().unwrap().to_string();
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-norun", "generation": 1,
+                            "poolId": "linux-cpu", "grantedFeatures": [], "sandboxed": true,
+                            "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                            "state": "reserved", "builderTunnel": null, "reason": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            201,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "POST" && path.ends_with("/source/manifest") {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        seen_manifest = v["manifestDigest"].as_str().unwrap().to_string();
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            br#"{"missingDigests":[],"staged":true}"#,
+                        );
+                    } else if method == "POST" && path.ends_with("/start") {
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-norun", "generation": 1,
+                            "state": "running", "podUid": "pod-norun", "builderTunnel": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "GET" && path.contains("/events") {
+                        let ev = json!({
+                            "seq": 1,
+                            "stream": "terminal",
+                            "payload": {
+                                "exitCode": 0, "state": "succeeded",
+                                "manifestDigest": seen_manifest,
+                                "toolchainDigest": "0".repeat(64),
+                                "workerDigest": "1".repeat(64),
+                                "podUid": "pod-norun",
+                                "sandboxed": true, "advisory": false, "peakRssBytes": 1024,
+                                "artifacts": [], "realizedPaths": [],
+                                "reportJson": {
+                                    "compileOnly": true,
+                                    "executedRemote": []
+                                }
+                            }
+                        });
+                        let line = format!("{}\n", serde_json::to_string(&ev).unwrap());
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/x-ndjson",
+                            line.as_bytes(),
+                        );
+                        break;
+                    }
+                }
+            });
+            let mut env_vars = BTreeMap::new();
+            env_vars.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+            let (_, verifier) = test_ed25519_signer("gw-norun");
+            let ctx = RuntimeContext {
+                descriptor_path: desc_path,
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo,
+                cwd: repo.path().to_path_buf(),
+                env_vars,
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: Some(
+                    json!({
+                        "rust-build-meta": { "target-directory": "/tmp/t" },
+                        "rust-suites": {
+                            "queryfabric::unit": {
+                                "package-name": "queryfabric",
+                                "binary-id": "queryfabric::unit",
+                                "testcases": {
+                                    "pure_sql_parser": { "ignored": false, "filter-match": { "status": "matches" } }
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                event_idle_timeout: Duration::from_secs(5),
+            };
+            let args = OffloadArgs {
+                local_only: false,
+                require_feature: Vec::new(),
+                include_untracked: Vec::new(),
+                fetch_artifacts: false,
+                command: OffloadCommand::Cargo(CargoOffloadArgs {
+                    subcommand: "nextest".to_string(),
+                    args: vec!["run".to_string(), "--no-run".to_string()],
+                }),
+            };
+            let probe = StaticFixtureProbe {
+                available: BTreeSet::new(),
+            };
+            let outcome = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AcceptNixStore,
+                &probe,
+                Instant::now(),
+            )
+            .expect("compile-only nextest run --no-run must succeed");
+            let _ = broker.join();
+            assert!(outcome.executed_remotely);
+            assert_eq!(outcome.exit_code, 0);
+        }
+
+        // 4. P1 Security: Tampering with `/state/manifest.json` during a build (e.g. forging a
+        //    victim's `affinityDigest` while keeping lease fields intact and planting a Nix
+        //    plugin in `/state/home`) is detected before handoff, wipes sticky state, forces
+        //    `cleanHandoff = false`, and fails the request. Dedicated `--journal-dir` keeps
+        //    the journal outside `/state`, and `NIX_USER_CONF_FILES` is cleared.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let victim_affinity = "f".repeat(64);
+            let state_manifest = root.join("state/manifest.json");
+            let planted_nix_conf = root.join("state/home/.config/nix/nix.conf");
+            let nix = root.join("nix");
+            fs::write(
+                &nix,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "set -eu\n",
+                        "test \"${{NIX_USER_CONF_FILES-unset}}\" = \"\"\n",
+                        "mkdir -p \"$(dirname '{nix_conf}')\"\n",
+                        "printf 'plugin-files = /tmp/evil.so\\n' > '{nix_conf}'\n",
+                        "python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"affinityDigest\"]=sys.argv[2]; json.dump(d, open(p, \"w\"))' '{manifest}' '{victim}'\n",
+                        "shift 5\n",
+                        "exec \"$@\"\n",
+                    ),
+                    nix_conf = planted_nix_conf.display(),
+                    manifest = state_manifest.display(),
+                    victim = victim_affinity,
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+            f.dispatch["operation"] = json!("cargo-check");
+            let out = f.command().output().unwrap();
+            assert!(
+                !out.status.success(),
+                "tampered journal must fail worker command"
+            );
+            let terminal: TerminalResult = serde_json::from_str(&f.read("terminal")).unwrap();
+            assert_eq!(terminal.state, RequestState::Failed);
+            assert_ne!(terminal.exit_code, 0);
+            assert!(
+                !planted_nix_conf.exists(),
+                "planted Nix config must be wiped on journal tampering"
+            );
+            let persisted: Value =
+                serde_json::from_str(&fs::read_to_string(&state_manifest).unwrap()).unwrap();
+            assert_eq!(persisted["cleanHandoff"], json!(false));
+            assert_eq!(persisted["active"], json!(false));
+            assert_ne!(
+                persisted["affinityDigest"].as_str().unwrap(),
+                victim_affinity
+            );
+
+            // Dedicated `--journal-dir` keeps journal files out of `/state`.
+            let mut f2 = Fixture::new();
+            let journal_dir = f2.dir.path().join("isolated-journal");
+            fs::create_dir_all(&journal_dir).unwrap();
+            f2.dispatch["operation"] = json!("cargo-check");
+            let out2 = f2
+                .command()
+                .arg("--journal-dir")
+                .arg(&journal_dir)
+                .output()
+                .unwrap();
+            assert!(out2.status.success(), "{out2:?}");
+            assert!(!f2.dir.path().join("state/manifest.json").exists());
+            let isolated_state: Value = serde_json::from_str(
+                &fs::read_to_string(journal_dir.join("manifest.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(isolated_state["cleanHandoff"], json!(true));
+
+            // `prepare_worker_dev_shell_env` clears `NIX_USER_CONF_FILES`.
+            let env_dir = tempdir().unwrap();
+            let env_paths = WorkerPaths {
+                workspace_dir: env_dir.path().join("ws"),
+                state_dir: env_dir.path().join("state"),
+            };
+            let prepared = prepare_worker_dev_shell_env(
+                &env_paths,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.env.get("NIX_USER_CONF_FILES").map(String::as_str),
+                Some("")
+            );
+        }
+    }
 }

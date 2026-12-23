@@ -41,8 +41,8 @@ use crate::offload::nextest::{
 };
 use crate::offload::policy::{
     EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
-    evaluate_remote_eligibility, infer_repo_id, resolve_cargo_run_env_with_parent,
-    resolve_offload_mode, select_capable_pool,
+    evaluate_remote_eligibility, infer_repo_id, nextest_is_compile_only,
+    resolve_cargo_run_env_with_parent, resolve_offload_mode, select_capable_pool,
 };
 use crate::offload::snapshot::{
     DEFAULT_ZSTD_LEVEL, find_git_workspace_root, pack_missing_blobs_zstd, report_omitted_untracked,
@@ -114,6 +114,8 @@ pub struct WorkerArgs {
     pub workspace: PathBuf,
     #[arg(long, default_value = "/state")]
     pub state_root: PathBuf,
+    #[arg(long)]
+    pub journal_dir: Option<PathBuf>,
 }
 
 /// Arguments for `harbor-rs offload status`.
@@ -592,6 +594,8 @@ fn run_cargo_offload(
     }
 
     let repo_id = infer_repo_id(&workspace_root);
+    let nextest_compile_only = authorized.operation == OffloadOperation::CargoNextest
+        && nextest_is_compile_only(&authorized.remote_argv);
     // 4. Upfront host-affinity gate for `cargo nextest run` BEFORE any reservation or source upload!
     //    Wholly host-local or unclassified repos NEVER contact the broker or upload source.
     let pre_partition: Option<TestPartitionPlan> = if authorized.operation
@@ -622,7 +626,7 @@ fn run_cargo_offload(
             });
         }
 
-        if let Some(prelist_json) = &ctx.prelisted_nextest_json {
+        if !nextest_compile_only && let Some(prelist_json) = &ctx.prelisted_nextest_json {
             let listed = parse_nextest_list_json(prelist_json)?;
             let ignored_policy = parse_ignored_policy(&cargo_args.args);
             let plan = partition_nextest_inventory(
@@ -934,7 +938,9 @@ fn run_cargo_offload(
         projection.worker_jobs,
     );
 
-    let test_filter = if authorized.operation == OffloadOperation::CargoNextest {
+    let test_filter = if authorized.operation == OffloadOperation::CargoNextest
+        && !nextest_compile_only
+    {
         if let Some(plan) = &pre_partition {
             let mut payload = plan.remote_filter_payload();
             if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.remote_tests) {
@@ -1076,6 +1082,7 @@ fn run_cargo_offload(
     //    host-local or blocked) so valid host-local tests still execute and reconcile.
     let mut final_exit_code = terminal.exit_code;
     if authorized.operation == OffloadOperation::CargoNextest
+        && !nextest_compile_only
         && (final_exit_code == 0 || (final_exit_code == 4 && terminal.report_json.is_some()))
     {
         let report = terminal.report_json.as_ref().context(

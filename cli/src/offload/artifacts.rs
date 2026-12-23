@@ -976,16 +976,17 @@ fn validate_artifact_name_and_rel_path(name: &str, rel_path: &str) -> Result<()>
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case(target))
     };
-    if ext_matches("rmeta")
-        || ext_matches("rlib")
-        || ext_matches("d")
-        || rel_path.split('/').any(|seg| {
-            matches!(
-                seg,
-                "deps" | ".fingerprint" | "incremental" | "build" | "out"
-            )
+    let has_forbidden_parent_dir = Path::new(rel_path).parent().is_some_and(|parent| {
+        parent.components().any(|comp| {
+            comp.as_os_str().to_str().is_some_and(|seg| {
+                matches!(
+                    seg,
+                    "deps" | ".fingerprint" | "incremental" | "build" | "out"
+                )
+            })
         })
-    {
+    });
+    if ext_matches("rmeta") || ext_matches("rlib") || ext_matches("d") || has_forbidden_parent_dir {
         bail!(
             "refusing forbidden Cargo build intermediate artifact `{rel_path}` (only executables/assets allowed)"
         );

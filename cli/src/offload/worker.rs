@@ -153,6 +153,10 @@ pub struct ReconstructionReceipt {
     pub written_paths: Vec<String>,
     pub unchanged_paths: Vec<String>,
     pub invalidated_reasons: Vec<StateInvalidationReason>,
+    /// Authoritative worker manifest state persisted at activation (`active = true`,
+    /// `clean_handoff = false`). Callers retain this in memory so build completion
+    /// verifies and writes handoff exclusively from trusted state and rederived affinity.
+    pub state: WorkerManifestState,
 }
 
 /// Exclusive workspace + state directory layout inside a Cargo offload worker pod.
@@ -214,13 +218,42 @@ impl WorkerPaths {
 /// Container-side monotonic snapshot reconstructor operating under a fenced exclusive lease.
 pub struct WorkerReconstructor {
     paths: WorkerPaths,
+    journal_dir: PathBuf,
 }
 
 impl WorkerReconstructor {
-    /// Create a reconstructor bound to `paths`.
+    /// Create a reconstructor bound to `paths` with the journal under `paths.state_dir`.
     #[must_use]
     pub fn new(paths: WorkerPaths) -> Self {
-        Self { paths }
+        let journal_dir = paths.state_dir.clone();
+        Self { paths, journal_dir }
+    }
+
+    /// Create a reconstructor whose journal (`manifest.json`, `.worker.lock`) lives in an
+    /// isolated directory outside job-writable build state.
+    #[must_use]
+    pub fn with_journal_dir(paths: WorkerPaths, journal_dir: PathBuf) -> Self {
+        Self { paths, journal_dir }
+    }
+
+    /// Path to the reconstructor's persisted journal manifest.
+    #[must_use]
+    pub fn manifest_path(&self) -> PathBuf {
+        self.journal_dir.join("manifest.json")
+    }
+
+    /// Path to the reconstructor's exclusive lease lock file.
+    #[must_use]
+    pub fn lock_path(&self) -> PathBuf {
+        self.journal_dir.join(".worker.lock")
+    }
+
+    fn invalidate_state_subdirs(&self) -> Result<()> {
+        reset_state_subdir(&self.paths.target_dir())?;
+        reset_state_subdir(&self.paths.build_dir())?;
+        reset_state_subdir(&self.paths.home_dir())?;
+        reset_state_subdir(&self.paths.cache_dir())?;
+        Ok(())
     }
 
     /// Acquire the exclusive lease lock, validate fencing & sticky volume continuity,
@@ -250,6 +283,9 @@ impl WorkerReconstructor {
                 self.paths.state_dir.display()
             )
         })?;
+        fs::create_dir_all(&self.journal_dir).with_context(|| {
+            format!("create worker journal dir `{}`", self.journal_dir.display())
+        })?;
         fs::create_dir_all(&self.paths.workspace_dir).with_context(|| {
             format!(
                 "create worker workspace dir `{}`",
@@ -263,14 +299,14 @@ impl WorkerReconstructor {
             .read(true)
             .write(true)
             .truncate(false)
-            .open(self.paths.lock_path())
+            .open(self.lock_path())
             .context("open worker lease lock file")?;
         lock_file
             .lock()
             .context("acquire exclusive worker lease lock")?;
 
-        // 3. Load prior `/state/manifest.json` (if any) and enforce fencing generation.
-        let prev_state = load_worker_state(&self.paths.manifest_path());
+        // 3. Load prior journal manifest (if any) and enforce fencing generation.
+        let prev_state = load_worker_state(&self.manifest_path());
         let affinity_digest = affinity.affinity_digest();
         let mut invalidated_reasons = Vec::new();
 
@@ -374,7 +410,7 @@ impl WorkerReconstructor {
             last_build_mtime_ns: next_mtime_ns,
             files: tracked_files.clone(),
         };
-        write_worker_state_atomic(&self.paths.manifest_path(), &staging_state)?;
+        write_worker_state_atomic(&self.manifest_path(), &staging_state)?;
 
         // 8. Phase 1: ALWAYS enumerate actual disk entries under `/workspace/<repo>` AND tracked
         //    entries so untracked/injected leftovers (e.g. stray `.cargo/config.toml`) and deleted
@@ -478,7 +514,7 @@ impl WorkerReconstructor {
         } else {
             next_mtime_ns
         };
-        write_worker_state_atomic(&self.paths.manifest_path(), &staging_state)?;
+        write_worker_state_atomic(&self.manifest_path(), &staging_state)?;
 
         Ok(ReconstructionReceipt {
             manifest_digest,
@@ -488,10 +524,11 @@ impl WorkerReconstructor {
             written_paths,
             unchanged_paths,
             invalidated_reasons,
+            state: staging_state,
         })
     }
 
-    /// Record clean build completion in `/state/manifest.json`, advancing `last_build_mtime_ns`
+    /// Record clean build completion in the journal, advancing `last_build_mtime_ns`
     /// past BOTH the worker clock AND the real maximum mtime written under `/state/{target,build}`,
     /// and marking `clean_handoff = true` for safe sticky volume reuse.
     pub fn record_build_completed(&self, clock: &dyn WorkerClock) -> Result<u128> {
@@ -500,21 +537,104 @@ impl WorkerReconstructor {
             .read(true)
             .write(true)
             .truncate(false)
-            .open(self.paths.lock_path())
+            .open(self.lock_path())
             .context("open worker lease lock file")?;
         lock_file
             .lock()
             .context("acquire exclusive worker lease lock")?;
 
-        let mut state = load_worker_state(&self.paths.manifest_path())
+        let mut state = load_worker_state(&self.manifest_path())
             .context("cannot record build completion without active worker manifest")?;
         let now_ns = clock.now_unix_nanos();
         let disk_max_ns = max_mtime_in_dir(&self.paths.target_dir())
             .max(max_mtime_in_dir(&self.paths.build_dir()));
         state.last_build_mtime_ns = state.last_build_mtime_ns.max(now_ns).max(disk_max_ns);
         state.clean_handoff = true;
-        write_worker_state_atomic(&self.paths.manifest_path(), &state)?;
+        write_worker_state_atomic(&self.manifest_path(), &state)?;
         Ok(state.last_build_mtime_ns)
+    }
+
+    /// Record clean build completion bound to trusted in-memory activation state and a
+    /// freshly rederived sticky-volume affinity key.
+    ///
+    /// If untrusted build code modified, deleted, or symlinked the on-disk journal during
+    /// execution (for example attempting to forge another owner's `affinityDigest`), all
+    /// sticky subdirectories are wiped, the journal is forced unclean from trusted state,
+    /// and an error is returned.
+    pub fn record_build_completed_verified(
+        &self,
+        expected: &WorkerManifestState,
+        affinity: &StickyVolumeKey,
+        clock: &dyn WorkerClock,
+    ) -> Result<u128> {
+        let trusted_affinity = affinity.affinity_digest();
+        if !expected.active
+            || expected.clean_handoff
+            || expected.affinity_digest != trusted_affinity
+        {
+            bail!("trusted worker activation state does not match rederived affinity");
+        }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .context("open worker lease lock file")?;
+        lock_file
+            .lock()
+            .context("acquire exclusive worker lease lock")?;
+
+        let on_disk = load_worker_state(&self.manifest_path());
+        if on_disk.as_ref() != Some(expected) {
+            self.invalidate_state_subdirs()?;
+            let mut invalidated = expected.clone();
+            invalidated.active = false;
+            invalidated.clean_handoff = false;
+            invalidated.affinity_digest = trusted_affinity;
+            write_worker_state_atomic(&self.manifest_path(), &invalidated)?;
+            bail!("worker state journal tampered during build; invalidated sticky state");
+        }
+
+        let now_ns = clock.now_unix_nanos();
+        let disk_max_ns = max_mtime_in_dir(&self.paths.target_dir())
+            .max(max_mtime_in_dir(&self.paths.build_dir()));
+        let mut handoff = expected.clone();
+        handoff.active = true;
+        handoff.clean_handoff = true;
+        handoff.affinity_digest = trusted_affinity;
+        handoff.last_build_mtime_ns = handoff.last_build_mtime_ns.max(now_ns).max(disk_max_ns);
+        write_worker_state_atomic(&self.manifest_path(), &handoff)?;
+        Ok(handoff.last_build_mtime_ns)
+    }
+
+    /// Verify the journal was not forged during a failed or aborted build; if tampered,
+    /// wipe sticky subdirectories and force an unclean journal bound to trusted affinity.
+    pub fn verify_journal_or_invalidate_on_error(
+        &self,
+        expected: &WorkerManifestState,
+        affinity: &StickyVolumeKey,
+    ) -> Result<()> {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .context("open worker lease lock file")?;
+        lock_file
+            .lock()
+            .context("acquire exclusive worker lease lock")?;
+
+        if load_worker_state(&self.manifest_path()).as_ref() != Some(expected) {
+            self.invalidate_state_subdirs()?;
+            let mut invalidated = expected.clone();
+            invalidated.active = false;
+            invalidated.clean_handoff = false;
+            invalidated.affinity_digest = affinity.affinity_digest();
+            write_worker_state_atomic(&self.manifest_path(), &invalidated)?;
+        }
+        Ok(())
     }
 }
 
@@ -595,6 +715,8 @@ pub fn prepare_worker_dev_shell_env(
         "XDG_CACHE_HOME".to_string(),
         paths.cache_dir().display().to_string(),
     );
+    // Prevent `nix develop` from loading user-writable `$HOME/.config/nix/nix.conf` plugins.
+    env.insert("NIX_USER_CONF_FILES".to_string(), String::new());
     env.insert(
         "CARGO_TARGET_DIR".to_string(),
         paths.target_dir().display().to_string(),
@@ -603,7 +725,6 @@ pub fn prepare_worker_dev_shell_env(
         "CARGO_BUILD_BUILD_DIR".to_string(),
         paths.build_dir().display().to_string(),
     );
-
     // Apply projected worker parallelism env (`CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`,
     // `NUM_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`), explicitly refusing any global `RUSTFLAGS`.
     for (k, v) in projected_worker_env {
@@ -797,7 +918,8 @@ fn reset_state_subdir(dir: &Path) -> Result<()> {
 }
 
 fn load_worker_state(path: &Path) -> Option<WorkerManifestState> {
-    if !path.exists() {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
@@ -1068,8 +1190,9 @@ mod pod {
     use sha2::{Digest, Sha256};
 
     use super::{
-        StickyVolumeKey, SystemWorkerClock, WorkerLease, WorkerPaths, WorkerReconstructor,
-        prepare_worker_dev_shell_env, verify_zero_credential_files, write_file_atomic_nofollow,
+        StickyVolumeKey, SystemWorkerClock, WorkerLease, WorkerManifestState, WorkerPaths,
+        WorkerReconstructor, prepare_worker_dev_shell_env, verify_zero_credential_files,
+        write_file_atomic_nofollow,
     };
     use crate::offload::artifacts::inspect_elf_bytes;
     use crate::offload::cargo_config::{
@@ -1081,7 +1204,9 @@ mod pod {
         ListedNextestCase, TestId, parse_nextest_libtest_json_executed_with_inventory,
         parse_nextest_list_json,
     };
-    use crate::offload::policy::{current_nix_system, evaluate_remote_eligibility};
+    use crate::offload::policy::{
+        current_nix_system, evaluate_remote_eligibility, nextest_is_compile_only,
+    };
     use crate::offload::snapshot::forbidden_path_reason;
     use crate::offload::wire::{
         ArtifactDescriptor, DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_STREAM_BYTES, EventStreamKind,
@@ -1363,6 +1488,7 @@ mod pod {
         gateway: &Gateway<'_>,
         job: &Dispatch,
         paths: &WorkerPaths,
+        journal_dir: &Path,
     ) -> Result<SourceManifestRequest> {
         let response = gateway.request("GET", "source/manifest", &[], DEFAULT_MAX_BLOB_BYTES)?;
         let source: SourceManifestRequest = serde_json::from_slice(&response)?;
@@ -1382,35 +1508,34 @@ mod pod {
                 "locked dev shell requires a staged {name}"
             );
         }
-        for name in [
-            "target",
-            "build",
-            "home",
-            "cache",
-            "cargo-projected",
-            ".worker.lock",
-            "manifest.json",
-        ] {
+        for name in ["target", "build", "home", "cache", "cargo-projected"] {
             let path = paths.state_dir.join(name);
             if let Ok(meta) = path.symlink_metadata() {
-                let expected = if matches!(name, ".worker.lock" | "manifest.json") {
-                    meta.is_file()
-                } else {
-                    meta.is_dir()
-                };
-                ensure!(expected, "unsafe worker state entry: {name}");
+                ensure!(meta.is_dir(), "unsafe worker state entry: {name}");
+            }
+        }
+        for name in [".worker.lock", "manifest.json"] {
+            let path = journal_dir.join(name);
+            if let Ok(meta) = path.symlink_metadata() {
+                ensure!(meta.is_file(), "unsafe worker journal entry: {name}");
             }
         }
         Ok(source)
+    }
+
+    struct TrustedHandoff {
+        state: WorkerManifestState,
+        affinity: StickyVolumeKey,
     }
 
     fn reconstruct(
         gateway: &Gateway<'_>,
         job: &Dispatch,
         paths: &WorkerPaths,
+        journal_dir: &Path,
         source: &SourceManifestRequest,
         key: &StickyVolumeKey,
-    ) -> Result<u128> {
+    ) -> Result<(u128, WorkerManifestState)> {
         let mut blobs = BTreeMap::new();
         let mut remaining = DEFAULT_MAX_STREAM_BYTES;
         for entry in &source.entries {
@@ -1451,9 +1576,10 @@ mod pod {
             pod_uid: gateway.args.pod_uid.clone(),
             branch_id: job.branch_id.clone(),
         };
-        Ok(WorkerReconstructor::new(paths.clone())
-            .reconstruct(&lease, key, &source.entries, &blobs, &SystemWorkerClock)?
-            .applied_mtime_ns)
+        let receipt =
+            WorkerReconstructor::with_journal_dir(paths.clone(), journal_dir.to_path_buf())
+                .reconstruct(&lease, key, &source.entries, &blobs, &SystemWorkerClock)?;
+        Ok((receipt.applied_mtime_ns, receipt.state))
     }
 
     fn affinity(job: &Dispatch, source: &SourceManifestRequest) -> StickyVolumeKey {
@@ -1609,7 +1735,16 @@ mod pod {
             "working directory escapes workspace"
         );
         let report = verified_projection(root, &cwd, job)?;
-        let mut argv = job.argv.clone();
+        let subcommand = job.operation.as_str().trim_start_matches("cargo-");
+        let authorized = evaluate_remote_eligibility(
+            root,
+            &cwd,
+            subcommand,
+            &job.argv,
+            &BTreeMap::new(),
+            &report,
+        )?;
+        let mut argv = authorized.remote_argv;
         let mut options = argv.iter_mut();
         while let Some(arg) = options.next() {
             if arg == "--" {
@@ -1623,21 +1758,6 @@ mod pod {
                 );
                 *path = root.join(&*path).display().to_string();
             }
-        }
-        let subcommand = job.operation.as_str().trim_start_matches("cargo-");
-        let authorized =
-            evaluate_remote_eligibility(root, &cwd, subcommand, &argv, &BTreeMap::new(), &report)?;
-        if authorized.operation == OffloadOperation::CargoRun
-            && let Some(bin) = &authorized.requested_bin
-            && !argv.iter().take_while(|a| a.as_str() != "--").any(|a| {
-                a == "--bin"
-                    || a.starts_with("--bin=")
-                    || a == "--example"
-                    || a.starts_with("--example=")
-            })
-        {
-            let insert_pos = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
-            argv.splice(insert_pos..insert_pos, ["--bin".to_string(), bin.clone()]);
         }
         let projected = paths.state_dir.join("cargo-projected");
         directory(&projected)?;
@@ -1923,12 +2043,17 @@ mod pod {
             }
         }
         cmd.arg("--locked");
-        if nextest && !listing {
+        let nextest_no_run = nextest && nextest_is_compile_only(&shell.argv);
+        if nextest && !listing && !nextest_no_run {
             cmd.args(["--message-format=libtest-json-plus", "--no-tests=fail"]);
-        } else if let Some(explicit_json) = explicit_json_message_format(&shell.argv) {
-            cmd.arg(format!("--message-format={explicit_json}"));
-        } else {
+        } else if nextest && listing {
             cmd.arg("--message-format=json");
+        } else if !nextest {
+            if let Some(explicit_json) = explicit_json_message_format(&shell.argv) {
+                cmd.arg(format!("--message-format={explicit_json}"));
+            } else {
+                cmd.arg("--message-format=json");
+            }
         }
         while let Some(arg) = args.next() {
             if arg == "--" {
@@ -2368,10 +2493,14 @@ mod pod {
             path.canonicalize()? == path
                 && rel
                     .components()
-                    .all(|c| c.as_os_str().to_str().is_some_and(|s| !matches!(
-                        s,
-                        "deps" | ".fingerprint" | "incremental" | "build" | "out" | ".."
-                    ))),
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && rel.parent().is_none_or(|parent| {
+                    parent.components().all(|c| {
+                        c.as_os_str().to_str().is_some_and(|s| {
+                            !matches!(s, "deps" | ".fingerprint" | "incremental" | "build" | "out")
+                        })
+                    })
+                }),
             "unsafe artifact path: {}",
             path.display()
         );
@@ -2438,15 +2567,22 @@ mod pod {
     fn build(
         gateway: &Gateway<'_>,
         paths: &WorkerPaths,
+        journal_dir: &Path,
         job: &Dispatch,
         terminal: &mut TerminalResult,
+        handoff: &mut Option<TrustedHandoff>,
     ) -> Result<()> {
-        let source = sources(gateway, job, paths)?;
+        let source = sources(gateway, job, paths, journal_dir)?;
         let key = affinity(job, &source);
         terminal
             .toolchain_digest
             .clone_from(&key.toolchain_dev_shell_digest);
-        let stamp = reconstruct(gateway, job, paths, &source, &key)?;
+        let (stamp, activated_state) =
+            reconstruct(gateway, job, paths, journal_dir, &source, &key)?;
+        *handoff = Some(TrustedHandoff {
+            state: activated_state,
+            affinity: key,
+        });
         let shell = prepare(paths, job, stamp)?;
         let mut output = Output {
             consume_internal_cargo_json: job.operation == OffloadOperation::CargoRun
@@ -2455,7 +2591,9 @@ mod pod {
                 && has_quiet_flag(&shell.argv),
             ..Output::default()
         };
-        if job.operation == OffloadOperation::CargoNextest {
+        let nextest_no_run =
+            job.operation == OffloadOperation::CargoNextest && nextest_is_compile_only(&shell.argv);
+        if job.operation == OffloadOperation::CargoNextest && !nextest_no_run {
             let list = cargo_command(paths, &shell, job, true)?;
             let exit = execute(gateway, list, &mut output, true)?;
             ensure!(exit == 0, "nextest list failed with exit {exit}");
@@ -2464,9 +2602,17 @@ mod pod {
         let cmd = cargo_command(paths, &shell, job, false)?;
         let exit = execute(gateway, cmd, &mut output, false)?;
         if job.operation == OffloadOperation::CargoNextest {
-            terminal.report_json = Some(json!({
-                "nextestListJson":output.inventory, "executedRemote":output.executed,
-            }));
+            terminal.report_json = Some(if nextest_no_run {
+                json!({
+                    "compileOnly": true,
+                    "executedRemote": [],
+                })
+            } else {
+                json!({
+                    "nextestListJson": output.inventory,
+                    "executedRemote": output.executed,
+                })
+            });
         }
         let should_publish_artifacts = job.operation == OffloadOperation::CargoRun
             || (!job.operation.forbids_artifacts() && !job.outputs.is_empty());
@@ -2489,7 +2635,12 @@ mod pod {
         Ok(())
     }
 
-    fn supervise(gateway: &Gateway<'_>, paths: &WorkerPaths, job: &Dispatch) -> Result<()> {
+    fn supervise(
+        gateway: &Gateway<'_>,
+        paths: &WorkerPaths,
+        journal_dir: &Path,
+        job: &Dispatch,
+    ) -> Result<()> {
         gateway.heartbeat()?;
         let mut hash = Sha256::new();
         io::copy(&mut File::open("/proc/self/exe")?, &mut hash)?;
@@ -2507,7 +2658,8 @@ mod pod {
             realized_paths: Vec::new(),
             report_json: None,
         };
-        let result = thread::scope(|scope| -> Result<_> {
+        let mut handoff: Option<TrustedHandoff> = None;
+        let mut result = thread::scope(|scope| -> Result<_> {
             let (stop, rx) = mpsc::channel::<()>();
             let heartbeat = scope.spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
@@ -2520,7 +2672,14 @@ mod pod {
                 }
                 Ok(())
             });
-            let result = build(gateway, paths, job, &mut terminal);
+            let result = build(
+                gateway,
+                paths,
+                journal_dir,
+                job,
+                &mut terminal,
+                &mut handoff,
+            );
             drop(stop);
             heartbeat
                 .join()
@@ -2529,22 +2688,42 @@ mod pod {
             Ok(result)
         })?;
         gateway.heartbeat()?;
+        let reconstructor =
+            WorkerReconstructor::with_journal_dir(paths.clone(), journal_dir.to_path_buf());
+        if result.is_ok() {
+            let completion = (|| -> Result<()> {
+                let trusted = handoff
+                    .as_ref()
+                    .context("missing trusted worker activation handoff")?;
+                ensure!(
+                    trusted.state.lease.generation == job.generation
+                        && trusted.state.lease.pod_uid == gateway.args.pod_uid
+                        && trusted.state.lease.claim_id == job.claim_id
+                        && trusted.state.manifest_digest == job.manifest_digest,
+                    "lost worker lease before completion"
+                );
+                reconstructor.record_build_completed_verified(
+                    &trusted.state,
+                    &trusted.affinity,
+                    &SystemWorkerClock,
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = completion {
+                terminal.state = RequestState::Failed;
+                terminal.exit_code = 1;
+                terminal.artifacts.clear();
+                result = Err(error);
+            }
+        } else if let Some(trusted) = handoff.as_ref() {
+            let _ = reconstructor
+                .verify_journal_or_invalidate_on_error(&trusted.state, &trusted.affinity);
+        }
         if let Err(error) = &result {
             gateway.event(
                 EventStreamKind::Stderr,
                 &Value::String(format!("{error:#}")),
             )?;
-        } else {
-            let state =
-                super::load_worker_state(&paths.manifest_path()).context("lost worker state")?;
-            ensure!(
-                state.lease.generation == job.generation
-                    && state.lease.pod_uid == gateway.args.pod_uid
-                    && state.lease.claim_id == job.claim_id
-                    && state.manifest_digest == job.manifest_digest,
-                "lost worker lease before completion"
-            );
-            WorkerReconstructor::new(paths.clone()).record_build_completed(&SystemWorkerClock)?;
         }
         terminal.peak_rss_bytes = fs::read_to_string("/sys/fs/cgroup/memory.peak")
             .ok()
@@ -2652,6 +2831,29 @@ mod pod {
         ))
     }
 
+    fn resolve_journal_dir(args: &WorkerArgs, paths: &WorkerPaths) -> Result<PathBuf> {
+        let dir = match args.journal_dir.as_ref() {
+            Some(path) => path.clone(),
+            None => match std::env::var_os("CANIX_WORKER_JOURNAL_DIR") {
+                Some(raw) if !raw.is_empty() => PathBuf::from(raw),
+                _ => paths.state_dir.clone(),
+            },
+        };
+        directory(&dir)?;
+        ensure!(
+            !dir.starts_with(&paths.workspace_dir) && !paths.workspace_dir.starts_with(&dir),
+            "worker journal dir must be disjoint from workspace"
+        );
+        for sub in ["target", "build", "home", "cache", "cargo-projected"] {
+            let sub_path = paths.state_dir.join(sub);
+            ensure!(
+                !dir.starts_with(&sub_path),
+                "worker journal dir must not reside inside job-writable `{sub}`"
+            );
+        }
+        Ok(dir)
+    }
+
     pub(crate) fn run(args: &WorkerArgs) -> Result<()> {
         let (resolved, job) = resolve_worker_dispatch(args)?;
         let repo = job
@@ -2670,6 +2872,7 @@ mod pod {
             "workspace and state must be disjoint"
         );
         directory(&paths.state_dir)?;
+        let journal_dir = resolve_journal_dir(args, &paths)?;
         // Hold the volume through command execution and publication, not just
         // while the reconstructor updates its per-activation journal.
         let volume = File::open(&paths.state_dir)?;
@@ -2682,6 +2885,6 @@ mod pod {
             revoked: AtomicBool::new(false),
             running: Mutex::new(None),
         };
-        supervise(&gateway, &paths, &job)
+        supervise(&gateway, &paths, &journal_dir, &job)
     }
 }

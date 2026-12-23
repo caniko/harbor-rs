@@ -247,18 +247,17 @@ pub fn evaluate_remote_eligibility(
             });
         }
     };
-
-    let (cargo_args_slice, post_dash_slice) = match raw_args.iter().position(|a| a == "--") {
-        Some(idx) => (&raw_args[..idx], Some(&raw_args[idx + 1..])),
-        None => (raw_args, None),
-    };
-
-    let local_run_args = if operation == OffloadOperation::CargoRun {
-        post_dash_slice.map(<[String]>::to_vec).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
+    let (cargo_args_slice, post_dash_slice, local_run_args) =
+        if operation == OffloadOperation::CargoRun {
+            let (cargo_slice, run_args) = split_cargo_run_args(raw_args)?;
+            (cargo_slice, None, run_args)
+        } else {
+            let (cargo_slice, tail) = match raw_args.iter().position(|a| a == "--") {
+                Some(idx) => (&raw_args[..idx], Some(&raw_args[idx + 1..])),
+                None => (raw_args, None),
+            };
+            (cargo_slice, tail, Vec::new())
+        };
     let canonical_root =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let canonical_cwd = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
@@ -305,7 +304,9 @@ pub fn evaluate_remote_eligibility(
             });
         }
 
-        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--manifest-path") {
+        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--manifest-path")
+            .or_else(|| take_flag_value(cargo_args_slice, &mut idx, "-m"))
+        {
             let rel = validate_manifest_inside_root(&canonical_root, &canonical_cwd, &val)?;
             // Rewrite absolute/relative workstation manifest path to clean workspace-relative POSIX path!
             rewritten_cargo_args.push("--manifest-path".to_string());
@@ -453,6 +454,122 @@ pub fn evaluate_remote_eligibility(
         target_triples,
         manifest_rel_path,
     })
+}
+
+/// Returns whether a `cargo nextest run` invocation requests compile-only mode (`--no-run`
+/// appearing before any `--` test-binary separator).
+#[must_use]
+pub fn nextest_is_compile_only(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--no-run")
+}
+
+/// Split `cargo run [OPTIONS] [ARGS]...` into Cargo compilation options and local
+/// program arguments, matching Cargo's `trailing_var_arg` semantics both with and
+/// without an explicit `--` separator.
+fn split_cargo_run_args(
+    raw_args: &[String],
+) -> std::result::Result<(&[String], Vec<String>), RemoteDenial> {
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        let arg = &raw_args[idx];
+        if arg == "--" {
+            return Ok((&raw_args[..idx], raw_args[idx + 1..].to_vec()));
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return Ok((&raw_args[..idx], raw_args[idx..].to_vec()));
+        }
+        if arg.contains('=') {
+            idx += 1;
+            continue;
+        }
+        if is_cargo_run_value_flag(arg) {
+            idx = (idx + 2).min(raw_args.len());
+            continue;
+        }
+        if is_cargo_run_bool_or_attached_flag(arg) {
+            idx += 1;
+            continue;
+        }
+        // An unrecognized option before any non-option token is ambiguous without `--`:
+        // fail closed so auto mode can fall back locally rather than misclassifying
+        // a Cargo option value as a program argument (or vice versa).
+        if raw_args[idx + 1..]
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| !a.starts_with('-') || a == "-")
+        {
+            return Err(RemoteDenial::UnsupportedOperation {
+                subcommand: "run".to_string(),
+                reason: format!(
+                    "unrecognized `cargo run` option `{arg}` before positional argument; pass `--` or stay local"
+                ),
+            });
+        }
+        idx += 1;
+    }
+    Ok((raw_args, Vec::new()))
+}
+
+fn is_cargo_run_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--message-format"
+            | "--color"
+            | "--config"
+            | "-Z"
+            | "-p"
+            | "--package"
+            | "--bin"
+            | "--example"
+            | "-F"
+            | "--features"
+            | "-j"
+            | "--jobs"
+            | "--profile"
+            | "--target"
+            | "--target-dir"
+            | "--build-dir"
+            | "--out-dir"
+            | "--artifact-dir"
+            | "-m"
+            | "--manifest-path"
+            | "--lockfile-path"
+            | "-C"
+    )
+}
+
+fn is_cargo_run_bool_or_attached_flag(arg: &str) -> bool {
+    if matches!(
+        arg,
+        "--verbose"
+            | "--quiet"
+            | "--help"
+            | "--all-features"
+            | "--no-default-features"
+            | "--keep-going"
+            | "--release"
+            | "--unit-graph"
+            | "--timings"
+            | "--ignore-rust-version"
+            | "--locked"
+            | "--offline"
+            | "--frozen"
+            | "--future-incompat-report"
+    ) {
+        return true;
+    }
+    if arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() > 1
+        && arg[1..]
+            .bytes()
+            .all(|b| matches!(b, b'v' | b'q' | b'r' | b'h'))
+    {
+        return true;
+    }
+    arg.len() > 2 && matches!(&arg[..2], "-p" | "-F" | "-j" | "-Z" | "-m" | "-C")
 }
 
 /// Clamp any explicit `-j` / `--jobs` / `--test-threads` flags in `remote_argv` so
