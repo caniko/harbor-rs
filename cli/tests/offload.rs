@@ -5506,4 +5506,446 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
             );
         }
     }
+
+    #[test]
+    fn review_wave3_empty_remote_nextest_build_jobs_cpu_requirements_and_cargo_run_stdout() {
+        // 1. P2: clamp nextest `--build-jobs` in separated, equals, and symbolic forms.
+        {
+            let clamped = clamp_remote_argv_parallelism(
+                &[
+                    "run".to_string(),
+                    "--build-jobs".to_string(),
+                    "64".to_string(),
+                    "--test-threads=32".to_string(),
+                ],
+                OffloadOperation::CargoNextest,
+                4,
+            );
+            assert_eq!(
+                clamped,
+                vec!["run", "--build-jobs", "4", "--test-threads", "4"]
+            );
+
+            let clamped_eq = clamp_remote_argv_parallelism(
+                &[
+                    "run".to_string(),
+                    "--build-jobs=64".to_string(),
+                    "--".to_string(),
+                    "--build-jobs".to_string(),
+                    "99".to_string(),
+                ],
+                OffloadOperation::CargoNextest,
+                4,
+            );
+            assert_eq!(
+                clamped_eq,
+                vec!["run", "--build-jobs", "4", "--", "--build-jobs", "99"]
+            );
+
+            let preserved_small = clamp_remote_argv_parallelism(
+                &["run".to_string(), "--build-jobs=2".to_string()],
+                OffloadOperation::CargoNextest,
+                4,
+            );
+            assert_eq!(preserved_small, vec!["run", "--build-jobs", "2"]);
+
+            let clamped_symbolic = clamp_remote_argv_parallelism(
+                &["run".to_string(), "--build-jobs=num-cpus".to_string()],
+                OffloadOperation::CargoNextest,
+                3,
+            );
+            assert_eq!(clamped_symbolic, vec!["run", "--build-jobs", "3"]);
+
+            // Worker also clamps `--build-jobs` before forwarding to nextest list & run.
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let args_log = root.join("nextest-args.log");
+            fs::write(
+                root.join("nix"),
+                format!(
+                    r#"#!/bin/sh
+set -eu
+shift 5
+printf '%s\n' "$*" >> "{}"
+for arg in "$@"; do
+  if [ "$arg" = "list" ]; then
+    printf '{{"rust-suites":{{"demo::bin/demo":{{"package-name":"demo","binary-id":"demo::bin/demo","testcases":{{"portable":{{"ignored":false,"filter-match":{{"status":"matches"}}}}}}}}}}}}\n'
+    exit 0
+  fi
+done
+printf '{{"type":"test","event":"ok","name":"demo::bin/demo$portable"}}\n'
+"#,
+                    args_log.display()
+                ),
+            )
+            .unwrap();
+            f.dispatch["operation"] = json!("cargo-nextest");
+            f.dispatch["argv"] = json!(["run", "--build-jobs", "64"]);
+            let res = f.run();
+            assert_eq!(res.state, RequestState::Succeeded);
+            let logged = fs::read_to_string(&args_log).unwrap();
+            assert!(
+                logged.contains("--build-jobs 1"),
+                "worker must clamp --build-jobs to worker_jobs=1: {logged}"
+            );
+            assert!(
+                !logged.contains("--build-jobs 64"),
+                "unclamped --build-jobs 64 leaked to worker command: {logged}"
+            );
+        }
+
+        // 2. P2: reconcile host-local tests when remote nextest exits 4 on an
+        //    inventory-confirmed empty remote partition (with prelisted_nextest_json = None).
+        {
+            let qf_dir = tempdir().unwrap();
+            init_cargo_git_repo(qf_dir.path());
+            git_hermetic(
+                qf_dir.path(),
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/caniko/queryfabric.git",
+                ],
+            );
+            let stub_dir = tempdir().unwrap();
+            let local_ran = stub_dir.path().join("local-ran");
+            let fake_cargo = stub_dir.path().join("fake-cargo");
+            fs::write(
+                &fake_cargo,
+                format!(
+                    r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" > "{}"
+printf '{{"type":"suite","event":"started","test_count":1}}\n'
+printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n'
+"#,
+                    local_ran.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let run_case = |list_json: &str| -> i32 {
+                let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+                let desc_dir = tempdir().unwrap();
+                let desc_path =
+                    write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+                let listener = UnixListener::bind(&sock_path).unwrap();
+                fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+                let list_owned = list_json.to_string();
+                let srv = thread::spawn(move || {
+                    let mut req_id = String::new();
+                    let mut manifest_digest = String::new();
+                    for conn in listener.incoming().take(5) {
+                        let mut stream = conn.unwrap();
+                        let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                        else {
+                            continue;
+                        };
+                        if method == "POST" && path == "/v1/reservations" {
+                            let v: Value = serde_json::from_slice(&body).unwrap();
+                            req_id = v["requestId"].as_str().unwrap().to_string();
+                            let resp = serde_json::json!({
+                                "requestId": req_id, "claimId": "c1", "generation": 1,
+                                "poolId": "p1", "grantedFeatures": [], "sandboxed": false,
+                                "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                                "state": "reserved", "builderTunnel": null, "reason": null
+                            });
+                            write_mock_http_response(
+                                &mut stream,
+                                201,
+                                "application/json",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            );
+                        } else if method == "POST" && path.ends_with("/source/manifest") {
+                            let v: Value = serde_json::from_slice(&body).unwrap();
+                            manifest_digest = v["manifestDigest"].as_str().unwrap().to_string();
+                            write_mock_http_response(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                br#"{"missingDigests":[],"staged":true}"#,
+                            );
+                        } else if method == "POST" && path.ends_with("/start") {
+                            let resp = serde_json::json!({
+                                "requestId": req_id, "claimId": "c1", "generation": 1,
+                                "state": "running", "podUid": "pod-nx-4", "builderTunnel": null
+                            });
+                            write_mock_http_response(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            );
+                        } else if method == "GET" && path.contains("/events") {
+                            let ev = serde_json::json!({
+                                "seq": 1,
+                                "stream": "terminal",
+                                "payload": {
+                                    "exitCode": 4, "state": "failed",
+                                    "manifestDigest": manifest_digest,
+                                    "toolchainDigest": "0".repeat(64),
+                                    "workerDigest": "1".repeat(64),
+                                    "podUid": "pod-nx-4",
+                                    "sandboxed": false, "advisory": true, "peakRssBytes": 1024,
+                                    "artifacts": [], "realizedPaths": [],
+                                    "reportJson": {
+                                        "nextestListJson": list_owned,
+                                        "executedRemote": []
+                                    }
+                                }
+                            });
+                            let line = format!("{}\n", serde_json::to_string(&ev).unwrap());
+                            write_mock_http_response(
+                                &mut stream,
+                                200,
+                                "application/x-ndjson",
+                                line.as_bytes(),
+                            );
+                            break;
+                        }
+                    }
+                });
+
+                let uid = current_effective_uid();
+                let args = OffloadArgs {
+                    local_only: false,
+                    fetch_artifacts: false,
+                    include_untracked: Vec::new(),
+                    require_feature: Vec::new(),
+                    command: OffloadCommand::Cargo(CargoOffloadArgs {
+                        subcommand: "nextest".to_string(),
+                        args: vec![
+                            "run".to_string(),
+                            "-E".to_string(),
+                            "test(dbus)".to_string(),
+                        ],
+                    }),
+                };
+                let mut env_vars = BTreeMap::new();
+                env_vars.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+                let ctx = RuntimeContext {
+                    descriptor_path: desc_path,
+                    runtime_dir: Some(rt.path().to_path_buf()),
+                    policy: TrustPolicy::for_uid(uid),
+                    cargo_bin: fake_cargo.clone(),
+                    cwd: qf_dir.path().to_path_buf(),
+                    env_vars,
+                    artifact_cache_root: None,
+                    host_runtime: HostRuntimeSpec::detect_production(),
+                    capacity: WorkerCapacity::default(),
+                    toolchain_caps: HarborToolchainCapabilities::default(),
+                    affinity_policy: HostAffinityPolicy::embedded_v1(),
+                    prelisted_nextest_json: None,
+                    event_idle_timeout: Duration::from_secs(5),
+                };
+                let (_, verifier) = test_ed25519_signer("gw");
+                let mut available = BTreeSet::new();
+                available.insert(LocalFixtureKind::Dbus);
+                let probe = StaticFixtureProbe { available };
+                let outcome = run_with_context(
+                    &args,
+                    &ctx,
+                    &verifier,
+                    &AllowAllNixVerifier,
+                    &probe,
+                    Instant::now(),
+                )
+                .unwrap();
+                srv.join().unwrap();
+                assert!(outcome.executed_remotely);
+                outcome.exit_code
+            };
+
+            // Case 2a: inventory confirms only host-local `dbus_session` matched -> runs locally and succeeds (exit 0).
+            let host_local_only_list = r#"{
+              "rust-suites": {
+                "queryfabric::unit": {
+                  "package-name": "queryfabric",
+                  "binary-id": "queryfabric::unit",
+                  "testcases": {
+                    "pure_sql_parser": { "ignored": false, "filter-match": { "status": "mismatch" } },
+                    "dbus_session": { "ignored": false, "filter-match": { "status": "matches" } }
+                  }
+                }
+              }
+            }"#;
+            assert_eq!(run_case(host_local_only_list), 0);
+            assert!(
+                local_ran.exists(),
+                "local nextest partition must execute when remote partition is empty"
+            );
+
+            // Case 2b: inventory matched zero tests overall -> preserves exit 4 fail-closed.
+            let _ = fs::remove_file(&local_ran);
+            let empty_requested_list = r#"{
+              "rust-suites": {
+                "queryfabric::unit": {
+                  "package-name": "queryfabric",
+                  "binary-id": "queryfabric::unit",
+                  "testcases": {
+                    "pure_sql_parser": { "ignored": false, "filter-match": { "status": "mismatch" } }
+                  }
+                }
+              }
+            }"#;
+            assert_eq!(run_case(empty_requested_list), 4);
+            assert!(!local_ran.exists());
+
+            // Case 2c: inventory expected a remote test that did not run -> preserves exit 4 fail-closed.
+            let unexpected_empty_remote = r#"{
+              "rust-suites": {
+                "queryfabric::unit": {
+                  "package-name": "queryfabric",
+                  "binary-id": "queryfabric::unit",
+                  "testcases": {
+                    "pure_sql_parser": { "ignored": false, "filter-match": { "status": "matches" } }
+                  }
+                }
+              }
+            }"#;
+            assert_eq!(run_case(unexpected_empty_remote), 4);
+            assert!(!local_ran.exists());
+        }
+
+        // 3. P2: keep internal Cargo JSON build records out of `cargo run` stdout unless
+        //    the caller explicitly requested a JSON `--message-format`.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            f.dispatch["operation"] = json!("cargo-run");
+            f.dispatch["argv"] = json!(["--bin", "demo", "--quiet"]);
+            let res = f.run();
+            assert_eq!(res.state, RequestState::Succeeded);
+            assert_eq!(res.artifacts.len(), 1);
+            let events: Vec<Value> = if root.join("events").exists() {
+                f.read("events")
+                    .lines()
+                    .map(|s| serde_json::from_str(s).unwrap())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            assert!(
+                !events.iter().any(|e| e["stream"] == "stdout"),
+                "cargo run without explicit JSON format must not emit build JSON to stdout: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|e| e["stream"] == "diagnostic"),
+                "cargo run without explicit JSON format must not emit JSON diagnostic events to stdout: {events:?}"
+            );
+
+            // Explicit `--message-format=json` preserves Cargo JSON output on stdout/diagnostic.
+            let _ = fs::remove_file(root.join("events"));
+            let _ = fs::remove_file(root.join("upload"));
+            f.dispatch["argv"] = json!(["--bin", "demo", "--message-format=json"]);
+            let res_json = f.run();
+            assert_eq!(res_json.state, RequestState::Succeeded);
+            assert_eq!(res_json.artifacts.len(), 1);
+            let json_events: Vec<Value> = f
+                .read("events")
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            assert!(
+                json_events.iter().any(|e| {
+                    e["stream"] == "stdout"
+                        && e["payload"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("\"compiler-artifact\""))
+                }),
+                "explicit --message-format=json must preserve compiler-artifact records: {json_events:?}"
+            );
+        }
+
+        // 4. P2: derive CPU requirements from effective compilation rustflags beyond optional
+        //    ELF GNU property notes, and reject non-portable `target-cpu=native` publication.
+        {
+            let with_cargo_config = |config_toml: &str| -> Fixture {
+                let mut f = Fixture::new();
+                let root = f.dir.path();
+                let src = root.join("src");
+                fs::write(src.join(".cargo/config.toml"), config_toml).unwrap();
+                let mut manifest: harbor_rs::offload::wire::SourceManifestRequest =
+                    serde_json::from_str(&f.read("manifest")).unwrap();
+                let digest = sha256_hex(config_toml.as_bytes());
+                fs::write(root.join(&digest), config_toml).unwrap();
+                for entry in &mut manifest.entries {
+                    if entry.path == ".cargo/config.toml" {
+                        entry.sha256 = Some(digest.clone());
+                        entry.size = config_toml.len() as u64;
+                    }
+                }
+                let new_manifest_digest = compute_manifest_digest(&manifest.entries).unwrap();
+                manifest.manifest_digest.clone_from(&new_manifest_digest);
+                fs::write(
+                    root.join("manifest"),
+                    serde_json::to_string(&manifest).unwrap(),
+                )
+                .unwrap();
+                let report = project_cargo_configs(
+                    &src,
+                    &src,
+                    &WorkerCapacity {
+                        explicit_cli_jobs: Some(1),
+                        ..WorkerCapacity::default()
+                    },
+                    &HarborToolchainCapabilities::default(),
+                )
+                .unwrap();
+                f.dispatch["manifestDigest"] = json!(new_manifest_digest);
+                f.dispatch["cargoProjection"] = report.to_wire_value_checked(None).unwrap();
+                f.dispatch["operation"] = json!("cargo-build");
+                f.dispatch["argv"] = json!(["--bin", "demo"]);
+                f.dispatch["outputs"] = json!(["demo"]);
+                f
+            };
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let f_v3 = with_cargo_config(
+                    "[build]\njobs = 2\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-Ctarget-cpu=x86-64-v3\"]\n[net]\noffline = true\n",
+                );
+                let res_v3 = f_v3.run();
+                assert_eq!(res_v3.state, RequestState::Succeeded);
+                assert_eq!(res_v3.artifacts.len(), 1);
+                let feats = &res_v3.artifacts[0].required_cpu_features;
+                for expected in ["avx2", "fma", "bmi2", "sse4_2", "popcnt"] {
+                    assert!(
+                        feats.iter().any(|f| f == expected),
+                        "x86-64-v3 artifact must declare `{expected}` even without GNU ISA notes: {feats:?}"
+                    );
+                }
+
+                let f_feat = with_cargo_config(
+                    "[build]\njobs = 2\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-C\", \"target-feature=+avx2,+fma\"]\n[net]\noffline = true\n",
+                );
+                let res_feat = f_feat.run();
+                assert_eq!(res_feat.state, RequestState::Succeeded);
+                let feats2 = &res_feat.artifacts[0].required_cpu_features;
+                assert!(feats2.iter().any(|f| f == "avx2"), "{feats2:?}");
+                assert!(feats2.iter().any(|f| f == "fma"), "{feats2:?}");
+            }
+
+            // Non-portable `target-cpu=native` must fail closed before uploading any artifact.
+            let f_native = with_cargo_config(
+                "[build]\njobs = 2\nrustflags = [\"-C\", \"target-cpu=native\"]\n[net]\noffline = true\n",
+            );
+            let out_native = f_native.command().output().unwrap();
+            assert!(
+                !out_native.status.success(),
+                "target-cpu=native artifact publication must fail closed"
+            );
+            assert!(
+                String::from_utf8_lossy(&out_native.stderr).contains("target-cpu"),
+                "{out_native:?}"
+            );
+            assert!(!f_native.dir.path().join("upload").exists());
+            let term_native: TerminalResult =
+                serde_json::from_str(&f_native.read("terminal")).unwrap();
+            assert_eq!(term_native.state, RequestState::Failed);
+            assert!(term_native.artifacts.is_empty());
+        }
+    }
 }

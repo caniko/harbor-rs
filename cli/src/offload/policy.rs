@@ -1186,10 +1186,13 @@ fn take_jobs_flag(
     if let Some(val) = take_flag_value(args, idx, "--jobs") {
         return Some(("--jobs".to_string(), val));
     }
-    if operation == OffloadOperation::CargoNextest
-        && let Some(val) = take_flag_value(args, idx, "--test-threads")
-    {
-        return Some(("--test-threads".to_string(), val));
+    if operation == OffloadOperation::CargoNextest {
+        if let Some(val) = take_flag_value(args, idx, "--test-threads") {
+            return Some(("--test-threads".to_string(), val));
+        }
+        if let Some(val) = take_flag_value(args, idx, "--build-jobs") {
+            return Some(("--build-jobs".to_string(), val));
+        }
     }
     if let Some(val) = take_short_flag_value(args, idx, "-j") {
         return Some(("-j".to_string(), val));

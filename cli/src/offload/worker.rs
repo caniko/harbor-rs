@@ -1530,6 +1530,7 @@ mod pod {
         cwd: PathBuf,
         env: BTreeMap<String, String>,
         argv: Vec<String>,
+        cargo_configs: Vec<String>,
     }
 
     fn verified_projection(
@@ -1676,6 +1677,11 @@ mod pod {
             cwd,
             env: shell.env,
             argv,
+            cargo_configs: report
+                .files
+                .into_iter()
+                .map(|f| f.projected_content)
+                .collect(),
         })
     }
 
@@ -1685,6 +1691,8 @@ mod pod {
         executed: BTreeSet<TestId>,
         inventory: String,
         listed: Vec<ListedNextestCase>,
+        consume_internal_cargo_json: bool,
+        quiet_cargo_run: bool,
     }
 
     impl Output {
@@ -1706,17 +1714,43 @@ mod pod {
                     return Ok(());
                 }
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    if value["reason"] == "compiler-message" {
+                    let reason = value["reason"].as_str();
+                    if reason == Some("compiler-message") {
+                        if self.consume_internal_cargo_json {
+                            let level = value["message"]["level"].as_str();
+                            if self.quiet_cargo_run && level != Some("error") {
+                                return Ok(());
+                            }
+                            if let Some(rendered) = value["message"]["rendered"].as_str() {
+                                let trimmed = rendered.trim_end_matches('\n');
+                                if !trimmed.is_empty() {
+                                    gateway.event(
+                                        EventStreamKind::Stderr,
+                                        &Value::String(trimmed.to_owned()),
+                                    )?;
+                                }
+                            }
+                            return Ok(());
+                        }
                         return gateway.event(EventStreamKind::Diagnostic, &value);
                     }
-                    if value["reason"] == "compiler-artifact"
-                        && let Some(path) = value["executable"].as_str()
-                        && value["target"]["kind"]
-                            .as_array()
-                            .is_some_and(|kinds| kinds.iter().any(|k| k == "bin" || k == "example"))
-                        && value["profile"]["test"] != true
+                    if reason == Some("compiler-artifact") {
+                        if let Some(path) = value["executable"].as_str()
+                            && value["target"]["kind"].as_array().is_some_and(|kinds| {
+                                kinds.iter().any(|k| k == "bin" || k == "example")
+                            })
+                            && value["profile"]["test"] != true
+                        {
+                            self.executables.insert(PathBuf::from(path));
+                        }
+                        if self.consume_internal_cargo_json {
+                            return Ok(());
+                        }
+                    }
+                    if self.consume_internal_cargo_json
+                        && matches!(reason, Some("build-finished" | "build-script-executed"))
                     {
-                        self.executables.insert(PathBuf::from(path));
+                        return Ok(());
                     }
                     if value["type"] == "test" {
                         self.executed
@@ -1856,6 +1890,8 @@ mod pod {
         cmd.arg("--locked");
         if nextest && !listing {
             cmd.args(["--message-format=libtest-json-plus", "--no-tests=fail"]);
+        } else if let Some(explicit_json) = explicit_json_message_format(&shell.argv) {
+            cmd.arg(format!("--message-format={explicit_json}"));
         } else {
             cmd.arg("--message-format=json");
         }
@@ -1952,17 +1988,286 @@ mod pod {
         }
         Ok(cmd)
     }
+    fn explicit_json_message_format(argv: &[String]) -> Option<String> {
+        let mut formats = Vec::new();
+        let mut iter = argv.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--" {
+                break;
+            }
+            let raw = if arg == "--message-format" {
+                iter.next().map(String::as_str)
+            } else {
+                arg.strip_prefix("--message-format=")
+            };
+            if let Some(val) = raw {
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    formats.push(item.to_owned());
+                }
+            }
+        }
+        formats
+            .iter()
+            .any(|f| f == "json" || f.starts_with("json-"))
+            .then(|| formats.join(","))
+    }
 
-    // GNU_PROPERTY_X86_ISA_1_NEEDED encodes cumulative psABI levels, not
-    // individual instructions. Use the same Linux flag names as HostRuntimeSpec.
-    fn cpu_features(bytes: &[u8], requested: &[String]) -> Result<Vec<String>> {
+    fn has_quiet_flag(argv: &[String]) -> bool {
+        argv.iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "-q" || a == "--quiet")
+    }
+
+    fn target_table_applies_to_arch(target_key: &str, arch: &str) -> bool {
+        let key = target_key.trim();
+        if key.starts_with("cfg(") {
+            let target_arch_pattern = format!("target_arch = \"{arch}\"");
+            if key.contains("target_arch") && !key.contains(&target_arch_pattern) {
+                return false;
+            }
+            return true;
+        }
+        key.split('-')
+            .next()
+            .is_some_and(|triple_arch| triple_arch == arch)
+    }
+
+    fn env_rustflags_key_applies_to_arch(key: &str, arch: &str) -> bool {
+        if matches!(
+            key,
+            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+        ) {
+            return true;
+        }
+        if let Some(rest) = key
+            .strip_prefix("CARGO_TARGET_")
+            .and_then(|s| s.strip_suffix("_RUSTFLAGS"))
+        {
+            let lower = rest.to_ascii_lowercase();
+            return lower.starts_with(&format!("{arch}_"));
+        }
+        false
+    }
+
+    fn push_toml_rustflags(item: &toml_edit::Item, out: &mut Vec<String>) {
+        if let Some(arr) = item.as_array() {
+            for val in arr {
+                if let Some(s) = val.as_str() {
+                    out.push(s.to_owned());
+                }
+            }
+        } else if let Some(s) = item.as_str() {
+            out.extend(s.split_whitespace().map(str::to_owned));
+        }
+    }
+
+    fn push_env_rustflags(key: &str, value: &str, out: &mut Vec<String>) {
+        if key == "CARGO_ENCODED_RUSTFLAGS" {
+            out.extend(
+                value
+                    .split('\x1f')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+        } else {
+            out.extend(value.split_whitespace().map(str::to_owned));
+        }
+    }
+
+    fn collect_effective_rustflags(
+        arch: &str,
+        cargo_configs: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let mut flags = Vec::new();
+        for content in cargo_configs {
+            let doc = content
+                .parse::<toml_edit::DocumentMut>()
+                .context("parse projected Cargo config while deriving CPU requirements")?;
+            if let Some(rf) = doc
+                .get("build")
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|t| t.get("rustflags"))
+            {
+                push_toml_rustflags(rf, &mut flags);
+            }
+            if let Some(targets) = doc.get("target").and_then(toml_edit::Item::as_table_like) {
+                for (tkey, titem) in targets.iter() {
+                    if target_table_applies_to_arch(tkey, arch)
+                        && let Some(rf) = titem.as_table_like().and_then(|t| t.get("rustflags"))
+                    {
+                        push_toml_rustflags(rf, &mut flags);
+                    }
+                }
+            }
+            if let Some(env_tbl) = doc.get("env").and_then(toml_edit::Item::as_table_like) {
+                for (key, item) in env_tbl.iter() {
+                    if env_rustflags_key_applies_to_arch(key, arch) {
+                        let val = item.as_str().or_else(|| {
+                            item.as_table_like()
+                                .and_then(|t| t.get("value"))
+                                .and_then(toml_edit::Item::as_str)
+                        });
+                        if let Some(v) = val {
+                            push_env_rustflags(key, v, &mut flags);
+                        }
+                    }
+                }
+            }
+        }
+        for (key, value) in env {
+            if env_rustflags_key_applies_to_arch(key, arch) {
+                push_env_rustflags(key, value, &mut flags);
+            }
+        }
+        Ok(flags)
+    }
+
+    fn map_target_cpu_features(arch: &str, raw_cpu: &str) -> Result<&'static [&'static str]> {
+        let cpu = raw_cpu.trim().to_ascii_lowercase().replace('_', "-");
+        match (arch, cpu.as_str()) {
+            ("x86_64", "generic" | "x86-64" | "x86-64-v1") | ("aarch64", "generic" | "armv8-a") => {
+                Ok(&[])
+            }
+            ("x86_64", "x86-64-v2") => Ok(&[
+                "cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2",
+            ]),
+            ("x86_64", "x86-64-v3") => Ok(&[
+                "cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2", "avx", "avx2",
+                "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave",
+            ]),
+            ("x86_64", "x86-64-v4") => Ok(&[
+                "cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2", "avx", "avx2",
+                "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave", "avx512f", "avx512bw",
+                "avx512cd", "avx512dq", "avx512vl",
+            ]),
+            _ => bail!(
+                "refusing to publish {arch} artifact compiled with non-portable or unmapped target-cpu=`{raw_cpu}`; use a portable baseline (or x86-64-v2..v4) or build locally"
+            ),
+        }
+    }
+
+    fn map_target_feature(arch: &str, raw_feat: &str) -> Result<Option<&'static str>> {
+        let feat = raw_feat.trim().to_ascii_lowercase();
+        if feat == "crt-static" {
+            return Ok(None);
+        }
+        match (arch, feat.as_str()) {
+            ("x86_64", "sse" | "sse2" | "fxsr") | ("aarch64", "neon" | "fp-armv8" | "asimd") => {
+                Ok(None)
+            }
+            ("x86_64", "sse3") => Ok(Some("pni")),
+            ("x86_64", "ssse3") => Ok(Some("ssse3")),
+            ("x86_64", "sse4.1" | "sse4_1") => Ok(Some("sse4_1")),
+            ("x86_64", "sse4.2" | "sse4_2") => Ok(Some("sse4_2")),
+            ("x86_64", "sse4a") => Ok(Some("sse4a")),
+            ("x86_64", "cmpxchg16b") => Ok(Some("cx16")),
+            ("x86_64", "lahfsahf") => Ok(Some("lahf_lm")),
+            ("x86_64", "popcnt") => Ok(Some("popcnt")),
+            ("x86_64", "lzcnt") => Ok(Some("abm")),
+            ("x86_64", "movbe") => Ok(Some("movbe")),
+            ("x86_64", "xsave") => Ok(Some("xsave")),
+            ("x86_64", "avx") => Ok(Some("avx")),
+            ("x86_64", "avx2") => Ok(Some("avx2")),
+            ("x86_64", "fma") => Ok(Some("fma")),
+            ("x86_64", "f16c") => Ok(Some("f16c")),
+            ("x86_64", "bmi1") => Ok(Some("bmi1")),
+            ("x86_64", "bmi2") => Ok(Some("bmi2")),
+            ("x86_64" | "aarch64", "aes") => Ok(Some("aes")),
+            ("x86_64", "pclmulqdq") => Ok(Some("pclmulqdq")),
+            ("x86_64", "sha") => Ok(Some("sha_ni")),
+            ("x86_64", "rdrand") => Ok(Some("rdrand")),
+            ("x86_64", "rdseed") => Ok(Some("rdseed")),
+            ("x86_64", "adx") => Ok(Some("adx")),
+            ("x86_64", "avx512f") => Ok(Some("avx512f")),
+            ("x86_64", "avx512bw") => Ok(Some("avx512bw")),
+            ("x86_64", "avx512cd") => Ok(Some("avx512cd")),
+            ("x86_64", "avx512dq") => Ok(Some("avx512dq")),
+            ("x86_64", "avx512vl") => Ok(Some("avx512vl")),
+            ("x86_64", "avx512ifma") => Ok(Some("avx512ifma")),
+            ("x86_64", "avx512vbmi") => Ok(Some("avx512vbmi")),
+            ("x86_64", "avx512vbmi2") => Ok(Some("avx512vbmi2")),
+            ("x86_64", "avx512vnni") => Ok(Some("avx512_vnni")),
+            ("x86_64", "avx512bitalg") => Ok(Some("avx512_bitalg")),
+            ("x86_64", "avx512vpopcntdq") => Ok(Some("avx512_vpopcntdq")),
+            ("x86_64", "vaes") => Ok(Some("vaes")),
+            ("x86_64", "vpclmulqdq") => Ok(Some("vpclmulqdq")),
+            ("x86_64", "gfni") => Ok(Some("gfni")),
+            ("aarch64", "sha2") => Ok(Some("sha2")),
+            ("aarch64", "sha3") => Ok(Some("sha3")),
+            ("aarch64", "crc") => Ok(Some("crc32")),
+            ("aarch64", "lse") => Ok(Some("atomics")),
+            ("aarch64", "dotprod") => Ok(Some("asimddp")),
+            ("aarch64", "fp16") => Ok(Some("fphp")),
+            ("aarch64", "rcpc") => Ok(Some("lrcpc")),
+            ("aarch64", "sve") => Ok(Some("sve")),
+            ("aarch64", "sve2") => Ok(Some("sve2")),
+            ("aarch64", "bf16") => Ok(Some("bf16")),
+            ("aarch64", "i8mm") => Ok(Some("i8mm")),
+            ("aarch64", "sm4") => Ok(Some("sm4")),
+            _ => bail!(
+                "refusing to publish {arch} artifact compiled with unmapped target-feature `+{raw_feat}`"
+            ),
+        }
+    }
+
+    fn derive_rustflags_cpu_features(
+        arch: &str,
+        cargo_configs: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let flags = collect_effective_rustflags(arch, cargo_configs, env)?;
+        let mut features = BTreeSet::new();
+        let mut iter = flags.iter();
+        while let Some(flag) = iter.next() {
+            let codegen_arg = if flag == "-C" || flag == "--codegen" {
+                iter.next().map(String::as_str)
+            } else if let Some(rest) = flag.strip_prefix("-C") {
+                Some(rest)
+            } else {
+                flag.strip_prefix("--codegen=")
+            };
+            let Some(cg) = codegen_arg else {
+                continue;
+            };
+            if let Some(cpu) = cg
+                .strip_prefix("target-cpu=")
+                .or_else(|| cg.strip_prefix("target_cpu="))
+            {
+                for feat in map_target_cpu_features(arch, cpu)? {
+                    features.insert((*feat).to_owned());
+                }
+            } else if let Some(spec) = cg
+                .strip_prefix("target-feature=")
+                .or_else(|| cg.strip_prefix("target_feature="))
+            {
+                for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(enabled) = item.strip_prefix('+') {
+                        if let Some(mapped) = map_target_feature(arch, enabled)? {
+                            features.insert(mapped.to_owned());
+                        }
+                    } else if !item.starts_with('-') {
+                        bail!(
+                            "refusing to publish {arch} artifact with malformed target-feature entry `{item}`"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(features.into_iter().collect())
+    }
+
+    // Combine dispatch-requested features, effective compilation rustflags
+    // (`target-cpu` / `target-feature`), and optional GNU_PROPERTY_X86_ISA_1_NEEDED
+    // ELF notes into the Linux `/proc/cpuinfo` flag names checked by HostRuntimeSpec.
+    fn cpu_features(bytes: &[u8], requested: &[String], derived: &[String]) -> Result<Vec<String>> {
         use goblin::elf::{Elf, header, note};
         let elf = Elf::parse(bytes)?;
         ensure!(
             matches!(elf.header.e_type, header::ET_EXEC | header::ET_DYN) && elf.entry != 0,
             "not an executable ELF"
         );
-        let mut features: BTreeSet<_> = requested.iter().cloned().collect();
+        let mut features: BTreeSet<_> = requested.iter().chain(derived.iter()).cloned().collect();
         if elf.header.e_machine == header::EM_X86_64 {
             for item in elf.iter_note_headers(bytes).into_iter().flatten() {
                 let note = item?;
@@ -2015,6 +2320,7 @@ mod pod {
     fn upload(
         gateway: &Gateway<'_>,
         paths: &WorkerPaths,
+        shell: &Shell,
         job: &Dispatch,
         path: &Path,
     ) -> Result<ArtifactDescriptor> {
@@ -2065,7 +2371,11 @@ mod pod {
             nix_store_requisites: elf.nix_store_roots.into_iter().collect(),
             system: Some(format!("{arch}-linux")),
             arch: Some(arch.to_owned()),
-            required_cpu_features: cpu_features(&bytes, &job.required_cpu_features)?,
+            required_cpu_features: cpu_features(
+                &bytes,
+                &job.required_cpu_features,
+                &derive_rustflags_cpu_features(arch, &shell.cargo_configs, &shell.env)?,
+            )?,
             // Only the gateway can attest the request principal.
             owner: None,
             signature: None,
@@ -2092,7 +2402,13 @@ mod pod {
             .clone_from(&key.toolchain_dev_shell_digest);
         let stamp = reconstruct(gateway, job, paths, &source, &key)?;
         let shell = prepare(paths, job, stamp)?;
-        let mut output = Output::default();
+        let mut output = Output {
+            consume_internal_cargo_json: job.operation == OffloadOperation::CargoRun
+                && explicit_json_message_format(&shell.argv).is_none(),
+            quiet_cargo_run: job.operation == OffloadOperation::CargoRun
+                && has_quiet_flag(&shell.argv),
+            ..Output::default()
+        };
         if job.operation == OffloadOperation::CargoNextest {
             let list = cargo_command(paths, &shell, job, true)?;
             let exit = execute(gateway, list, &mut output, true)?;
@@ -2116,7 +2432,7 @@ mod pod {
             let artifacts = output
                 .executables
                 .iter()
-                .map(|p| upload(gateway, paths, job, p))
+                .map(|p| upload(gateway, paths, &shell, job, p))
                 .collect::<Result<Vec<_>>>()?;
             terminal.artifacts = artifacts;
         }

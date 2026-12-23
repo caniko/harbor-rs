@@ -1009,43 +1009,68 @@ fn run_cargo_offload(
     }
 
     // 9. For `cargo nextest run`: strictly require reconciliation whenever remote execution
-    //    reports success (NEVER accept unverified exit 0 without inventory reconciliation!).
+    //    reports success (NEVER accept unverified exit 0 without inventory reconciliation!),
+    //    and handle nextest's documented exit code 4 (`NO_TESTS_RUN`) when the returned
+    //    inventory confirms that the remote partition was empty (all selected tests are
+    //    host-local or blocked) so valid host-local tests still execute and reconcile.
     let mut final_exit_code = terminal.exit_code;
-    if authorized.operation == OffloadOperation::CargoNextest && final_exit_code == 0 {
+    if authorized.operation == OffloadOperation::CargoNextest
+        && (final_exit_code == 0 || (final_exit_code == 4 && terminal.report_json.is_some()))
+    {
         let report = terminal.report_json.as_ref().context(
             "remote `cargo nextest run` exited 0 without reconciliation reportJson; refusing unverified pass",
         )?;
         let plan = if let Some(p) = pre_partition {
-            p
-        } else {
-            let nextest_list_str = report
-                .get("nextestListJson")
-                .and_then(serde_json::Value::as_str)
-                .context(
-                    "remote `cargo nextest run` reportJson missing `nextestListJson`; refusing unverified pass",
-                )?;
+            Some(p)
+        } else if let Some(nextest_list_str) = report
+            .get("nextestListJson")
+            .and_then(serde_json::Value::as_str)
+        {
             let listed = parse_nextest_list_json(nextest_list_str)?;
             let ignored_policy = parse_ignored_policy(&cargo_args.args);
-            partition_nextest_inventory(
+            Some(partition_nextest_inventory(
                 &repo_id,
                 &listed,
                 ignored_policy,
                 &ctx.affinity_policy,
                 fixture_probe,
-            )
+            ))
+        } else if final_exit_code == 0 {
+            bail!(
+                "remote `cargo nextest run` reportJson missing `nextestListJson`; refusing unverified pass"
+            );
+        } else {
+            None
         };
-        let executed_remote =
-            extract_executed_test_ids(report, "executedRemote", &plan.listed_cases)?;
-        let (executed_local, local_exit) =
-            execute_local_nextest_partition(&plan, &ctx.cargo_bin, &cargo_args.args, &ctx.cwd)?;
-        let reconciliation = reconcile_partitions(
-            &plan,
-            &executed_remote,
-            &executed_local,
-            terminal.exit_code,
-            local_exit,
-        )?;
-        final_exit_code = reconciliation.exit_code;
+        if let Some(plan) = plan {
+            let executed_remote =
+                extract_executed_test_ids(report, "executedRemote", &plan.listed_cases)?;
+            let empty_remote_partition = final_exit_code == 4
+                && !plan.requested_inventory.is_empty()
+                && plan.remote_tests.is_empty()
+                && executed_remote.is_empty();
+            if final_exit_code == 0 || empty_remote_partition {
+                let effective_remote_exit = if empty_remote_partition {
+                    0
+                } else {
+                    terminal.exit_code
+                };
+                let (executed_local, local_exit) = execute_local_nextest_partition(
+                    &plan,
+                    &ctx.cargo_bin,
+                    &cargo_args.args,
+                    &ctx.cwd,
+                )?;
+                let reconciliation = reconcile_partitions(
+                    &plan,
+                    &executed_remote,
+                    &executed_local,
+                    effective_remote_exit,
+                    local_exit,
+                )?;
+                final_exit_code = reconciliation.exit_code;
+            }
+        }
     }
 
     // 10. For `build --fetch-artifacts` and `run`: select requested executable, verify owner,
