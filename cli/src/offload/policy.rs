@@ -452,6 +452,12 @@ pub fn evaluate_remote_eligibility(
                 runner: v.clone(),
             });
         }
+        if k.starts_with("CARGO_TARGET_") && k.ends_with("_RUSTFLAGS") {
+            return Err(RemoteDenial::UnsupportedEnvironmentOverride {
+                key: k.clone(),
+                reason: "target-specific rustflags overrides are not forwarded to remote workers; run locally or configure `target.<triple>.rustflags` in workspace Cargo config".to_string(),
+            });
+        }
         if is_encoded_flags
             || matches!(
                 k.as_str(),

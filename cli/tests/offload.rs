@@ -8026,6 +8026,10 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             ("CARGO_BUILD_RUSTDOC", "/usr/bin/custom-rustdoc"),
             ("CARGO_PROFILE_DEV_OPT_LEVEL", "2"),
             ("CARGO_UNSTABLE_BUILD_STD", "core"),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                "--cfg offload_review_target",
+            ),
         ] {
             let env = BTreeMap::from([(env_key.to_string(), env_val.to_string())]);
             let err = evaluate_remote_eligibility(
@@ -8046,7 +8050,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             );
         }
 
-        // Empty overrides, host sccache wrapper, and Nix devShell target vars remain admissible.
+        // Empty overrides, host sccache wrapper, and Nix devShell target linker vars remain admissible.
         let allowed_env = BTreeMap::from([
             ("RUSTFLAGS".to_string(), String::new()),
             ("CARGO_ENCODED_RUSTFLAGS".to_string(), String::new()),
@@ -8057,10 +8061,6 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             (
                 "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER".to_string(),
                 "cc".to_string(),
-            ),
-            (
-                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_string(),
-                "-C linker-flavor=ld.lld".to_string(),
             ),
         ]);
         evaluate_remote_eligibility(
