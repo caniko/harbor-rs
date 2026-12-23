@@ -1350,12 +1350,10 @@ fn worker_reconstructor_monotonic_mtime_build_rs_invalidation_and_clean_env() {
         .record_build_completed_verified(&rec1.state, &affinity, &FixedClock(t_build_done))
         .unwrap();
 
-    let lib_mtime_before = FileTime::from_last_modification_time(
-        &fs::metadata(paths.workspace_dir.join("src/lib.rs")).unwrap(),
-    );
-
     // Snapshot 2: worker clock steps BACKWARD by 60 seconds (NTP skew!), `data/input.txt` changes,
-    // `obsolete.rs` deleted, `renamed.rs` added, `src/lib.rs` unchanged!
+    // `obsolete.rs` deleted, `renamed.rs` added, `src/lib.rs` unchanged. Because the source
+    // manifest changed, the clean authenticated handoff MUST still wipe writable sticky state so
+    // a prior untrusted build script cannot poison cached artifacts reused by this revision.
     let (e_input2, b_input2) = make_entry("data/input.txt", b"v2-changed\n");
     let (e_renamed, b_renamed) = make_entry("renamed.rs", b"pub fn r() {}\n");
     let entries2 = vec![e_build, e_input2, e_renamed, e_lib];
@@ -1378,29 +1376,26 @@ fn worker_reconstructor_monotonic_mtime_build_rs_invalidation_and_clean_env() {
             &skewed_back_clock,
         )
         .unwrap();
-    assert!(rec2.invalidated_reasons.is_empty());
-    assert!(paths.target_dir().join("warm.fingerprint").exists());
+    assert!(
+        rec2.invalidated_reasons
+            .contains(&StateInvalidationReason::SourceManifestChanged),
+        "source manifest change must invalidate sticky state: {:?}",
+        rec2.invalidated_reasons
+    );
+    assert!(
+        !paths.target_dir().join("warm.fingerprint").exists(),
+        "source manifest change must wipe stale writable target state"
+    );
     assert!(!paths.workspace_dir.join("obsolete.rs").exists());
     assert_eq!(rec2.deleted_paths, vec!["obsolete.rs"]);
-    assert_eq!(rec2.unchanged_paths, vec!["build.rs", "src/lib.rs"]);
-    assert_eq!(rec2.written_paths, vec!["data/input.txt", "renamed.rs"]);
-
-    // Unchanged `src/lib.rs` keeps exact prior mtime untouched!
-    let lib_mtime_after = FileTime::from_last_modification_time(
-        &fs::metadata(paths.workspace_dir.join("src/lib.rs")).unwrap(),
+    assert!(rec2.unchanged_paths.is_empty());
+    assert_eq!(
+        rec2.written_paths,
+        vec!["build.rs", "data/input.txt", "renamed.rs", "src/lib.rs"]
     );
-    assert_eq!(lib_mtime_before, lib_mtime_after);
-
-    // Modified `build.rs` input (`data/input.txt`) advances monotonically to >= last_build_mtime + 1ms!
-    let input_mtime = FileTime::from_last_modification_time(
-        &fs::metadata(paths.workspace_dir.join("data/input.txt")).unwrap(),
-    );
-    let expected_min_ns = t_build_done + MONOTONIC_MTIME_STEP_NS;
-    let actual_input_ns = u128::try_from(input_mtime.unix_seconds()).unwrap() * 1_000_000_000
-        + u128::from(input_mtime.nanoseconds());
-    assert!(
-        actual_input_ns >= expected_min_ns,
-        "modified build.rs input mtime {actual_input_ns} < {expected_min_ns}"
+    assert_eq!(
+        fs::read_to_string(paths.workspace_dir.join("data/input.txt")).unwrap(),
+        "v2-changed\n"
     );
 
     // Stale fencing generation rejected!
@@ -3881,8 +3876,9 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
         )
         .unwrap();
 
-    // Authenticated clean pod handoff (`sts-slot0-g1` -> `sts-slot0-g2`) MUST preserve `/state/target`,
-    // AND modified `src/lib.rs` mtime MUST exceed `fp_ns` even with clock still rolled back!
+    // Authenticated clean pod handoff (`sts-slot0-g1` -> `sts-slot0-g2`) with a CHANGED source
+    // manifest MUST reset `/state/target` (and all other writable sticky state) even on a clean
+    // handoff, because the prior revision's build script could have poisoned cached artifacts.
     let v2 = b"pub const X: u32 = 2;\n".to_vec();
     let sha2 = sha256_hex(&v2);
     let entries2 = vec![SourceManifestEntry {
@@ -3893,7 +3889,7 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
         sha256: Some(sha2.clone()),
         link_target: None,
     }];
-    let blobs2 = BTreeMap::from([(sha2, v2)]);
+    let blobs2 = BTreeMap::from([(sha2, v2.clone())]);
     let lease2 = WorkerLease {
         claim_id: "c17-2".to_string(),
         generation: 2,
@@ -3911,25 +3907,46 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
         )
         .unwrap();
     assert!(
-        report2.invalidated_reasons.is_empty(),
-        "clean pod generation handoff MUST preserve sticky target: {:?}",
+        report2
+            .invalidated_reasons
+            .contains(&StateInvalidationReason::SourceManifestChanged),
+        "source manifest change MUST invalidate sticky target despite clean pod handoff: {:?}",
         report2.invalidated_reasons
     );
     assert!(
-        fp_path.is_file(),
-        "sticky `/state/target` fingerprint MUST be preserved"
+        !fp_path.exists(),
+        "source manifest change MUST wipe prior `/state/target` fingerprint"
     );
-    let lib_mt = FileTime::from_last_modification_time(
-        &fs::metadata(paths.workspace_dir.join("src/lib.rs")).unwrap(),
-    );
-    let lib_ns = u128::try_from(lib_mt.unix_seconds()).unwrap() * 1_000_000_000
-        + u128::from(lib_mt.nanoseconds());
-    assert!(
-        lib_ns >= fp_ns + MONOTONIC_MTIME_STEP_NS,
-        "modified file mtime ({lib_ns}) must strictly exceed rolled-back fingerprint mtime ({fp_ns})"
+    assert_eq!(
+        fs::read(paths.workspace_dir.join("src/lib.rs")).unwrap(),
+        v2
     );
 
-    // Unclean takeover (`lease2` did NOT call `record_build_completed`) -> `lease3` MUST trigger WriterDiscontinuity!
+    // Now the SAME source manifest crosses another clean pod rotation while the clock is still
+    // rolled backward relative to a freshly written target fingerprint. The target fingerprint
+    // is preserved and a tampered workspace file is rewritten with a clamped monotonic mtime.
+    let rollback_fp_path = fp_path;
+    fs::create_dir_all(rollback_fp_path.parent().unwrap()).unwrap();
+    fs::write(&rollback_fp_path, "fp-after-change").unwrap();
+    let rollback_fp_ns = base_ns - 4_000_000_000;
+    filetime::set_file_mtime(
+        &rollback_fp_path,
+        FileTime::from_unix_time(
+            i64::try_from(rollback_fp_ns / 1_000_000_000).unwrap(),
+            u32::try_from(rollback_fp_ns % 1_000_000_000).unwrap(),
+        ),
+    )
+    .unwrap();
+    let handoff2 = rec
+        .record_build_completed_verified(
+            &report2.state,
+            &sticky,
+            &FixedClock(base_ns - 5_000_000_000),
+        )
+        .unwrap();
+    let lib_path = paths.workspace_dir.join("src/lib.rs");
+    fs::write(&lib_path, b"pub const X: u32 = 3;\n").unwrap();
+
     let lease3 = WorkerLease {
         claim_id: "c17-3".to_string(),
         generation: 3,
@@ -3937,23 +3954,58 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
         branch_id: Some("main".to_string()),
     };
     let report3 = rec
-        .reconstruct(
+        .reconstruct_with_handoff(
             &lease3,
             &sticky,
+            Some(&handoff2.handoff),
             &entries2,
             &blobs2,
-            &FixedClock(base_ns - 5_000_000_000),
+            &FixedClock(base_ns - 6_000_000_000),
         )
         .unwrap();
     assert!(
-        report3
-            .invalidated_reasons
-            .contains(&StateInvalidationReason::WriterDiscontinuity),
-        "unclean pod takeover MUST invalidate via WriterDiscontinuity: {:?}",
+        report3.invalidated_reasons.is_empty(),
+        "same-manifest clean pod rotation MUST preserve sticky target: {:?}",
         report3.invalidated_reasons
     );
     assert!(
-        !fp_path.exists(),
+        rollback_fp_path.is_file(),
+        "same-manifest clean pod rotation MUST preserve `/state/target`"
+    );
+    let lib_mt = FileTime::from_last_modification_time(&fs::metadata(&lib_path).unwrap());
+    let lib_ns = u128::try_from(lib_mt.unix_seconds()).unwrap() * 1_000_000_000
+        + u128::from(lib_mt.nanoseconds());
+    assert!(
+        lib_ns >= rollback_fp_ns + MONOTONIC_MTIME_STEP_NS,
+        "rewritten file mtime ({lib_ns}) must exceed rolled-back fingerprint mtime ({rollback_fp_ns})"
+    );
+    assert_eq!(fs::read(&lib_path).unwrap(), v2);
+
+    // Unclean takeover (`lease3` did NOT call `record_build_completed`) -> `lease4` MUST trigger WriterDiscontinuity!
+    let lease4 = WorkerLease {
+        claim_id: "c17-4".to_string(),
+        generation: 4,
+        pod_uid: "sts-slot0-g4".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+    let report4 = rec
+        .reconstruct(
+            &lease4,
+            &sticky,
+            &entries2,
+            &blobs2,
+            &FixedClock(base_ns - 6_000_000_000),
+        )
+        .unwrap();
+    assert!(
+        report4
+            .invalidated_reasons
+            .contains(&StateInvalidationReason::WriterDiscontinuity),
+        "unclean pod takeover MUST invalidate via WriterDiscontinuity: {:?}",
+        report4.invalidated_reasons
+    );
+    assert!(
+        !rollback_fp_path.exists(),
         "WriterDiscontinuity MUST wipe `/state/target`"
     );
 }
@@ -9816,6 +9868,176 @@ exec "$@"
         assert!(
             bad_root.join("workspace/demo/Cargo.toml").is_file(),
             "worker must never delete a snapshot entry to satisfy workingDirRel"
+        );
+    }
+
+    #[test]
+    fn review_wave13_security_resets_writable_sticky_state_on_source_manifest_change() {
+        let root = tempdir().unwrap();
+        let paths = WorkerPaths {
+            workspace_dir: root.path().join("workspace/repo"),
+            state_dir: root.path().join("state"),
+        };
+        let rec = WorkerReconstructor::new(paths.clone());
+        let affinity = StickyVolumeKey {
+            trust: "dev".to_string(),
+            owner: "can".to_string(),
+            canonical_repo_id: "github.com/caniko/demo".to_string(),
+            worktree_id: "wt-sec".to_string(),
+            system: "x86_64-linux".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            toolchain_dev_shell_digest: "t".repeat(64),
+            lock_digests: BTreeMap::new(),
+            projected_config_digest: "c".repeat(64),
+            profile: "dev".to_string(),
+            features: Vec::new(),
+        };
+        let make_file = |path: &str, bytes: &[u8]| {
+            let sha = sha256_hex(bytes);
+            let entry = SourceManifestEntry {
+                path: path.to_string(),
+                kind: SourceEntryKind::File,
+                size: bytes.len() as u64,
+                executable: false,
+                sha256: Some(sha.clone()),
+                link_target: None,
+            };
+            (entry, (sha, bytes.to_vec()))
+        };
+
+        // Revision 1 ships an untrusted build script.
+        let (e_build, b_build) = make_file("build.rs", b"fn main() { /* poison */ }\n");
+        let (e_lib1, b_lib1) = make_file("src/lib.rs", b"pub const X: u32 = 1;\n");
+        let entries1 = vec![e_build, e_lib1];
+        let blobs1 = BTreeMap::from([b_build, b_lib1]);
+        let lease1 = WorkerLease {
+            claim_id: "sec-1".to_string(),
+            generation: 1,
+            pod_uid: "pod-sec-1".to_string(),
+            branch_id: Some("main".to_string()),
+        };
+        let rec1 = rec
+            .reconstruct(
+                &lease1,
+                &affinity,
+                &entries1,
+                &blobs1,
+                &FixedClock(1_700_000_000_000_000_000),
+            )
+            .unwrap();
+        let handoff1 = rec
+            .record_build_completed_verified(
+                &rec1.state,
+                &affinity,
+                &FixedClock(1_700_000_000_001_000_000),
+            )
+            .unwrap();
+
+        // Simulate build.rs poisoning every writable sticky state location before the
+        // clean pod handoff carries this volume into a benign revision.
+        let target_poison = paths.target_dir().join("debug/deps/libvictim.rlib");
+        let build_poison = paths.build_dir().join("poison-build");
+        let home_poison = paths.home_dir().join("poison-home");
+        let cache_poison = paths.cache_dir().join("poison-cache");
+        let projected_poison = paths.cargo_projected_dir().join("poison.toml");
+        for poison in [
+            &target_poison,
+            &build_poison,
+            &home_poison,
+            &cache_poison,
+            &projected_poison,
+        ] {
+            fs::create_dir_all(poison.parent().unwrap()).unwrap();
+            fs::write(poison, b"POISONED").unwrap();
+        }
+
+        // Revision 2 removes the build script and changes source: the authenticated clean
+        // handoff must still wipe writable sticky state so poisoned target artifacts cannot
+        // be reused by the benign revision.
+        let (e_lib2, b_lib2) = make_file("src/lib.rs", b"pub const X: u32 = 2;\n");
+        let entries2 = vec![e_lib2];
+        let blobs2 = BTreeMap::from([b_lib2]);
+        let lease2 = WorkerLease {
+            claim_id: "sec-2".to_string(),
+            generation: 2,
+            pod_uid: "pod-sec-2".to_string(),
+            branch_id: Some("main".to_string()),
+        };
+        let report2 = rec
+            .reconstruct_with_handoff(
+                &lease2,
+                &affinity,
+                Some(&handoff1.handoff),
+                &entries2,
+                &blobs2,
+                &FixedClock(1_700_000_000_002_000_000),
+            )
+            .unwrap();
+        assert!(
+            report2
+                .invalidated_reasons
+                .contains(&StateInvalidationReason::SourceManifestChanged),
+            "source manifest change must invalidate sticky state: {:?}",
+            report2.invalidated_reasons
+        );
+        for poison in [
+            &target_poison,
+            &build_poison,
+            &home_poison,
+            &cache_poison,
+            &projected_poison,
+        ] {
+            assert!(
+                !poison.exists(),
+                "stale writable state `{}` survived source change",
+                poison.display()
+            );
+        }
+        assert_eq!(report2.deleted_paths, vec!["build.rs"]);
+        assert_eq!(report2.written_paths, vec!["src/lib.rs"]);
+        assert!(report2.unchanged_paths.is_empty());
+        assert!(!paths.workspace_dir.join("build.rs").exists());
+        assert_eq!(
+            fs::read_to_string(paths.workspace_dir.join("src/lib.rs")).unwrap(),
+            "pub const X: u32 = 2;\n"
+        );
+
+        // A clean handoff with the SAME source manifest preserves warm target state.
+        let handoff2 = rec
+            .record_build_completed_verified(
+                &report2.state,
+                &affinity,
+                &FixedClock(1_700_000_000_003_000_000),
+            )
+            .unwrap();
+        let warm_marker = paths.target_dir().join("debug/warm.rlib");
+        fs::create_dir_all(warm_marker.parent().unwrap()).unwrap();
+        fs::write(&warm_marker, b"warm").unwrap();
+        let lease3 = WorkerLease {
+            claim_id: "sec-3".to_string(),
+            generation: 3,
+            pod_uid: "pod-sec-3".to_string(),
+            branch_id: Some("main".to_string()),
+        };
+        let report3 = rec
+            .reconstruct_with_handoff(
+                &lease3,
+                &affinity,
+                Some(&handoff2.handoff),
+                &entries2,
+                &blobs2,
+                &FixedClock(1_700_000_000_004_000_000),
+            )
+            .unwrap();
+        assert!(
+            report3.invalidated_reasons.is_empty(),
+            "same-manifest clean handoff must stay warm: {:?}",
+            report3.invalidated_reasons
+        );
+        assert!(warm_marker.is_file());
+        assert_eq!(
+            fs::read_to_string(paths.workspace_dir.join("src/lib.rs")).unwrap(),
+            "pub const X: u32 = 2;\n"
         );
     }
 }

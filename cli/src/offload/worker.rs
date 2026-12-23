@@ -44,8 +44,10 @@ impl WorkerClock for SystemWorkerClock {
     }
 }
 
-/// Sticky volume affinity routing key per §4.2 (source digest is excluded so warm
-/// targets persist across incremental edits while invalidating on input/config shifts).
+/// Sticky volume affinity routing key per §4.2 (source digest is excluded from routing,
+/// but [`WorkerReconstructor`] resets writable sticky state whenever the authenticated
+/// prior handoff's source manifest digest changes so an untrusted build script cannot
+/// leave poisoned artifacts in `/state/target` across source revisions).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StickyVolumeKey {
@@ -208,6 +210,7 @@ pub enum StateInvalidationReason {
     MissingOrCorruptStateManifest,
     InterruptedPreviousActivation,
     AffinityKeyChanged,
+    SourceManifestChanged,
     BranchDiscontinuity,
     WriterDiscontinuity,
 }
@@ -351,6 +354,7 @@ impl WorkerReconstructor {
     /// following symlinks, purge any stale/untracked files outside the new manifest before
     /// activation, preserve verified unchanged files, and stamp modified/new files with
     /// `max(worker_now, max(last_build_mtime, target_max_mtime) + 1ms)`.
+    /// Any source manifest change wipes writable sticky state (`/state/{target,build,home,cache,cargo-projected}`).
     #[allow(
         clippy::too_many_lines,
         reason = "Worker reconstruction validates the manifest, acquires the exclusive lease, purges stale paths, and stamps mtimes atomically."
@@ -423,6 +427,13 @@ impl WorkerReconstructor {
             }
             if prev.affinity_digest != affinity_digest {
                 invalidated_reasons.push(StateInvalidationReason::AffinityKeyChanged);
+            }
+            // Source manifest changes invalidate writable build state even on an otherwise
+            // authenticated clean handoff: a prior build script could have replaced cached
+            // dependency artifacts in `/state/target` (or files under `/state/{build,home,cache}`)
+            // that a later benign revision would otherwise link into a signed artifact.
+            if prev.manifest_digest != manifest_digest {
+                invalidated_reasons.push(StateInvalidationReason::SourceManifestChanged);
             }
             if prev.lease.branch_id != lease.branch_id {
                 invalidated_reasons.push(StateInvalidationReason::BranchDiscontinuity);
