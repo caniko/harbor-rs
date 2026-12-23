@@ -312,7 +312,9 @@ pub fn evaluate_remote_eligibility(
             });
         }
 
-        if let Some(val) = take_manifest_path_flag(cargo_args_slice, &mut idx) {
+        if let Some(val) =
+            take_long_or_short_value_flag(cargo_args_slice, &mut idx, "--manifest-path", "-m")
+        {
             let rel = validate_manifest_inside_root(&canonical_root, &canonical_cwd, &val)?;
             // Rewrite absolute/relative workstation manifest path to clean workspace-relative POSIX path!
             rewritten_cargo_args.push("--manifest-path".to_string());
@@ -327,8 +329,8 @@ pub fn evaluate_remote_eligibility(
             rewritten_cargo_args.push(val);
             continue;
         }
-        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--package")
-            .or_else(|| take_flag_value(cargo_args_slice, &mut idx, "-p"))
+        if let Some(val) =
+            take_long_or_short_value_flag(cargo_args_slice, &mut idx, "--package", "-p")
         {
             selected_package = Some(val.clone());
             rewritten_cargo_args.push("--package".to_string());
@@ -965,9 +967,10 @@ fn resolve_default_run_bin(
     let doc = text.parse::<DocumentMut>().ok()?;
     if let Some(pkg) = doc.get("package").and_then(Item::as_table_like) {
         let matches_selected = selected_package.is_none_or(|wanted| {
+            let wanted_name = package_spec_name(wanted);
             pkg.get("name")
                 .and_then(Item::as_str)
-                .is_some_and(|name| name == wanted)
+                .is_some_and(|name| name == wanted_name)
         });
         if matches_selected {
             return pkg
@@ -982,6 +985,7 @@ fn resolve_default_run_bin(
         && let Some(ws) = doc.get("workspace").and_then(Item::as_table_like)
         && let Some(members) = ws.get("members").and_then(Item::as_array)
     {
+        let wanted_name = package_spec_name(wanted);
         let ws_dir = manifest_path.parent()?;
         for member in members.iter().filter_map(toml_edit::Value::as_str) {
             for candidate in expand_member_manifests(ws_dir, member) {
@@ -992,7 +996,7 @@ fn resolve_default_run_bin(
                     continue;
                 };
                 if let Some(pkg) = m_doc.get("package").and_then(Item::as_table_like)
-                    && pkg.get("name").and_then(Item::as_str) == Some(wanted)
+                    && pkg.get("name").and_then(Item::as_str) == Some(wanted_name)
                 {
                     return pkg
                         .get("default-run")
@@ -1158,9 +1162,10 @@ fn find_target_package_manifest(
     let doc = text.parse::<DocumentMut>().ok()?;
     if let Some(pkg) = doc.get("package").and_then(Item::as_table_like) {
         let matches_selected = selected_package.is_none_or(|wanted| {
+            let wanted_name = package_spec_name(wanted);
             pkg.get("name")
                 .and_then(Item::as_str)
-                .is_some_and(|name| name == wanted)
+                .is_some_and(|name| name == wanted_name)
         });
         if matches_selected {
             return Some((start_manifest, doc));
@@ -1194,7 +1199,7 @@ fn find_target_package_manifest(
             };
             let pkg_name = pkg.get("name").and_then(Item::as_str).unwrap_or("");
             if let Some(wanted) = selected_package {
-                if pkg_name == wanted {
+                if pkg_name == package_spec_name(wanted) {
                     return Some((candidate, m_doc));
                 }
                 continue;
@@ -1388,14 +1393,26 @@ fn take_flag_value(args: &[String], idx: &mut usize, long_flag: &str) -> Option<
     None
 }
 
-fn take_manifest_path_flag(args: &[String], idx: &mut usize) -> Option<String> {
+fn package_spec_name(spec: &str) -> &str {
+    let after_hash = spec.rsplit_once('#').map_or(spec, |(_, tail)| tail);
+    after_hash
+        .split_once(['@', ':'])
+        .map_or(after_hash, |(name, _)| name)
+}
+
+fn take_long_or_short_value_flag(
+    args: &[String],
+    idx: &mut usize,
+    long_flag: &str,
+    short_flag: &str,
+) -> Option<String> {
     if let Some(val) =
-        take_flag_value(args, idx, "--manifest-path").or_else(|| take_flag_value(args, idx, "-m"))
+        take_flag_value(args, idx, long_flag).or_else(|| take_flag_value(args, idx, short_flag))
     {
         return Some(val);
     }
     let cur = args.get(*idx)?;
-    if let Some(rest) = cur.strip_prefix("-m")
+    if let Some(rest) = cur.strip_prefix(short_flag)
         && !rest.is_empty()
         && !rest.starts_with('=')
     {

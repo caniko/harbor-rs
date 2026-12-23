@@ -1341,8 +1341,8 @@ fn worker_reconstructor_monotonic_mtime_build_rs_invalidation_and_clean_env() {
     // Place a warm build artifact marker inside `/state/target` to observe invalidation behavior.
     fs::write(paths.target_dir().join("warm.fingerprint"), "warm").unwrap();
     let t_build_done = t0 + 5_000_000; // +5 ms
-    reconstructor
-        .record_build_completed(&FixedClock(t_build_done))
+    let handoff1 = reconstructor
+        .record_build_completed_verified(&rec1.state, &affinity, &FixedClock(t_build_done))
         .unwrap();
 
     let lib_mtime_before = FileTime::from_last_modification_time(
@@ -1364,9 +1364,15 @@ fn worker_reconstructor_monotonic_mtime_build_rs_invalidation_and_clean_env() {
     };
     let skewed_back_clock = FixedClock(t0 - 60_000_000_000);
     let rec2 = reconstructor
-        .reconstruct(&lease2, &affinity, &entries2, &blobs2, &skewed_back_clock)
+        .reconstruct_with_handoff(
+            &lease2,
+            &affinity,
+            Some(&handoff1.handoff),
+            &entries2,
+            &blobs2,
+            &skewed_back_clock,
+        )
         .unwrap();
-
     assert!(rec2.invalidated_reasons.is_empty());
     assert!(paths.target_dir().join("warm.fingerprint").exists());
     assert!(!paths.workspace_dir.join("obsolete.rs").exists());
@@ -3749,15 +3755,21 @@ fn regression_15_16_worker_reconstruct_purges_injected_untracked_and_detects_equ
     };
 
     let rec = WorkerReconstructor::new(paths.clone());
-    rec.reconstruct(
-        &lease1,
-        &affinity,
-        &entries,
-        &blobs,
-        &FixedClock(1_700_000_000_000_000_000),
-    )
-    .unwrap();
-    rec.record_build_completed(&FixedClock(1_700_000_000_500_000_000))
+    let rec1 = rec
+        .reconstruct(
+            &lease1,
+            &affinity,
+            &entries,
+            &blobs,
+            &FixedClock(1_700_000_000_000_000_000),
+        )
+        .unwrap();
+    let handoff1 = rec
+        .record_build_completed_verified(
+            &rec1.state,
+            &affinity,
+            &FixedClock(1_700_000_000_500_000_000),
+        )
         .unwrap();
 
     // Inject untracked `.cargo/config.toml` AND overwrite `src/lib.rs` with equal-length tampered
@@ -3777,14 +3789,16 @@ fn regression_15_16_worker_reconstruct_purges_injected_untracked_and_detects_equ
     lease2.generation = 2;
     lease2.pod_uid = "sts-0-g2".to_string();
     let report = rec
-        .reconstruct(
+        .reconstruct_with_handoff(
             &lease2,
             &affinity,
+            Some(&handoff1.handoff),
             &entries,
             &blobs,
             &FixedClock(1_700_000_001_000_000_000),
         )
         .unwrap();
+    assert!(report.invalidated_reasons.is_empty());
     assert!(
         !injected.exists(),
         "injected untracked file MUST be purged on warm reconstruct"
@@ -3833,11 +3847,12 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
         branch_id: Some("main".to_string()),
     };
     let rec = WorkerReconstructor::new(paths.clone());
-    rec.reconstruct(&lease1, &sticky, &entries1, &blobs1, &FixedClock(base_ns))
+    let rec1 = rec
+        .reconstruct(&lease1, &sticky, &entries1, &blobs1, &FixedClock(base_ns))
         .unwrap();
 
     // Simulate a Cargo `.fingerprint` written at `base_ns + 500 ms` while the host clock
-    // then rolls backward by 10 seconds before `record_build_completed`!
+    // then rolls backward by 10 seconds before `record_build_completed_verified`!
     let fp_path = paths.target_dir().join("debug/.fingerprint/demo-fp");
     fs::create_dir_all(fp_path.parent().unwrap()).unwrap();
     fs::write(&fp_path, "fp-ok").unwrap();
@@ -3850,10 +3865,15 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
         ),
     )
     .unwrap();
-    rec.record_build_completed(&FixedClock(base_ns - 10_000_000_000))
+    let handoff1 = rec
+        .record_build_completed_verified(
+            &rec1.state,
+            &sticky,
+            &FixedClock(base_ns - 10_000_000_000),
+        )
         .unwrap();
 
-    // Clean generation-tagged pod handoff (`sts-slot0-g1` -> `sts-slot0-g2`) MUST preserve `/state/target`,
+    // Authenticated clean pod handoff (`sts-slot0-g1` -> `sts-slot0-g2`) MUST preserve `/state/target`,
     // AND modified `src/lib.rs` mtime MUST exceed `fp_ns` even with clock still rolled back!
     let v2 = b"pub const X: u32 = 2;\n".to_vec();
     let sha2 = sha256_hex(&v2);
@@ -3873,9 +3893,10 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
         branch_id: Some("main".to_string()),
     };
     let report2 = rec
-        .reconstruct(
+        .reconstruct_with_handoff(
             &lease2,
             &sticky,
+            Some(&handoff1.handoff),
             &entries2,
             &blobs2,
             &FixedClock(base_ns - 5_000_000_000),
@@ -7461,6 +7482,391 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 victim_affinity,
                 "detached descendant must not forge victim affinityDigest after handoff"
             );
+        }
+    }
+
+    #[test]
+    fn review_wave8_pipe_eof_exit_observation_and_attached_package_selector() {
+        use harbor_rs::offload::policy::{
+            evaluate_remote_eligibility, resolve_cargo_run_env_with_parent,
+        };
+
+        // 1. P2: Worker must observe main build exit concurrently with pipe draining and
+        //    terminate leaked background helpers that inherited stdout/stderr rather than
+        //    blocking on pipe EOF.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let helper_pid_file = root.join("pipe-holder.pid");
+            let nix = root.join("nix");
+            fs::write(
+                &nix,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "set -eu\n",
+                        // Spawn a detached `setsid()` helper that INTENTIONALLY keeps inherited
+                        // stdout and stderr pipes open for 30s.
+                        "python3 - '{pidfile}' <<'PY'\n",
+                        "import os, pathlib, sys, time\n",
+                        "pidfile = sys.argv[1]\n",
+                        "if os.fork() == 0:\n",
+                        "    os.setsid()\n",
+                        "    if os.fork() == 0:\n",
+                        "        pathlib.Path(pidfile).write_text(str(os.getpid()))\n",
+                        "        time.sleep(30)\n",
+                        "        os._exit(0)\n",
+                        "    os._exit(0)\n",
+                        "deadline = time.monotonic() + 2.0\n",
+                        "while not pathlib.Path(pidfile).exists() and time.monotonic() < deadline:\n",
+                        "    time.sleep(0.01)\n",
+                        "PY\n",
+                        "shift 5\n",
+                        "exec \"$@\"\n",
+                    ),
+                    pidfile = helper_pid_file.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+            f.dispatch["operation"] = json!("cargo-check");
+            let start = Instant::now();
+            let res = f.run();
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "worker hung waiting for leaked stdout/stderr pipe EOF: {:?}",
+                start.elapsed()
+            );
+            assert_eq!(res.state, RequestState::Succeeded);
+            assert_eq!(res.exit_code, 0);
+            let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
+                .expect("inherited-pipe helper must have started")
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                !Path::new(&format!("/proc/{helper_pid}")).exists(),
+                "inherited-pipe helper pid {helper_pid} must be terminated once main command exits"
+            );
+        }
+
+        // 2. P2: Attached `-p<SPEC>` package selector must set `selected_package` before
+        //    `default-run` and runtime `CARGO_PKG_*` metadata resolution so a root package's
+        //    `default-run` is never injected into a member `cargo run -pmember` invocation.
+        {
+            let repo = tempdir().unwrap();
+            fs::create_dir_all(repo.path().join("src/bin")).unwrap();
+            fs::create_dir_all(repo.path().join("crates/member/src")).unwrap();
+            fs::write(
+                repo.path().join("Cargo.toml"),
+                concat!(
+                    "[workspace]\n",
+                    "members = [\"crates/member\"]\n",
+                    "resolver = \"2\"\n\n",
+                    "[package]\n",
+                    "name = \"rootpkg\"\n",
+                    "version = \"0.1.0\"\n",
+                    "edition = \"2021\"\n",
+                    "default-run = \"rootprog\"\n",
+                ),
+            )
+            .unwrap();
+            fs::write(repo.path().join("src/bin/rootprog.rs"), "fn main() {}\n").unwrap();
+            fs::write(
+                repo.path().join("crates/member/Cargo.toml"),
+                concat!(
+                    "[package]\n",
+                    "name = \"member\"\n",
+                    "version = \"0.2.0\"\n",
+                    "edition = \"2021\"\n",
+                ),
+            )
+            .unwrap();
+            fs::write(
+                repo.path().join("crates/member/src/main.rs"),
+                "fn main() {}\n",
+            )
+            .unwrap();
+            fs::write(repo.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+            fs::write(repo.path().join("flake.lock"), "{}\n").unwrap();
+
+            let projection = project_cargo_configs(
+                repo.path(),
+                repo.path(),
+                &WorkerCapacity::default(),
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            let auth = evaluate_remote_eligibility(
+                repo.path(),
+                repo.path(),
+                "run",
+                &["-pmember".to_string()],
+                &BTreeMap::new(),
+                &projection,
+            )
+            .expect("attached -pmember cargo run must be eligible");
+            assert_eq!(auth.selected_package.as_deref(), Some("member"));
+            assert_eq!(auth.requested_bin, None);
+            assert_eq!(
+                auth.remote_argv,
+                vec!["--package".to_string(), "member".to_string()],
+                "must normalize -pmember to --package member without injecting root default-run"
+            );
+
+            // Attached `-pmember@0.2.0` spec also resolves member metadata (not rootpkg).
+            let auth_ver = evaluate_remote_eligibility(
+                repo.path(),
+                repo.path(),
+                "run",
+                &["-pmember@0.2.0".to_string()],
+                &BTreeMap::new(),
+                &projection,
+            )
+            .expect("attached -pmember@0.2.0 cargo run must be eligible");
+            assert_eq!(auth_ver.selected_package.as_deref(), Some("member@0.2.0"));
+            assert_eq!(auth_ver.requested_bin, None);
+            let env = resolve_cargo_run_env_with_parent(
+                repo.path(),
+                repo.path(),
+                auth_ver.manifest_rel_path.as_deref(),
+                auth_ver.selected_package.as_deref(),
+                "member",
+                Path::new("cargo"),
+                &BTreeMap::new(),
+            );
+            assert_eq!(
+                env.get("CARGO_PKG_NAME").map(String::as_str),
+                Some("member")
+            );
+            assert_eq!(
+                env.get("CARGO_PKG_VERSION").map(String::as_str),
+                Some("0.2.0")
+            );
+        }
+
+        // 3. P1 Security: Authenticate clean handoffs across worker restarts.
+        //    Even if a prior build forged `active = true, cleanHandoff = true`, victim
+        //    `affinityDigest`, and a matching `handoffDigest` in `/state/manifest.json`
+        //    before crashing / SIGKILLing the worker, the next worker MUST refuse to trust
+        //    the unauthenticated on-disk bit and MUST wipe `/state/{target,build,home,cache}`.
+        //    Reuse is permitted ONLY when the read-only control-plane dispatch supplies a
+        //    matching `previousHandoff` attestation from the surviving supervisor.
+        {
+            use harbor_rs::offload::worker::{
+                AuthenticatedHandoff, StateInvalidationReason, StickyVolumeKey, WorkerLease,
+                WorkerManifestState, WorkerPaths, WorkerReconstructor,
+            };
+
+            // (a) Direct reconstructor test: forged clean journal without control-plane
+            //     attestation (crash/SIGKILL path) is invalidated; matching attestation
+            //     preserves warm target; tampered digest or cross-owner attestation invalidates.
+            let root = tempdir().unwrap();
+            let paths = WorkerPaths {
+                workspace_dir: root.path().join("workspace/demo"),
+                state_dir: root.path().join("state"),
+            };
+            let rec = WorkerReconstructor::new(paths.clone());
+            let victim_key = StickyVolumeKey {
+                trust: "dev".to_string(),
+                owner: "victim".to_string(),
+                canonical_repo_id: "host/org/demo".to_string(),
+                worktree_id: "wt-1".to_string(),
+                system: "x86_64-linux".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                toolchain_dev_shell_digest: "a".repeat(64),
+                lock_digests: BTreeMap::new(),
+                projected_config_digest: "b".repeat(64),
+                profile: "dev".to_string(),
+                features: Vec::new(),
+            };
+            let content = b"fn main() {}\n".to_vec();
+            let sha = sha256_hex(&content);
+            let entries = vec![SourceManifestEntry {
+                path: "src/main.rs".to_string(),
+                kind: SourceEntryKind::File,
+                executable: false,
+                sha256: Some(sha.clone()),
+                size: content.len() as u64,
+                link_target: None,
+            }];
+            let blobs = BTreeMap::from([(sha, content)]);
+
+            let attacker_lease = WorkerLease {
+                claim_id: "claim-attacker-1".to_string(),
+                generation: 1,
+                pod_uid: "pod-attacker".to_string(),
+                branch_id: Some("main".to_string()),
+            };
+            let mut attacker_key = victim_key.clone();
+            attacker_key.owner = "attacker".to_string();
+            let _ = rec
+                .reconstruct(
+                    &attacker_lease,
+                    &attacker_key,
+                    &entries,
+                    &blobs,
+                    &FixedClock(1_700_000_000_000_000_000),
+                )
+                .unwrap();
+            // Attacker poisons `/state/target` & `/state/home`, forges victim's affinity and
+            // `cleanHandoff = true` (even computing a self-consistent `handoffDigest`), and
+            // crashes/SIGKILLs the worker before `record_build_completed_verified` runs.
+            let poison = paths.target_dir().join("poisoned.rlib");
+            let evil_nix_conf = paths.home_dir().join(".config/nix/nix.conf");
+            fs::create_dir_all(evil_nix_conf.parent().unwrap()).unwrap();
+            fs::write(&poison, "evil-artifact").unwrap();
+            fs::write(&evil_nix_conf, "plugin-files = /tmp/evil.so\n").unwrap();
+            let mut forged: WorkerManifestState =
+                serde_json::from_str(&fs::read_to_string(rec.manifest_path()).unwrap()).unwrap();
+            forged.active = true;
+            forged.clean_handoff = true;
+            forged.affinity_digest = victim_key.affinity_digest();
+            forged.handoff_digest = None;
+            forged.handoff_digest = Some(forged.canonical_handoff_digest());
+            fs::write(rec.manifest_path(), serde_json::to_vec(&forged).unwrap()).unwrap();
+
+            // Next pod (victim, gen 2) starts without an authenticated handoff for gen 1 ->
+            // MUST trigger WriterDiscontinuity and wipe poisoned target & home!
+            let victim_lease = WorkerLease {
+                claim_id: "claim-victim-2".to_string(),
+                generation: 2,
+                pod_uid: "pod-victim-2".to_string(),
+                branch_id: Some("main".to_string()),
+            };
+            let rec2 = rec
+                .reconstruct_with_handoff(
+                    &victim_lease,
+                    &victim_key,
+                    None,
+                    &entries,
+                    &blobs,
+                    &FixedClock(1_700_000_001_000_000_000),
+                )
+                .unwrap();
+            assert!(
+                rec2.invalidated_reasons
+                    .contains(&StateInvalidationReason::WriterDiscontinuity),
+                "forged cleanHandoff without control-plane attestation must invalidate: {:?}",
+                rec2.invalidated_reasons
+            );
+            assert!(!poison.exists(), "poisoned target artifact must be wiped");
+            assert!(!evil_nix_conf.exists(), "poisoned nix.conf must be wiped");
+
+            // Victim cleanly completes gen 2 -> surviving supervisor produces `handoff2`.
+            let warm_fp = paths.target_dir().join("warm.fp");
+            fs::write(&warm_fp, "trusted-victim-fp").unwrap();
+            let handoff2 = rec
+                .record_build_completed_verified(
+                    &rec2.state,
+                    &victim_key,
+                    &FixedClock(1_700_000_002_000_000_000),
+                )
+                .unwrap();
+
+            // Tampering with `handoffDigest` in attestation fails closed.
+            let mut bad_attestation = handoff2.handoff;
+            bad_attestation.handoff_digest = "0".repeat(64);
+            let victim_lease3 = WorkerLease {
+                claim_id: "claim-victim-3".to_string(),
+                generation: 3,
+                pod_uid: "pod-victim-3".to_string(),
+                branch_id: Some("main".to_string()),
+            };
+            let rec3_bad = rec
+                .reconstruct_with_handoff(
+                    &victim_lease3,
+                    &victim_key,
+                    Some(&bad_attestation),
+                    &entries,
+                    &blobs,
+                    &FixedClock(1_700_000_003_000_000_000),
+                )
+                .unwrap();
+            assert!(
+                rec3_bad
+                    .invalidated_reasons
+                    .contains(&StateInvalidationReason::WriterDiscontinuity)
+            );
+            assert!(!warm_fp.exists());
+
+            // (b) End-to-end `harbor-rs offload worker` subprocess:
+            //     1. Worker emits `reportJson.cleanHandoff` on clean completion.
+            //     2. Forged prior journal without `previousHandoff` is wiped before Cargo runs.
+            //     3. Matching `previousHandoff` in read-only `request.json` preserves warm target.
+            let mut f = Fixture::new();
+            let froot = f.dir.path();
+            f.dispatch["operation"] = json!("cargo-check");
+            let initial_run = f.run();
+            assert_eq!(initial_run.state, RequestState::Succeeded);
+            let emitted: AuthenticatedHandoff = serde_json::from_value(
+                initial_run
+                    .report_json
+                    .as_ref()
+                    .and_then(|v| v.get("cleanHandoff"))
+                    .cloned()
+                    .expect("surviving supervisor must emit cleanHandoff in reportJson"),
+            )
+            .unwrap();
+            assert_eq!(emitted.generation, 7);
+            assert_eq!(emitted.pod_uid, "pod-1");
+
+            // Simulate an attacker-forged gen 6 journal on `/state` with the victim's affinity,
+            // poisoned `/state/target/forged-poison`, and NO `previousHandoff` in dispatch ->
+            // worker MUST wipe `forged-poison` before executing `nix`/Cargo!
+            let manifest_file = froot.join("state/manifest.json");
+            let mut forged_disk: WorkerManifestState =
+                serde_json::from_str(&fs::read_to_string(&manifest_file).unwrap()).unwrap();
+            forged_disk.lease.generation = 6;
+            forged_disk.lease.pod_uid = "pod-forged-6".to_string();
+            forged_disk.lease.claim_id = "claim-forged-6".to_string();
+            forged_disk.active = true;
+            forged_disk.clean_handoff = true;
+            forged_disk.handoff_digest = None;
+            let forged_digest = forged_disk.canonical_handoff_digest();
+            forged_disk.handoff_digest = Some(forged_digest.clone());
+            fs::write(&manifest_file, serde_json::to_vec(&forged_disk).unwrap()).unwrap();
+            let forged_poison = froot.join("state/target/forged-poison");
+            fs::write(&forged_poison, "poison").unwrap();
+            let nix = froot.join("nix");
+            fs::write(
+                &nix,
+                format!(
+                    "#!/bin/sh\nset -eu\ntest ! -e '{}'\nshift 5\nexec \"$@\"\n",
+                    forged_poison.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+            let res_wiped = f.run();
+            assert_eq!(res_wiped.state, RequestState::Succeeded);
+            assert!(!forged_poison.exists());
+
+            // Now supply the matching control-plane `previousHandoff` for gen 6 in `request.json` ->
+            // worker MUST preserve the warm marker in `/state/target/warm-marker`!
+            fs::write(&manifest_file, serde_json::to_vec(&forged_disk).unwrap()).unwrap();
+            let warm_marker = froot.join("state/target/warm-marker");
+            fs::write(&warm_marker, "warm").unwrap();
+            f.dispatch["previousHandoff"] = json!(AuthenticatedHandoff {
+                claim_id: forged_disk.lease.claim_id,
+                generation: forged_disk.lease.generation,
+                pod_uid: forged_disk.lease.pod_uid,
+                affinity_digest: forged_disk.affinity_digest,
+                manifest_digest: forged_disk.manifest_digest,
+                handoff_digest: forged_digest,
+            });
+            fs::write(
+                &nix,
+                format!(
+                    "#!/bin/sh\nset -eu\ntest -f '{}'\nshift 5\nexec \"$@\"\n",
+                    warm_marker.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+            let res_warm = f.run();
+            assert_eq!(res_warm.state, RequestState::Succeeded);
+            assert!(warm_marker.exists());
         }
     }
 }
