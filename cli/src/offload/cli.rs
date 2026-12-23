@@ -1,0 +1,1395 @@
+//! Clap CLI surface and end-to-end orchestrator for `harbor-rs offload`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand};
+use serde::Serialize;
+
+use crate::offload::artifacts::{
+    ArtifactSignatureVerifier, Ed25519ArtifactSignatureVerifier, HostRuntimeSpec,
+    LocalNixStoreVerifier, NixStoreRequisiteVerifier, default_artifact_cache_root,
+    execute_verified_artifact, fetch_and_install_artifacts,
+};
+use crate::offload::cargo_config::{
+    HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs,
+};
+use crate::offload::client::{
+    BrokerClient, BrokerError, CANCEL_TIMEOUT, RECOVERY_TIMEOUT, STAGING_TIMEOUT, START_TIMEOUT,
+    STREAM_IDLE_TIMEOUT,
+};
+use crate::offload::descriptor::{
+    ResolvedRuntime, TrustPolicy, load_runtime_from, read_advisory_health_hint,
+    validate_runtime_socket,
+};
+use crate::offload::diagnostics::{
+    rewrite_json_diagnostic, rewrite_stream_line, validate_event_for_operation,
+    validate_terminal_for_operation,
+};
+use crate::offload::local::{LocalDispatchMode, run_local_cargo};
+use crate::offload::nextest::{
+    HostAffinityPolicy, HostFixtureProbe, LocalFixtureProbe, TestId, TestPartitionPlan,
+    parse_ignored_policy, parse_nextest_libtest_json_executed, parse_nextest_list_json,
+    partition_nextest_inventory, reconcile_partitions,
+};
+use crate::offload::policy::{
+    EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
+    evaluate_remote_eligibility, infer_repo_id, resolve_offload_mode, select_capable_pool,
+};
+use crate::offload::snapshot::{
+    DEFAULT_ZSTD_LEVEL, find_git_workspace_root, pack_missing_blobs_zstd, report_omitted_untracked,
+    scan_workspace_snapshot,
+};
+use crate::offload::wire::{
+    DEFAULT_DESCRIPTOR_PATH, DEFAULT_PROBE_BUDGET_MS, EventRecord, EventStreamKind, HealthHint,
+    HostOffloadDescriptor, OffloadLane, OffloadOperation, RequestState, ReservationRequest,
+    SourceManifestRequest, StartRequest, StatusResponse, TerminalResult,
+};
+
+/// Top-level `harbor-rs offload` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct OffloadArgs {
+    /// Force local Cargo execution without contacting the offload broker.
+    #[arg(long)]
+    pub local_only: bool,
+
+    /// Require one or more admission-tested cluster pool features (`userns-nix-sandbox`, `kvm`).
+    #[arg(long = "require-feature", value_parser = ["userns-nix-sandbox", "kvm"])]
+    pub require_feature: Vec<String>,
+
+    /// Explicitly include non-ignored untracked dev path(s) in the source snapshot.
+    #[arg(long = "include-untracked")]
+    pub include_untracked: Vec<PathBuf>,
+
+    /// Download and verify built executable/asset artifacts locally (for `cargo build`).
+    #[arg(long)]
+    pub fetch_artifacts: bool,
+
+    #[command(subcommand)]
+    pub command: OffloadCommand,
+}
+
+/// Subcommands under `harbor-rs offload`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum OffloadCommand {
+    /// Query host descriptor, local UDS broker reachability, and pool readiness.
+    Status(StatusArgs),
+    /// Report discovered `.cargo/config[.toml]` hierarchy and lossless worker projection.
+    #[command(name = "project-config")]
+    ProjectConfig(ProjectConfigArgs),
+    /// Execute an authorized Cargo operation (`check`, `clippy`, `nextest`, `build`, `run`).
+    Cargo(CargoOffloadArgs),
+    /// Execute a fenced request inside a Linux worker pod.
+    #[cfg(target_os = "linux")]
+    Worker(WorkerArgs),
+}
+
+/// Pod identity and projected Secret containing the token and sibling `request.json`.
+#[cfg(target_os = "linux")]
+#[derive(Args, Debug, Clone)]
+pub struct WorkerArgs {
+    #[arg(long)]
+    pub gateway_url: Option<String>,
+    #[arg(long)]
+    pub tls_ca_cert: Option<PathBuf>,
+    #[arg(long)]
+    pub request_id: Option<String>,
+    #[arg(long)]
+    pub generation: Option<u64>,
+    #[arg(long)]
+    pub pod_uid: Option<String>,
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+    #[arg(long)]
+    pub request_file: Option<PathBuf>,
+    #[arg(long, default_value = "/workspace")]
+    pub workspace: PathBuf,
+    #[arg(long, default_value = "/state")]
+    pub state_root: PathBuf,
+}
+
+/// Arguments for `harbor-rs offload status`.
+#[derive(Args, Debug, Clone)]
+pub struct StatusArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `harbor-rs offload project-config`.
+#[derive(Args, Debug, Clone)]
+pub struct ProjectConfigArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Optional explicit workspace root (defaults to enclosing Git root or cwd).
+    #[arg(long)]
+    pub workspace_root: Option<PathBuf>,
+
+    /// Optional explicit working directory (defaults to current directory).
+    #[arg(long)]
+    pub working_dir: Option<PathBuf>,
+
+    /// Worker CPU budget in millicores used to calculate worker parallelism.
+    #[arg(long, default_value_t = 16_000)]
+    pub cpu_millis: u32,
+
+    /// Worker usable memory in MiB used to calculate worker parallelism.
+    #[arg(long, default_value_t = 32_768)]
+    pub usable_mib: u32,
+}
+
+/// Arguments for `harbor-rs offload cargo <check|clippy|nextest|build|run> [ARGS...]`.
+#[derive(Args, Debug, Clone)]
+pub struct CargoOffloadArgs {
+    /// Cargo subcommand (`check`, `clippy`, `nextest`, `build`, `run`).
+    pub subcommand: String,
+
+    /// Verbatim trailing arguments forwarded to Cargo (post-`--` args for `run` stay local).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+/// Structured output emitted by `harbor-rs offload status --json`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffloadStatusOutput {
+    pub schema_version: u32,
+    pub mode: EffectiveOffloadMode,
+    pub descriptor_path: String,
+    pub descriptor_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<HostOffloadDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    pub broker_reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker_status: Option<StatusResponse>,
+    pub offline_sccache_socket_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisory_health_hint: Option<HealthHint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Injectable runtime environment for library & integration testing.
+///
+/// Production CLI invocations ALWAYS use [`RuntimeContext::production`], which
+/// locks descriptor discovery strictly to `/etc/canix/k8s-offload.json` with
+/// root-owner validation (`uid == 0`), verifies Harbor clang/mold capability
+/// from the actual generated `CARGO_HOME/config.toml` (fail-closed default), and
+/// enforces owner + Ed25519 signature verification on every downloaded artifact.
+#[derive(Debug, Clone)]
+pub struct RuntimeContext {
+    pub descriptor_path: PathBuf,
+    pub runtime_dir: Option<PathBuf>,
+    pub policy: TrustPolicy,
+    pub cargo_bin: PathBuf,
+    pub cwd: PathBuf,
+    pub env_vars: BTreeMap<String, String>,
+    pub artifact_cache_root: Option<PathBuf>,
+    pub host_runtime: HostRuntimeSpec,
+    pub capacity: WorkerCapacity,
+    pub toolchain_caps: HarborToolchainCapabilities,
+    pub affinity_policy: HostAffinityPolicy,
+    /// Optional pre-listed `cargo nextest list --message-format json` inventory enabling
+    /// upfront exact-selector remote partitioning before `start`.
+    pub prelisted_nextest_json: Option<String>,
+    /// Idle timeout for polling finite event pages (`STREAM_IDLE_TIMEOUT` in production).
+    pub event_idle_timeout: Duration,
+}
+
+impl RuntimeContext {
+    /// Strict production runtime context.
+    pub fn production() -> Result<Self> {
+        let cwd = std::env::current_dir().context("resolve current working directory")?;
+        let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+        let runtime_dir = env_vars
+            .get("XDG_RUNTIME_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let cargo_bin = which::which("cargo").unwrap_or_else(|_| PathBuf::from("cargo"));
+        let artifact_cache_root = default_artifact_cache_root().ok();
+        let toolchain_caps = HarborToolchainCapabilities::detect_from_env(&env_vars, None);
+        Ok(Self {
+            descriptor_path: PathBuf::from(DEFAULT_DESCRIPTOR_PATH),
+            runtime_dir,
+            policy: TrustPolicy::production(),
+            cargo_bin,
+            cwd,
+            env_vars,
+            artifact_cache_root,
+            host_runtime: HostRuntimeSpec::detect_production(),
+            capacity: WorkerCapacity::default(),
+            toolchain_caps,
+            affinity_policy: HostAffinityPolicy::embedded_v1(),
+            prelisted_nextest_json: None,
+            event_idle_timeout: STREAM_IDLE_TIMEOUT,
+        })
+    }
+}
+
+/// Outcome returned by [`run_with_context`] for programmatic & test inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffloadExecutionOutcome {
+    pub exit_code: i32,
+    pub executed_remotely: bool,
+    pub offline_fallback: bool,
+    pub reservation_elapsed_ms: u64,
+    pub fallback_reason: Option<String>,
+    pub installed_artifacts: Vec<PathBuf>,
+}
+
+/// CLI binary entrypoint for `TopCommand::Offload`.
+pub fn run(args: &OffloadArgs) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let OffloadCommand::Worker(worker) = &args.command {
+        return crate::offload::worker::run(worker);
+    }
+    let entry_instant = Instant::now();
+    let ctx = RuntimeContext::production()?;
+    let sig_verifier = Ed25519ArtifactSignatureVerifier::from_production_dir();
+    let nix_verifier = LocalNixStoreVerifier {
+        require_nix_signature: true,
+    };
+    let fixture_probe = HostFixtureProbe;
+    let outcome = run_with_context(
+        args,
+        &ctx,
+        &sig_verifier,
+        &nix_verifier,
+        &fixture_probe,
+        entry_instant,
+    )?;
+    if outcome.exit_code != 0 {
+        std::process::exit(outcome.exit_code);
+    }
+    Ok(())
+}
+
+/// Execute `harbor-rs offload` using explicit injectable runtime context, verifiers, and entry clock.
+pub fn run_with_context(
+    args: &OffloadArgs,
+    ctx: &RuntimeContext,
+    sig_verifier: &dyn ArtifactSignatureVerifier,
+    nix_verifier: &dyn NixStoreRequisiteVerifier,
+    fixture_probe: &dyn LocalFixtureProbe,
+    entry_instant: Instant,
+) -> Result<OffloadExecutionOutcome> {
+    let mode = resolve_offload_mode(
+        args.local_only,
+        ctx.env_vars.get("HARBOR_OFFLOAD").map(String::as_str),
+    )?;
+
+    match &args.command {
+        #[cfg(target_os = "linux")]
+        OffloadCommand::Worker(worker) => {
+            crate::offload::worker::run(worker)?;
+            Ok(OffloadExecutionOutcome {
+                exit_code: 0,
+                executed_remotely: true,
+                offline_fallback: false,
+                reservation_elapsed_ms: 0,
+                fallback_reason: None,
+                installed_artifacts: Vec::new(),
+            })
+        }
+        OffloadCommand::Status(status_args) => {
+            let status = gather_status(mode, ctx, entry_instant);
+            if status_args.json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "mode={} descriptor_valid={} broker_reachable={} offline_sccache={}",
+                    status.mode.as_str(),
+                    status.descriptor_valid,
+                    status.broker_reachable,
+                    status.offline_sccache_socket_available
+                );
+                if let Some(reason) = &status.reason {
+                    println!("reason={reason}");
+                }
+            }
+            Ok(OffloadExecutionOutcome {
+                exit_code: 0,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                fallback_reason: status.reason,
+                installed_artifacts: Vec::new(),
+            })
+        }
+        OffloadCommand::ProjectConfig(pc_args) => {
+            let working_dir = pc_args
+                .working_dir
+                .clone()
+                .unwrap_or_else(|| ctx.cwd.clone());
+            let workspace_root = match &pc_args.workspace_root {
+                Some(root) => root.clone(),
+                None => {
+                    find_git_workspace_root(&working_dir).unwrap_or_else(|_| working_dir.clone())
+                }
+            };
+            let cap = WorkerCapacity {
+                cpu_millis: pc_args.cpu_millis,
+                usable_mib: pc_args.usable_mib,
+                memory_heavy_profile_cap: ctx.capacity.memory_heavy_profile_cap,
+                explicit_cli_jobs: ctx.capacity.explicit_cli_jobs,
+            };
+            let report =
+                project_cargo_configs(&workspace_root, &working_dir, &cap, &ctx.toolchain_caps)?;
+            if pc_args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "eligible={} worker_jobs={} removed_keys={} conflicts={}",
+                    report.eligible_for_remote,
+                    report.worker_jobs,
+                    report.removed_keys.len(),
+                    report.conflicts.len()
+                );
+                for f in &report.files {
+                    if f.changed {
+                        print!("{}", f.diff);
+                    }
+                }
+            }
+            Ok(OffloadExecutionOutcome {
+                exit_code: 0,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                fallback_reason: None,
+                installed_artifacts: Vec::new(),
+            })
+        }
+        OffloadCommand::Cargo(cargo_args) => run_cargo_offload(
+            args,
+            cargo_args,
+            mode,
+            ctx,
+            sig_verifier,
+            nix_verifier,
+            fixture_probe,
+            entry_instant,
+        ),
+    }
+}
+
+/// Gather read-only status for `harbor-rs offload status --json`.
+#[must_use]
+pub fn gather_status(
+    mode: EffectiveOffloadMode,
+    ctx: &RuntimeContext,
+    entry_instant: Instant,
+) -> OffloadStatusOutput {
+    let advisory_health_hint = ctx
+        .runtime_dir
+        .as_deref()
+        .and_then(|rt| read_advisory_health_hint(rt, ctx.policy));
+
+    let runtime = match ctx.runtime_dir.as_deref() {
+        Some(rt) => load_runtime_from(&ctx.descriptor_path, rt, ctx.policy),
+        None => Err(anyhow::anyhow!("XDG_RUNTIME_DIR is unset")),
+    };
+
+    match runtime {
+        Err(err) => OffloadStatusOutput {
+            schema_version: 1,
+            mode,
+            descriptor_path: ctx.descriptor_path.display().to_string(),
+            descriptor_valid: false,
+            descriptor: None,
+            socket_path: None,
+            broker_reachable: false,
+            broker_status: None,
+            offline_sccache_socket_available: false,
+            advisory_health_hint,
+            reason: Some(err.to_string()),
+        },
+        Ok(rt) => {
+            let offline_sccache_socket_available = rt
+                .descriptor
+                .offline_sccache_socket
+                .as_deref()
+                .is_some_and(|rel| {
+                    validate_runtime_socket(&rt.runtime_dir, rel, ctx.policy).is_ok()
+                });
+
+            let budget_ms = rt.descriptor.probe_budget_ms.min(DEFAULT_PROBE_BUDGET_MS);
+            let deadline = entry_instant + Duration::from_millis(budget_ms);
+            let client = BrokerClient::new(
+                rt.runtime_dir.clone(),
+                rt.descriptor.socket.clone(),
+                ctx.policy,
+            );
+            match client.status(deadline, budget_ms) {
+                Ok(broker_status) => OffloadStatusOutput {
+                    schema_version: 1,
+                    mode,
+                    descriptor_path: rt.descriptor_path.display().to_string(),
+                    descriptor_valid: true,
+                    descriptor: Some(rt.descriptor),
+                    socket_path: Some(rt.socket_path.display().to_string()),
+                    broker_reachable: true,
+                    reason: broker_status.reason.clone(),
+                    broker_status: Some(broker_status),
+                    offline_sccache_socket_available,
+                    advisory_health_hint,
+                },
+                Err(err) => OffloadStatusOutput {
+                    schema_version: 1,
+                    mode,
+                    descriptor_path: rt.descriptor_path.display().to_string(),
+                    descriptor_valid: true,
+                    descriptor: Some(rt.descriptor),
+                    socket_path: Some(rt.socket_path.display().to_string()),
+                    broker_reachable: false,
+                    broker_status: None,
+                    offline_sccache_socket_available,
+                    advisory_health_hint,
+                    reason: Some(err.to_string()),
+                },
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Remote Cargo offload coordinates policy, snapshot, reservation, execution streaming, and artifact verification in one flow."
+)]
+fn run_cargo_offload(
+    args: &OffloadArgs,
+    cargo_args: &CargoOffloadArgs,
+    mode: EffectiveOffloadMode,
+    ctx: &RuntimeContext,
+    sig_verifier: &dyn ArtifactSignatureVerifier,
+    nix_verifier: &dyn NixStoreRequisiteVerifier,
+    fixture_probe: &dyn LocalFixtureProbe,
+    entry_instant: Instant,
+) -> Result<OffloadExecutionOutcome> {
+    // 1. Explicit local mode (`--local-only` or `HARBOR_OFFLOAD=local`): zero broker calls,
+    //    zero source upload, verbatim local CLI behavior.
+    if mode == EffectiveOffloadMode::Local {
+        let exit_code = run_local_cargo(
+            &ctx.cargo_bin,
+            &cargo_args.subcommand,
+            &cargo_args.args,
+            &ctx.cwd,
+            &LocalDispatchMode::Standard,
+        )?;
+        return Ok(OffloadExecutionOutcome {
+            exit_code,
+            executed_remotely: false,
+            offline_fallback: false,
+            reservation_elapsed_ms: elapsed_ms(entry_instant),
+            fallback_reason: Some("local mode requested".to_string()),
+            installed_artifacts: Vec::new(),
+        });
+    }
+
+    // 2. Discover workspace root & lossless Cargo config projection (regular-file bounded reads only).
+    let workspace_root = match find_git_workspace_root(&ctx.cwd) {
+        Ok(root) => root,
+        Err(err) => {
+            if mode == EffectiveOffloadMode::Remote {
+                return Err(err.context("remote offload requires a Git repository"));
+            }
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &LocalDispatchMode::Standard,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                fallback_reason: Some(err.to_string()),
+                installed_artifacts: Vec::new(),
+            });
+        }
+    };
+
+    let mut cap = ctx.capacity.clone();
+    let projection = project_cargo_configs(&workspace_root, &ctx.cwd, &cap, &ctx.toolchain_caps)?;
+
+    // 3. Evaluate remote eligibility (operations, flags, transitive external paths, runners,
+    //    Apple/SDK, Cargo config conflicts, regular-file manifest checks).
+    let authorized = match evaluate_remote_eligibility(
+        &workspace_root,
+        &ctx.cwd,
+        &cargo_args.subcommand,
+        &cargo_args.args,
+        &ctx.env_vars,
+        &projection,
+    ) {
+        Ok(auth) => auth,
+        Err(denial) => {
+            if mode == EffectiveOffloadMode::Remote {
+                bail!("remote offload refused: {denial}");
+            }
+            eprintln!("harbor-rs offload: running locally ({denial})");
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &LocalDispatchMode::Standard,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                fallback_reason: Some(denial.to_string()),
+                installed_artifacts: Vec::new(),
+            });
+        }
+    };
+
+    let repo_id = infer_repo_id(&workspace_root);
+
+    // 4. Upfront host-affinity gate for `cargo nextest run` BEFORE any reservation or source upload!
+    //    Wholly host-local or unclassified repos NEVER contact the broker or upload source.
+    let pre_partition: Option<TestPartitionPlan> = if authorized.operation
+        == OffloadOperation::CargoNextest
+    {
+        if !ctx.affinity_policy.repo_has_remote_portable_rules(&repo_id) {
+            let reason = format!(
+                "repository `{repo_id}` has no approved remote-portable nextest suites; staying host-local"
+            );
+            if mode == EffectiveOffloadMode::Remote {
+                bail!("remote offload refused: {reason}");
+            }
+            eprintln!("harbor-rs offload: running locally ({reason})");
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &LocalDispatchMode::Standard,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                fallback_reason: Some(reason),
+                installed_artifacts: Vec::new(),
+            });
+        }
+
+        if let Some(prelist_json) = &ctx.prelisted_nextest_json {
+            let listed = parse_nextest_list_json(prelist_json)?;
+            let ignored_policy = parse_ignored_policy(&cargo_args.args);
+            let plan = partition_nextest_inventory(
+                &repo_id,
+                &listed,
+                ignored_policy,
+                &ctx.affinity_policy,
+                fixture_probe,
+            );
+            if plan.remote_tests.is_empty() {
+                let reason = format!(
+                    "all {} selected nextest case(s) for `{repo_id}` are host-local or blocked",
+                    plan.requested_inventory.len()
+                );
+                if mode == EffectiveOffloadMode::Remote {
+                    bail!("remote offload refused: {reason}");
+                }
+                let (executed_local, local_exit) = execute_local_nextest_partition(
+                    &plan,
+                    &ctx.cargo_bin,
+                    &cargo_args.args,
+                    &ctx.cwd,
+                )?;
+                let rec =
+                    reconcile_partitions(&plan, &BTreeSet::new(), &executed_local, 0, local_exit)?;
+                return Ok(OffloadExecutionOutcome {
+                    exit_code: rec.exit_code,
+                    executed_remotely: false,
+                    offline_fallback: false,
+                    reservation_elapsed_ms: elapsed_ms(entry_instant),
+                    fallback_reason: Some(reason),
+                    installed_artifacts: Vec::new(),
+                });
+            }
+            Some(plan)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Recompute projection if an explicit smaller `-j` flag was passed on CLI.
+    let projection = if let Some(cli_jobs) = authorized.explicit_cli_jobs {
+        cap.explicit_cli_jobs = Some(cli_jobs);
+        project_cargo_configs(&workspace_root, &ctx.cwd, &cap, &ctx.toolchain_caps)?
+    } else {
+        projection
+    };
+
+    // 5. Discover host descriptor & enforce single monotonic <= 180 ms reservation budget
+    //    from CLI entry BEFORE doing any source hashing or transfer!
+    let runtime = match ctx.runtime_dir.as_deref() {
+        Some(rt) => load_runtime_from(&ctx.descriptor_path, rt, ctx.policy),
+        None => Err(anyhow::anyhow!("XDG_RUNTIME_DIR is unset")),
+    };
+
+    let rt = match runtime {
+        Ok(rt) => rt,
+        Err(err) => {
+            if mode == EffectiveOffloadMode::Remote {
+                bail!("remote offload unavailable: {err}");
+            }
+            let elapsed = elapsed_ms(entry_instant);
+            let dispatch_mode = LocalDispatchMode::OfflineFallback {
+                runtime_dir: ctx.runtime_dir.clone(),
+                offline_sccache_socket_rel: None,
+                policy: ctx.policy,
+            };
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &dispatch_mode,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: true,
+                reservation_elapsed_ms: elapsed,
+                fallback_reason: Some(err.to_string()),
+                installed_artifacts: Vec::new(),
+            });
+        }
+    };
+
+    if !rt.descriptor.lanes.contains(&OffloadLane::Cargo) {
+        let reason = "host offload descriptor does not advertise `cargo` lane".to_string();
+        if mode == EffectiveOffloadMode::Remote {
+            bail!("{reason}");
+        }
+        let elapsed = elapsed_ms(entry_instant);
+        let exit_code = run_local_cargo(
+            &ctx.cargo_bin,
+            &cargo_args.subcommand,
+            &cargo_args.args,
+            &ctx.cwd,
+            &LocalDispatchMode::Standard,
+        )?;
+        return Ok(OffloadExecutionOutcome {
+            exit_code,
+            executed_remotely: false,
+            offline_fallback: false,
+            reservation_elapsed_ms: elapsed,
+            fallback_reason: Some(reason),
+            installed_artifacts: Vec::new(),
+        });
+    }
+
+    let budget_ms = rt.descriptor.probe_budget_ms.min(DEFAULT_PROBE_BUDGET_MS);
+    let reservation_deadline = entry_instant + Duration::from_millis(budget_ms);
+    let client = BrokerClient::new(
+        rt.runtime_dir.clone(),
+        rt.descriptor.socket.clone(),
+        ctx.policy,
+    );
+
+    let request_id = format!("harbor-{}", uuid::Uuid::new_v4());
+    let system = current_nix_system();
+    let res_req = ReservationRequest {
+        request_id: request_id.clone(),
+        repo_id: repo_id.clone(),
+        lane: OffloadLane::Cargo,
+        system,
+        required_bytes: 0,
+        required_features: args.require_feature.clone(),
+        builder_frontier: None,
+        mode: mode
+            .to_wire_mode()
+            .unwrap_or(crate::offload::wire::WireOffloadMode::Auto),
+    };
+
+    let reservation = match client.reserve(&res_req, reservation_deadline, budget_ms) {
+        Ok(resp) => resp,
+        Err(err) => {
+            if mode == EffectiveOffloadMode::Remote || !err.allows_auto_fallback() {
+                bail!("remote offload reservation failed: {err}");
+            }
+            let elapsed = elapsed_ms(entry_instant);
+            let offline = err.indicates_offline();
+            let dispatch_mode = if offline {
+                offline_dispatch_mode(&rt, ctx.policy)
+            } else {
+                LocalDispatchMode::Standard
+            };
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &dispatch_mode,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: offline,
+                reservation_elapsed_ms: elapsed,
+                fallback_reason: Some(err.to_string()),
+                installed_artifacts: Vec::new(),
+            });
+        }
+    };
+    let reservation_elapsed_ms = elapsed_ms(entry_instant);
+    let _ = select_capable_pool;
+
+    // 6. Scan workspace snapshot, verify source integrity, report omitted untracked candidates to stderr,
+    //    cross-check cargoProjection files against the approved snapshot, and upload manifest + zstd blobs.
+    let snapshot = match scan_workspace_snapshot(&workspace_root, &args.include_untracked) {
+        Ok(snap) => snap,
+        Err(err) => {
+            client.spawn_async_cancel(request_id);
+            return Err(err);
+        }
+    };
+    let _ = report_omitted_untracked(&snapshot, io::stderr());
+
+    let approved_paths: BTreeSet<String> =
+        snapshot.entries.iter().map(|e| e.path.clone()).collect();
+    let cargo_projection_wire = match projection.to_wire_value_checked(Some(&approved_paths)) {
+        Ok(v) => v,
+        Err(err) => {
+            client.spawn_async_cancel(request_id);
+            return Err(err);
+        }
+    };
+
+    let manifest_req = SourceManifestRequest {
+        claim_id: reservation.claim_id.clone(),
+        generation: reservation.generation,
+        manifest_digest: snapshot.manifest_digest.clone(),
+        entries: snapshot.entries.clone(),
+    };
+    let manifest_resp = match client.upload_manifest(&request_id, &manifest_req, STAGING_TIMEOUT) {
+        Ok(resp) => resp,
+        Err(err) => {
+            client.spawn_async_cancel(request_id);
+            if mode == EffectiveOffloadMode::Auto && err.allows_auto_fallback() {
+                let offline = err.indicates_offline();
+                let dispatch_mode = if offline {
+                    offline_dispatch_mode(&rt, ctx.policy)
+                } else {
+                    LocalDispatchMode::Standard
+                };
+                let exit_code = run_local_cargo(
+                    &ctx.cargo_bin,
+                    &cargo_args.subcommand,
+                    &cargo_args.args,
+                    &ctx.cwd,
+                    &dispatch_mode,
+                )?;
+                return Ok(OffloadExecutionOutcome {
+                    exit_code,
+                    executed_remotely: false,
+                    offline_fallback: offline,
+                    reservation_elapsed_ms,
+                    fallback_reason: Some(format!("pre-start manifest upload failed: {err}")),
+                    installed_artifacts: Vec::new(),
+                });
+            }
+            bail!("remote source manifest upload failed: {err}");
+        }
+    };
+
+    if !manifest_resp.staged && !manifest_resp.missing_digests.is_empty() {
+        let zstd_payload = match pack_missing_blobs_zstd(
+            &snapshot,
+            &manifest_resp.missing_digests,
+            DEFAULT_ZSTD_LEVEL,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                client.spawn_async_cancel(request_id);
+                return Err(err);
+            }
+        };
+        if let Err(err) = client.upload_blobs(
+            &request_id,
+            &reservation.claim_id,
+            reservation.generation,
+            &zstd_payload,
+            STAGING_TIMEOUT,
+        ) {
+            client.spawn_async_cancel(request_id);
+            if mode == EffectiveOffloadMode::Auto && err.allows_auto_fallback() {
+                let offline = err.indicates_offline();
+                let dispatch_mode = if offline {
+                    offline_dispatch_mode(&rt, ctx.policy)
+                } else {
+                    LocalDispatchMode::Standard
+                };
+                let exit_code = run_local_cargo(
+                    &ctx.cargo_bin,
+                    &cargo_args.subcommand,
+                    &cargo_args.args,
+                    &ctx.cwd,
+                    &dispatch_mode,
+                )?;
+                return Ok(OffloadExecutionOutcome {
+                    exit_code,
+                    executed_remotely: false,
+                    offline_fallback: offline,
+                    reservation_elapsed_ms,
+                    fallback_reason: Some(format!("pre-start blob upload failed: {err}")),
+                    installed_artifacts: Vec::new(),
+                });
+            }
+            bail!("remote source blob upload failed: {err}");
+        }
+    }
+
+    // 7. Clamp explicit `-j` / `--jobs` / `--test-threads` in `remote_argv` to `worker_jobs`,
+    //    attach upfront nextest remote filter / hard-local deny expression, and transmit `start`.
+    let mut remote_argv = clamp_remote_argv_parallelism(
+        &authorized.remote_argv,
+        authorized.operation,
+        projection.worker_jobs,
+    );
+
+    let test_filter = if authorized.operation == OffloadOperation::CargoNextest {
+        if let Some(plan) = &pre_partition {
+            if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.remote_tests) {
+                remote_argv.push("-E".to_string());
+                remote_argv.push(expr);
+            }
+            Some(plan.remote_filter_payload())
+        } else {
+            let deny_expr = ctx.affinity_policy.hard_local_deny_filter_expr();
+            remote_argv.push("-E".to_string());
+            remote_argv.push(deny_expr.clone());
+            Some(serde_json::json!({
+                "policyVersion": ctx.affinity_policy.version,
+                "repoId": repo_id,
+                "ignoredPolicy": parse_ignored_policy(&cargo_args.args),
+                "excludeExpr": deny_expr,
+            }))
+        }
+    } else {
+        None
+    };
+
+    let mut outputs = Vec::new();
+    if authorized.operation == OffloadOperation::CargoRun
+        || (authorized.operation == OffloadOperation::CargoBuild && args.fetch_artifacts)
+    {
+        if let Some(bin) = &authorized.requested_bin {
+            outputs.push(bin.clone());
+        } else {
+            outputs.push("executables".to_string());
+        }
+    }
+
+    let start_req = StartRequest {
+        claim_id: reservation.claim_id.clone(),
+        generation: reservation.generation,
+        manifest_digest: snapshot.manifest_digest.clone(),
+        operation: authorized.operation,
+        argv: remote_argv,
+        cargo_projection: Some(cargo_projection_wire),
+        test_filter,
+        flake_check_spec: None,
+        builder_frontier: None,
+        outputs,
+    };
+
+    let (started_pod_uid, terminal_from_recovery) = match client.start(
+        &request_id,
+        &start_req,
+        START_TIMEOUT,
+    ) {
+        Ok(started) => (started.pod_uid, None),
+        Err(BrokerError::AmbiguousStart(reason)) => {
+            eprintln!(
+                "harbor-rs offload: ambiguous start ack ({reason}); querying GET /v1/requests/{request_id}"
+            );
+            let recovered = recover_after_ambiguous_start(&client, &request_id)?;
+            let term = if recovered.state.is_terminal() {
+                recovered.terminal_result
+            } else {
+                None
+            };
+            (recovered.pod_uid, term)
+        }
+        Err(err) => {
+            bail!("remote start failed: {err}");
+        }
+    };
+
+    // 8. Relay cancellation signals (SIGINT/SIGTERM) and poll finite NDJSON event pages
+    //    until terminal verdict, validating manifest_digest & pod_uid on EVERY operation.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let _sig_guards = install_cancel_signal_handlers(&cancel_flag);
+
+    let repo_dirname = workspace_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let remote_workspace_prefix = format!("/workspace/{repo_dirname}");
+
+    let terminal = if let Some(term) = terminal_from_recovery {
+        validate_terminal_for_operation(
+            authorized.operation,
+            &term,
+            &snapshot.manifest_digest,
+            started_pod_uid.as_deref(),
+        )?;
+        term
+    } else {
+        consume_remote_execution_events(
+            &client,
+            &request_id,
+            authorized.operation,
+            &snapshot.manifest_digest,
+            started_pod_uid.as_deref(),
+            &remote_workspace_prefix,
+            &workspace_root,
+            ctx.event_idle_timeout,
+            &cancel_flag,
+        )?
+    };
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = client.cancel(&request_id, CANCEL_TIMEOUT);
+    }
+
+    // 9. For `cargo nextest run`: strictly require reconciliation whenever remote execution
+    //    reports success (NEVER accept unverified exit 0 without inventory reconciliation!).
+    let mut final_exit_code = terminal.exit_code;
+    if authorized.operation == OffloadOperation::CargoNextest && final_exit_code == 0 {
+        let report = terminal.report_json.as_ref().context(
+            "remote `cargo nextest run` exited 0 without reconciliation reportJson; refusing unverified pass",
+        )?;
+        let plan = if let Some(p) = pre_partition {
+            p
+        } else {
+            let nextest_list_str = report
+                .get("nextestListJson")
+                .and_then(serde_json::Value::as_str)
+                .context(
+                    "remote `cargo nextest run` reportJson missing `nextestListJson`; refusing unverified pass",
+                )?;
+            let listed = parse_nextest_list_json(nextest_list_str)?;
+            let ignored_policy = parse_ignored_policy(&cargo_args.args);
+            partition_nextest_inventory(
+                &repo_id,
+                &listed,
+                ignored_policy,
+                &ctx.affinity_policy,
+                fixture_probe,
+            )
+        };
+        let executed_remote = extract_executed_test_ids(report, "executedRemote")?;
+        let (executed_local, local_exit) =
+            execute_local_nextest_partition(&plan, &ctx.cargo_bin, &cargo_args.args, &ctx.cwd)?;
+        let reconciliation = reconcile_partitions(
+            &plan,
+            &executed_remote,
+            &executed_local,
+            terminal.exit_code,
+            local_exit,
+        )?;
+        final_exit_code = reconciliation.exit_code;
+    }
+
+    // 10. For `build --fetch-artifacts` and `run`: select requested executable, verify owner,
+    //     Ed25519 signature, digest, ABI, ELF `PT_INTERP`/`DT_RUNPATH`/`DT_RPATH`/`DT_NEEDED`,
+    //     and `/nix/store/*` requisites, and install atomically strictly outside `workspace_root`.
+    let mut installed_artifacts = Vec::new();
+    let should_fetch = authorized.operation == OffloadOperation::CargoRun
+        || (authorized.operation == OffloadOperation::CargoBuild && args.fetch_artifacts);
+
+    if should_fetch && final_exit_code == 0 {
+        let cache_root = match &ctx.artifact_cache_root {
+            Some(p) => p.clone(),
+            None => default_artifact_cache_root()?,
+        };
+        let verified = fetch_and_install_artifacts(
+            &client,
+            &request_id,
+            &snapshot.manifest_digest,
+            authorized.operation,
+            authorized.requested_bin.as_deref(),
+            &terminal,
+            &ctx.host_runtime,
+            sig_verifier,
+            nix_verifier,
+            &cache_root,
+            &workspace_root,
+        )?;
+
+        if authorized.operation == OffloadOperation::CargoRun {
+            let exe = verified
+                .first()
+                .context("remote `cargo run` succeeded but returned zero verified executables")?;
+            final_exit_code = execute_verified_artifact(exe, &ctx.cwd, &authorized.local_run_args)?;
+        }
+        installed_artifacts = verified.into_iter().map(|v| v.installed_path).collect();
+    }
+
+    Ok(OffloadExecutionOutcome {
+        exit_code: final_exit_code,
+        executed_remotely: true,
+        offline_fallback: false,
+        reservation_elapsed_ms,
+        fallback_reason: None,
+        installed_artifacts,
+    })
+}
+
+fn offline_dispatch_mode(rt: &ResolvedRuntime, policy: TrustPolicy) -> LocalDispatchMode {
+    LocalDispatchMode::OfflineFallback {
+        runtime_dir: Some(rt.runtime_dir.clone()),
+        offline_sccache_socket_rel: rt.descriptor.offline_sccache_socket.clone(),
+        policy,
+    }
+}
+
+/// Recover request state via `GET /v1/requests/{id}` after an ambiguous `start` response (§3.4).
+fn recover_after_ambiguous_start(
+    client: &BrokerClient,
+    request_id: &str,
+) -> Result<crate::offload::wire::RequestSnapshot> {
+    let mut last_err = None;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+        }
+        match client.get_request(request_id, RECOVERY_TIMEOUT) {
+            Ok(snap) => {
+                if snap.state == RequestState::Reserved || snap.state == RequestState::Staged {
+                    bail!(
+                        "remote request `{request_id}` remained in `{}` after ambiguous start; refusing duplicate execution",
+                        snap.state.as_str()
+                    );
+                }
+                return Ok(snap);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    bail!(
+        "failed to recover request `{request_id}` after ambiguous start: {}",
+        last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Event dispatch forwards request, manifest, pod UID, and diagnostic rewrite context explicitly."
+)]
+fn dispatch_event_record(
+    ev: EventRecord,
+    operation: OffloadOperation,
+    expected_manifest_digest: &str,
+    expected_pod_uid: Option<&str>,
+    remote_prefix: &str,
+    local_root: &Path,
+    terminal: &mut Option<TerminalResult>,
+) -> Result<()> {
+    validate_event_for_operation(operation, &ev)?;
+    match ev.stream {
+        EventStreamKind::Stdout => {
+            if let Some(text) = ev.payload.as_str() {
+                let rewritten = rewrite_stream_line(text, remote_prefix, local_root);
+                let mut out = io::stdout().lock();
+                let _ = writeln!(out, "{rewritten}");
+            }
+        }
+        EventStreamKind::Stderr => {
+            if let Some(text) = ev.payload.as_str() {
+                let rewritten = rewrite_stream_line(text, remote_prefix, local_root);
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "{rewritten}");
+            }
+        }
+        EventStreamKind::Diagnostic => {
+            let rewritten = rewrite_json_diagnostic(&ev.payload, remote_prefix, local_root);
+            let mut out = io::stdout().lock();
+            if let Ok(line) = serde_json::to_string(&rewritten) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        EventStreamKind::Artifact => {}
+        EventStreamKind::Terminal => {
+            let parsed: TerminalResult =
+                serde_json::from_value(ev.payload).context("decode terminal event payload")?;
+            validate_terminal_for_operation(
+                operation,
+                &parsed,
+                expected_manifest_digest,
+                expected_pod_uid,
+            )?;
+            *terminal = Some(parsed);
+        }
+    }
+    Ok(())
+}
+
+fn extract_terminal_from_snapshot(
+    request_id: &str,
+    snap: crate::offload::wire::RequestSnapshot,
+    operation: OffloadOperation,
+    expected_manifest_digest: &str,
+    expected_pod_uid: Option<&str>,
+) -> Result<Option<TerminalResult>> {
+    if let Some(term) = snap.terminal_result {
+        validate_terminal_for_operation(
+            operation,
+            &term,
+            expected_manifest_digest,
+            expected_pod_uid.or(snap.pod_uid.as_deref()),
+        )?;
+        return Ok(Some(term));
+    }
+    if snap.state.is_terminal() {
+        bail!(
+            "remote request `{request_id}` reached terminal state `{}` without terminalResult",
+            snap.state.as_str()
+        );
+    }
+    Ok(None)
+}
+
+/// Consume ordered NDJSON event pages from `GET /v1/requests/{id}/events?after=<seq>`.
+///
+/// Compatible with BOTH long-lived streaming brokers AND frozen `ad48e79` `gateway.rs`
+/// finite-snapshot event pages: polls with bounded backoff (`25ms -> 500ms`) across
+/// arbitrarily many non-terminal snapshots while `state` stays active (`Running`/`Reconciling`),
+/// only failing on protocol violations, signal cancellation, or sustained idle timeout.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Event consumer tracks request identity, cancellation, and terminal binding across streamed/polled pages."
+)]
+fn consume_remote_execution_events(
+    client: &BrokerClient,
+    request_id: &str,
+    operation: OffloadOperation,
+    expected_manifest_digest: &str,
+    expected_pod_uid: Option<&str>,
+    remote_prefix: &str,
+    local_root: &Path,
+    idle_timeout: Duration,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<TerminalResult> {
+    let mut after_seq: u64 = 0;
+    let mut terminal: Option<TerminalResult> = None;
+    let mut last_activity = Instant::now();
+    let mut backoff_ms: u64 = 25;
+    let mut consecutive_transport_errors: u32 = 0;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+            bail!("offload request `{request_id}` cancelled by signal");
+        }
+        let elapsed = last_activity.elapsed();
+        if elapsed >= idle_timeout {
+            bail!(
+                "remote request `{request_id}` exceeded idle timeout ({}s) without terminal verdict",
+                idle_timeout.as_secs()
+            );
+        }
+        let remaining = idle_timeout.saturating_sub(elapsed);
+        let prev_seq = after_seq;
+        let stream_res = client.stream_events(request_id, after_seq, remaining, |ev| {
+            dispatch_event_record(
+                ev,
+                operation,
+                expected_manifest_digest,
+                expected_pod_uid,
+                remote_prefix,
+                local_root,
+                &mut terminal,
+            )
+        });
+
+        match stream_res {
+            Ok(last_seq) => {
+                consecutive_transport_errors = 0;
+                if last_seq > prev_seq {
+                    after_seq = last_seq;
+                    last_activity = Instant::now();
+                    backoff_ms = 25;
+                }
+                if let Some(term) = terminal {
+                    return Ok(term);
+                }
+                let snap = client
+                    .get_request(request_id, RECOVERY_TIMEOUT)
+                    .map_err(|e| anyhow::anyhow!("poll request after event page: {e}"))?;
+                if let Some(term) = extract_terminal_from_snapshot(
+                    request_id,
+                    snap,
+                    operation,
+                    expected_manifest_digest,
+                    expected_pod_uid,
+                )? {
+                    return Ok(term);
+                }
+            }
+            Err(BrokerError::Protocol(msg)) => bail!("{msg}"),
+            Err(err) => {
+                consecutive_transport_errors += 1;
+                if consecutive_transport_errors > 5 {
+                    bail!("remote request `{request_id}` lost broker connectivity: {err}");
+                }
+                if let Ok(snap) = client.get_request(request_id, RECOVERY_TIMEOUT) {
+                    consecutive_transport_errors = 0;
+                    if let Some(term) = extract_terminal_from_snapshot(
+                        request_id,
+                        snap,
+                        operation,
+                        expected_manifest_digest,
+                        expected_pod_uid,
+                    )? {
+                        return Ok(term);
+                    }
+                }
+            }
+        }
+        let sleep_dur = Duration::from_millis(backoff_ms)
+            .min(idle_timeout.saturating_sub(last_activity.elapsed()));
+        if !sleep_dur.is_zero() {
+            std::thread::sleep(sleep_dur);
+        }
+        backoff_ms = (backoff_ms * 2).min(500);
+    }
+}
+
+fn extract_executed_test_ids(report: &serde_json::Value, key: &str) -> Result<BTreeSet<TestId>> {
+    let arr = report
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .with_context(|| format!("nextest reportJson missing `{key}` array"))?;
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let bin = item
+            .get("binaryId")
+            .and_then(serde_json::Value::as_str)
+            .context("executed test entry missing `binaryId`")?;
+        let name = item
+            .get("testName")
+            .and_then(serde_json::Value::as_str)
+            .context("executed test entry missing `testName`")?;
+        set.insert(TestId {
+            binary_id: bin.to_string(),
+            test_name: name.to_string(),
+        });
+    }
+    Ok(set)
+}
+
+/// Execute ONLY `plan.local_tests` locally with `--no-tests=fail` and `--message-format libtest-json-plus`,
+/// returning the ACTUAL observed executed `TestId`s (never trusting planned counts blindly).
+fn execute_local_nextest_partition(
+    plan: &TestPartitionPlan,
+    cargo_bin: &Path,
+    orig_nextest_args: &[String],
+    cwd: &Path,
+) -> Result<(BTreeSet<TestId>, i32)> {
+    if plan.local_tests.is_empty() {
+        return Ok((BTreeSet::new(), 0));
+    }
+
+    // Strip any user `--no-tests` / `--message-format` flags that could hide zero-test execution.
+    let mut local_args = Vec::with_capacity(orig_nextest_args.len() + 6);
+    let mut i = 0usize;
+    let mut after_dash_dash = false;
+    while i < orig_nextest_args.len() {
+        let cur = &orig_nextest_args[i];
+        if cur == "--" {
+            after_dash_dash = true;
+            local_args.push(cur.clone());
+            i += 1;
+            continue;
+        }
+        if !after_dash_dash {
+            if cur == "--no-tests" || cur == "--message-format" {
+                i += 2;
+                continue;
+            }
+            if cur.starts_with("--no-tests=") || cur.starts_with("--message-format=") {
+                i += 1;
+                continue;
+            }
+        }
+        local_args.push(cur.clone());
+        i += 1;
+    }
+
+    let insert_pos = local_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(local_args.len());
+    let mut injected = vec![
+        "--no-tests=fail".to_string(),
+        "--message-format".to_string(),
+        "libtest-json-plus".to_string(),
+    ];
+    if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.local_tests) {
+        injected.push("-E".to_string());
+        injected.push(expr);
+    }
+    local_args.splice(insert_pos..insert_pos, injected);
+
+    let out = Command::new(cargo_bin)
+        .current_dir(cwd)
+        .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
+        .arg("nextest")
+        .args(&local_args)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run local nextest partition via `{}`",
+                cargo_bin.display()
+            )
+        })?;
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let _ = io::stderr().write_all(&out.stderr);
+    let observed = parse_nextest_libtest_json_executed(&stdout_str);
+    Ok((observed, out.status.code().unwrap_or(1)))
+}
+
+#[cfg(target_os = "linux")]
+fn install_cancel_signal_handlers(flag: &Arc<AtomicBool>) -> Vec<signal_hook::SigId> {
+    let mut ids = Vec::new();
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(flag)) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}

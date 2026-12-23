@@ -1,0 +1,963 @@
+//! CLI routing precedence, remote eligibility policy, Apple/SDK guardrails,
+//! recursive external path dependency detection, and multi-tier capability selection (§3.4, §4.2–4.3).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use toml_edit::{DocumentMut, Item, TableLike};
+
+use crate::offload::cargo_config::{
+    CargoProjectionReport, is_apple_target, read_regular_file_bounded,
+};
+use crate::offload::wire::{OffloadOperation, PoolStatus, WireOffloadMode};
+
+/// Bounded file read size during pre-reservation policy checks (4 MiB).
+const MAX_POLICY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Resolved offload execution mode after applying `--local-only > HARBOR_OFFLOAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EffectiveOffloadMode {
+    Local,
+    Auto,
+    Remote,
+}
+
+impl EffectiveOffloadMode {
+    /// Convert non-local mode to the wire reservation mode.
+    #[must_use]
+    pub const fn to_wire_mode(self) -> Option<WireOffloadMode> {
+        match self {
+            Self::Local => None,
+            Self::Auto => Some(WireOffloadMode::Auto),
+            Self::Remote => Some(WireOffloadMode::Remote),
+        }
+    }
+
+    /// Lowercase display string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Auto => "auto",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+/// Resolve offload mode with strict precedence: `--local-only` > `HARBOR_OFFLOAD=local|auto|remote`
+/// (default `auto`). Invalid `HARBOR_OFFLOAD` values ALWAYS fail with a usage error.
+pub fn resolve_offload_mode(
+    local_only_flag: bool,
+    env_value: Option<&str>,
+) -> Result<EffectiveOffloadMode> {
+    let env_mode = match env_value {
+        None | Some("" | "auto") => EffectiveOffloadMode::Auto,
+        Some("local") => EffectiveOffloadMode::Local,
+        Some("remote") => EffectiveOffloadMode::Remote,
+        Some(other) => {
+            bail!(
+                "invalid HARBOR_OFFLOAD value `{other}`: expected one of `local`, `auto`, `remote`"
+            );
+        }
+    };
+    if local_only_flag {
+        Ok(EffectiveOffloadMode::Local)
+    } else {
+        Ok(env_mode)
+    }
+}
+
+/// Parsed and authorized remote Cargo invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedInvocation {
+    pub operation: OffloadOperation,
+    /// Arguments sent to the remote Cargo worker (for `cargo run`, strictly BEFORE `--`;
+    /// accepted `--manifest-path` normalized to workspace-relative POSIX path).
+    pub remote_argv: Vec<String>,
+    /// Post-`--` arguments for `cargo run` kept strictly local (never transmitted to the worker).
+    pub local_run_args: Vec<String>,
+    /// Explicit `-j` / `--jobs` / `--test-threads` passed on the CLI, if any.
+    pub explicit_cli_jobs: Option<u32>,
+    /// Explicitly requested executable name (`--bin <NAME>` or `--example <NAME>`) for `cargo run`.
+    pub requested_bin: Option<String>,
+    /// Requested `--target` triples from CLI / env / config.
+    pub target_triples: Vec<String>,
+    /// Optional explicit `--manifest-path` normalized relative to workspace root.
+    pub manifest_rel_path: Option<String>,
+}
+
+/// Concrete reason a Cargo invocation is refused for remote generic-K8s offload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteDenial {
+    UnsupportedOperation {
+        subcommand: String,
+        reason: String,
+    },
+    ForbiddenFlag {
+        flag: String,
+        reason: String,
+    },
+    ManifestOutsideWorkspace {
+        path: String,
+    },
+    ExternalPathDependency {
+        manifest: String,
+        dep: String,
+        path: String,
+    },
+    CustomTargetRunner {
+        source: String,
+        runner: String,
+    },
+    AppleDarwinTarget {
+        target: String,
+    },
+    MacosSdkConsumer {
+        evidence: String,
+    },
+    CargoConfigConflict {
+        file: String,
+        key: String,
+        reason: String,
+    },
+    NonRegularManifest {
+        path: String,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for RemoteDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedOperation { subcommand, reason } => {
+                write!(
+                    f,
+                    "operation `{subcommand}` is not authorized for remote offload: {reason}"
+                )
+            }
+            Self::ForbiddenFlag { flag, reason } => {
+                write!(f, "flag `{flag}` is refused for remote offload: {reason}")
+            }
+            Self::ManifestOutsideWorkspace { path } => {
+                write!(f, "--manifest-path `{path}` escapes the workspace root")
+            }
+            Self::ExternalPathDependency {
+                manifest,
+                dep,
+                path,
+            } => {
+                write!(
+                    f,
+                    "external path dependency `{dep}` = `{path}` in `{manifest}` lies outside the snapshot root"
+                )
+            }
+            Self::CustomTargetRunner { source, runner } => {
+                write!(
+                    f,
+                    "custom target runner `{runner}` ({source}) is refused for remote offload"
+                )
+            }
+            Self::AppleDarwinTarget { target } => {
+                write!(
+                    f,
+                    "Apple/macOS target `{target}` is strictly local and forbidden on generic-K8s offload"
+                )
+            }
+            Self::MacosSdkConsumer { evidence } => {
+                write!(
+                    f,
+                    "Apple-licensed `harbor-macos-sdk` consumer ({evidence}) must stay strictly local"
+                )
+            }
+            Self::CargoConfigConflict { file, key, reason } => {
+                write!(f, "Cargo config conflict in `{file}` at `{key}`: {reason}")
+            }
+            Self::NonRegularManifest { path, reason } => {
+                write!(
+                    f,
+                    "non-regular workspace metadata file `{path}` refused: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RemoteDenial {}
+
+/// Evaluate whether `cargo <subcommand> <args...>` in `workspace_root` / `working_dir`
+/// is authorized for remote generic-K8s offload.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Remote eligibility checks every Cargo flag, alias, target, and environment invariant fail-closed in one place."
+)]
+pub fn evaluate_remote_eligibility(
+    workspace_root: &Path,
+    working_dir: &Path,
+    subcommand: &str,
+    raw_args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    projection: &CargoProjectionReport,
+) -> std::result::Result<AuthorizedInvocation, RemoteDenial> {
+    if subcommand.starts_with('+') {
+        return Err(RemoteDenial::UnsupportedOperation {
+            subcommand: subcommand.to_string(),
+            reason: "alternate toolchain overrides are refused for remote offload".to_string(),
+        });
+    }
+    if projection
+        .configured_aliases
+        .iter()
+        .any(|alias| alias == subcommand)
+    {
+        return Err(RemoteDenial::UnsupportedOperation {
+            subcommand: subcommand.to_string(),
+            reason: "Cargo [alias] commands are refused for remote offload".to_string(),
+        });
+    }
+
+    let operation = match subcommand {
+        "check" => OffloadOperation::CargoCheck,
+        "clippy" => OffloadOperation::CargoClippy,
+        "build" => OffloadOperation::CargoBuild,
+        "run" => OffloadOperation::CargoRun,
+        "nextest" => {
+            if raw_args.first().map(String::as_str) != Some("run") {
+                return Err(RemoteDenial::UnsupportedOperation {
+                    subcommand: format!("nextest {}", raw_args.first().map_or("", String::as_str)),
+                    reason: "only `cargo nextest run` is authorized for remote offload".to_string(),
+                });
+            }
+            OffloadOperation::CargoNextest
+        }
+        other => {
+            return Err(RemoteDenial::UnsupportedOperation {
+                subcommand: other.to_string(),
+                reason: "only `check`, `clippy`, `nextest run`, `build`, and `run` are authorized"
+                    .to_string(),
+            });
+        }
+    };
+
+    let (cargo_args_slice, post_dash_slice) = match raw_args.iter().position(|a| a == "--") {
+        Some(idx) => (&raw_args[..idx], Some(&raw_args[idx + 1..])),
+        None => (raw_args, None),
+    };
+
+    let local_run_args = if operation == OffloadOperation::CargoRun {
+        post_dash_slice.map(<[String]>::to_vec).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let canonical_root =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_cwd = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+
+    let mut explicit_cli_jobs: Option<u32> = None;
+    let mut requested_bin = None;
+    let mut target_triples = Vec::new();
+    let mut manifest_rel_path = None;
+    let mut rewritten_cargo_args = Vec::with_capacity(cargo_args_slice.len());
+
+    let mut idx = 0usize;
+    while idx < cargo_args_slice.len() {
+        let arg = &cargo_args_slice[idx];
+        if arg == "--config" || arg.starts_with("--config=") {
+            return Err(RemoteDenial::ForbiddenFlag {
+                flag: "--config".to_string(),
+                reason: "ad-hoc Cargo --config overrides are refused for remote offload"
+                    .to_string(),
+            });
+        }
+        if arg == "--target-dir" || arg.starts_with("--target-dir=") {
+            return Err(RemoteDenial::ForbiddenFlag {
+                flag: "--target-dir".to_string(),
+                reason: "worker owns CARGO_TARGET_DIR=/state/target".to_string(),
+            });
+        }
+        if arg == "--build-dir" || arg.starts_with("--build-dir=") {
+            return Err(RemoteDenial::ForbiddenFlag {
+                flag: "--build-dir".to_string(),
+                reason: "worker owns CARGO_BUILD_BUILD_DIR=/state/build".to_string(),
+            });
+        }
+        if arg == "--out-dir"
+            || arg.starts_with("--out-dir=")
+            || arg == "--artifact-dir"
+            || arg.starts_with("--artifact-dir=")
+        {
+            return Err(RemoteDenial::ForbiddenFlag {
+                flag: arg.split('=').next().unwrap_or(arg).to_string(),
+                reason: "custom output directory overrides are refused for remote offload"
+                    .to_string(),
+            });
+        }
+
+        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--manifest-path") {
+            let rel = validate_manifest_inside_root(&canonical_root, &canonical_cwd, &val)?;
+            // Rewrite absolute/relative workstation manifest path to clean workspace-relative POSIX path!
+            rewritten_cargo_args.push("--manifest-path".to_string());
+            rewritten_cargo_args.push(rel.clone());
+            manifest_rel_path = Some(rel);
+            continue;
+        }
+        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--target") {
+            target_triples.push(val.clone());
+            rewritten_cargo_args.push("--target".to_string());
+            rewritten_cargo_args.push(val);
+            continue;
+        }
+        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--bin") {
+            requested_bin = Some(val.clone());
+            rewritten_cargo_args.push("--bin".to_string());
+            rewritten_cargo_args.push(val);
+            continue;
+        }
+        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--example") {
+            requested_bin = Some(val.clone());
+            rewritten_cargo_args.push("--example".to_string());
+            rewritten_cargo_args.push(val);
+            continue;
+        }
+        if let Some((flag_used, val)) = take_jobs_flag(cargo_args_slice, &mut idx, operation) {
+            if let Ok(parsed) = val.parse::<u32>()
+                && parsed > 0
+            {
+                explicit_cli_jobs = Some(match explicit_cli_jobs {
+                    Some(prev) => prev.min(parsed),
+                    None => parsed,
+                });
+            }
+            rewritten_cargo_args.push(flag_used);
+            rewritten_cargo_args.push(val);
+            continue;
+        }
+        rewritten_cargo_args.push(arg.clone());
+        idx += 1;
+    }
+
+    let remote_argv = if operation == OffloadOperation::CargoRun {
+        rewritten_cargo_args
+    } else {
+        let mut combined = rewritten_cargo_args;
+        if let Some(tail) = post_dash_slice {
+            combined.push("--".to_string());
+            combined.extend(tail.iter().cloned());
+        }
+        combined
+    };
+
+    if let Some(env_target) = env_vars.get("CARGO_BUILD_TARGET")
+        && !env_target.trim().is_empty()
+    {
+        target_triples.push(env_target.trim().to_string());
+    }
+    target_triples.extend(projection.configured_targets.iter().cloned());
+
+    for triple in &target_triples {
+        if is_apple_target(triple) {
+            return Err(RemoteDenial::AppleDarwinTarget {
+                target: triple.clone(),
+            });
+        }
+    }
+
+    for (k, v) in env_vars {
+        if k.starts_with("CARGO_TARGET_") && k.ends_with("_RUNNER") && !v.trim().is_empty() {
+            return Err(RemoteDenial::CustomTargetRunner {
+                source: format!("env {k}"),
+                runner: v.clone(),
+            });
+        }
+    }
+
+    // Refuse non-regular `flake.nix` / `flake.lock` (e.g. FIFO blocking trap) and detect macOS SDK consumers.
+    if let Some(evidence) = detect_macos_sdk_consumer_checked(&canonical_root, env_vars)? {
+        return Err(RemoteDenial::MacosSdkConsumer { evidence });
+    }
+
+    if let Some(first) = projection.conflicts.first() {
+        if first.key.ends_with(".runner") {
+            return Err(RemoteDenial::CustomTargetRunner {
+                source: format!("{}:{}", first.file, first.key),
+                runner: first.reason.clone(),
+            });
+        }
+        return Err(RemoteDenial::CargoConfigConflict {
+            file: first.file.clone(),
+            key: first.key.clone(),
+            reason: first.reason.clone(),
+        });
+    }
+
+    check_external_path_dependencies(
+        &canonical_root,
+        &canonical_cwd,
+        manifest_rel_path.as_deref(),
+    )?;
+
+    Ok(AuthorizedInvocation {
+        operation,
+        remote_argv,
+        local_run_args,
+        explicit_cli_jobs,
+        requested_bin,
+        target_triples,
+        manifest_rel_path,
+    })
+}
+
+/// Clamp any explicit `-j` / `--jobs` / `--test-threads` flags in `remote_argv` so
+/// CLI parallelism flags can NEVER bypass the computed `worker_jobs` capacity budget.
+#[must_use]
+pub fn clamp_remote_argv_parallelism(
+    argv: &[String],
+    operation: OffloadOperation,
+    worker_jobs: u32,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut idx = 0usize;
+    let mut seen_dash_dash = false;
+    let cap_str = worker_jobs.max(1).to_string();
+
+    while idx < argv.len() {
+        let cur = &argv[idx];
+        if cur == "--" {
+            seen_dash_dash = true;
+            out.push(cur.clone());
+            idx += 1;
+            continue;
+        }
+        if !seen_dash_dash && let Some((flag_name, val)) = take_jobs_flag(argv, &mut idx, operation)
+        {
+            let clamped = val
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n > 0 && n <= worker_jobs)
+                .map_or_else(|| cap_str.clone(), |n| n.to_string());
+            out.push(flag_name);
+            out.push(clamped);
+            continue;
+        }
+        out.push(cur.clone());
+        idx += 1;
+    }
+    out
+}
+
+/// Detect whether the workspace consumes Apple-licensed `harbor-macos-sdk` (keeping SDK builds strictly local).
+#[must_use]
+pub fn detect_macos_sdk_consumer(
+    workspace_root: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> Option<String> {
+    detect_macos_sdk_consumer_checked(workspace_root, env_vars)
+        .ok()
+        .flatten()
+}
+
+fn detect_macos_sdk_consumer_checked(
+    workspace_root: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> std::result::Result<Option<String>, RemoteDenial> {
+    for key in ["HARBOR_MACOS_SDK", "OSXCROSS_ROOT", "SDKROOT"] {
+        if let Some(val) = env_vars.get(key)
+            && !val.trim().is_empty()
+        {
+            return Ok(Some(format!("environment variable {key} is set")));
+        }
+    }
+
+    let flake_nix = workspace_root.join("flake.nix");
+    if fs::symlink_metadata(&flake_nix).is_ok() {
+        let text = read_regular_file_bounded(&flake_nix, MAX_POLICY_FILE_BYTES).map_err(|e| {
+            RemoteDenial::NonRegularManifest {
+                path: "flake.nix".to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        for (line_no, raw_line) in text.lines().enumerate() {
+            let code = strip_nix_line_comment(raw_line);
+            for needle in [
+                "harbor-macos-sdk-pin",
+                "harbor-macos-sdk",
+                "macosSdkStorePath",
+                "macosSdkOutputHash",
+            ] {
+                if code.contains(needle) {
+                    return Ok(Some(format!(
+                        "flake.nix:{} references `{needle}`",
+                        line_no + 1
+                    )));
+                }
+            }
+        }
+    }
+
+    let flake_lock = workspace_root.join("flake.lock");
+    if fs::symlink_metadata(&flake_lock).is_ok() {
+        let text = read_regular_file_bounded(&flake_lock, MAX_POLICY_FILE_BYTES).map_err(|e| {
+            RemoteDenial::NonRegularManifest {
+                path: "flake.lock".to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(nodes) = json.get("nodes").and_then(serde_json::Value::as_object)
+        {
+            for (node_name, node_val) in nodes {
+                if node_name.contains("macos-sdk") {
+                    return Ok(Some(format!("flake.lock node `{node_name}`")));
+                }
+                if let Some(repo) = node_val
+                    .pointer("/locked/repo")
+                    .or_else(|| node_val.pointer("/original/repo"))
+                    .and_then(serde_json::Value::as_str)
+                    && repo.contains("macos-sdk")
+                {
+                    return Ok(Some(format!("flake.lock input repo `{repo}`")));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Select the best ready pool matching `system` and every required feature (`generic-baseline`,
+/// `userns-nix-sandbox`, `kvm`). Fails closed if no pool satisfies all required features.
+#[must_use]
+pub fn select_capable_pool<'a>(
+    pools: &'a [PoolStatus],
+    system: &str,
+    required_features: &[String],
+) -> Option<&'a PoolStatus> {
+    let mut matching: Vec<&PoolStatus> = pools
+        .iter()
+        .filter(|p| {
+            p.system == system
+                && (p.ready_slots > 0 || p.scale_from_zero)
+                && required_features
+                    .iter()
+                    .all(|req| p.features.iter().any(|f| f == req))
+        })
+        .collect();
+    matching.sort_by_key(|p| (u8::from(p.ready_slots == 0), p.features.len()));
+    matching.into_iter().next()
+}
+
+/// Recursively inspect Cargo manifests inside `workspace_root` (workspace members AND
+/// transitive local `path = "..."` crates!) for `path` dependencies or `[patch.*]`
+/// entries that resolve outside `workspace_root`.
+fn check_external_path_dependencies(
+    canonical_root: &Path,
+    canonical_cwd: &Path,
+    manifest_rel_path: Option<&str>,
+) -> std::result::Result<(), RemoteDenial> {
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+
+    let enqueue = |path: PathBuf, q: &mut VecDeque<PathBuf>, vis: &mut BTreeSet<PathBuf>| {
+        if fs::symlink_metadata(&path).is_ok() {
+            let norm = lexical_normalize(&path);
+            if vis.insert(norm.clone()) {
+                q.push_back(norm);
+            }
+        }
+    };
+
+    enqueue(canonical_root.join("Cargo.toml"), &mut queue, &mut visited);
+    enqueue(canonical_cwd.join("Cargo.toml"), &mut queue, &mut visited);
+    if let Some(rel) = manifest_rel_path {
+        enqueue(canonical_root.join(rel), &mut queue, &mut visited);
+    }
+
+    while let Some(manifest_path) = queue.pop_front() {
+        let rel_manifest = manifest_path
+            .strip_prefix(canonical_root)
+            .unwrap_or(&manifest_path)
+            .display()
+            .to_string();
+        let raw =
+            read_regular_file_bounded(&manifest_path, MAX_POLICY_FILE_BYTES).map_err(|e| {
+                RemoteDenial::NonRegularManifest {
+                    path: rel_manifest.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
+        let Ok(doc) = raw.parse::<DocumentMut>() else {
+            continue;
+        };
+        let m_dir = manifest_path.parent().unwrap_or(canonical_root);
+
+        // Enqueue workspace members.
+        if let Some(ws) = doc.get("workspace").and_then(Item::as_table_like)
+            && let Some(members) = ws.get("members").and_then(Item::as_array)
+        {
+            for member_val in members {
+                if let Some(pattern) = member_val.as_str() {
+                    for candidate in expand_member_manifests(m_dir, pattern) {
+                        enqueue(candidate, &mut queue, &mut visited);
+                    }
+                }
+            }
+        }
+
+        let mut discovered_local_manifests = Vec::new();
+        check_manifest_dependency_tables(
+            canonical_root,
+            m_dir,
+            &rel_manifest,
+            &doc,
+            &mut discovered_local_manifests,
+        )?;
+        for nested in discovered_local_manifests {
+            enqueue(nested, &mut queue, &mut visited);
+        }
+    }
+
+    Ok(())
+}
+
+fn check_manifest_dependency_tables(
+    canonical_root: &Path,
+    m_dir: &Path,
+    rel_manifest: &str,
+    doc: &DocumentMut,
+    discovered_local_manifests: &mut Vec<PathBuf>,
+) -> std::result::Result<(), RemoteDenial> {
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(tbl) = doc.get(section).and_then(Item::as_table_like) {
+            check_dep_table(
+                canonical_root,
+                m_dir,
+                rel_manifest,
+                tbl,
+                discovered_local_manifests,
+            )?;
+        }
+    }
+    if let Some(ws) = doc.get("workspace").and_then(Item::as_table_like)
+        && let Some(deps) = ws.get("dependencies").and_then(Item::as_table_like)
+    {
+        check_dep_table(
+            canonical_root,
+            m_dir,
+            rel_manifest,
+            deps,
+            discovered_local_manifests,
+        )?;
+    }
+    if let Some(targets) = doc.get("target").and_then(Item::as_table_like) {
+        for (_, t_item) in targets.iter() {
+            if let Some(t_tbl) = t_item.as_table_like() {
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(tbl) = t_tbl.get(section).and_then(Item::as_table_like) {
+                        check_dep_table(
+                            canonical_root,
+                            m_dir,
+                            rel_manifest,
+                            tbl,
+                            discovered_local_manifests,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(patches) = doc.get("patch").and_then(Item::as_table_like) {
+        for (_, p_item) in patches.iter() {
+            if let Some(p_tbl) = p_item.as_table_like() {
+                check_dep_table(
+                    canonical_root,
+                    m_dir,
+                    rel_manifest,
+                    p_tbl,
+                    discovered_local_manifests,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_dep_table(
+    canonical_root: &Path,
+    manifest_dir: &Path,
+    rel_manifest: &str,
+    tbl: &dyn TableLike,
+    nested_manifests: &mut Vec<PathBuf>,
+) -> std::result::Result<(), RemoteDenial> {
+    for (dep_name, dep_item) in tbl.iter() {
+        let path_str = dep_item
+            .as_table_like()
+            .and_then(|t| t.get("path"))
+            .and_then(Item::as_str);
+        if let Some(raw_path) = path_str {
+            let dep_path = Path::new(raw_path);
+            let joined = if dep_path.is_absolute() {
+                dep_path.to_path_buf()
+            } else {
+                manifest_dir.join(dep_path)
+            };
+            let normalized = lexical_normalize(&joined);
+            let escapes = !normalized.starts_with(canonical_root)
+                || (normalized.exists()
+                    && fs::canonicalize(&normalized)
+                        .map_or(true, |c| !c.starts_with(canonical_root)));
+            if escapes {
+                return Err(RemoteDenial::ExternalPathDependency {
+                    manifest: rel_manifest.to_string(),
+                    dep: dep_name.to_string(),
+                    path: raw_path.to_string(),
+                });
+            }
+            let inner_manifest = normalized.join("Cargo.toml");
+            if fs::symlink_metadata(&inner_manifest).is_ok() {
+                nested_manifests.push(inner_manifest);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expand_member_manifests(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        let dir = base.join(prefix);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("Cargo.toml");
+                if fs::symlink_metadata(&candidate).is_ok() {
+                    out.push(candidate);
+                }
+            }
+        }
+    } else if !pattern.contains('*') {
+        let candidate = base.join(pattern).join("Cargo.toml");
+        if fs::symlink_metadata(&candidate).is_ok() {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn validate_manifest_inside_root(
+    canonical_root: &Path,
+    canonical_cwd: &Path,
+    raw_manifest: &str,
+) -> std::result::Result<String, RemoteDenial> {
+    let p = Path::new(raw_manifest);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        canonical_cwd.join(p)
+    };
+    let normalized = lexical_normalize(&joined);
+    if !normalized.starts_with(canonical_root) {
+        return Err(RemoteDenial::ManifestOutsideWorkspace {
+            path: raw_manifest.to_string(),
+        });
+    }
+    if normalized.exists()
+        && let Ok(canon) = fs::canonicalize(&normalized)
+        && !canon.starts_with(canonical_root)
+    {
+        return Err(RemoteDenial::ManifestOutsideWorkspace {
+            path: raw_manifest.to_string(),
+        });
+    }
+    let rel = normalized
+        .strip_prefix(canonical_root)
+        .unwrap_or(&normalized);
+    Ok(rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+fn take_jobs_flag(
+    args: &[String],
+    idx: &mut usize,
+    operation: OffloadOperation,
+) -> Option<(String, String)> {
+    if let Some(val) = take_flag_value(args, idx, "--jobs") {
+        return Some(("--jobs".to_string(), val));
+    }
+    if operation == OffloadOperation::CargoNextest
+        && let Some(val) = take_flag_value(args, idx, "--test-threads")
+    {
+        return Some(("--test-threads".to_string(), val));
+    }
+    if let Some(val) = take_short_flag_value(args, idx, "-j") {
+        return Some(("-j".to_string(), val));
+    }
+    None
+}
+
+fn take_flag_value(args: &[String], idx: &mut usize, long_flag: &str) -> Option<String> {
+    let cur = args.get(*idx)?;
+    if cur == long_flag {
+        if let Some(val) = args.get(*idx + 1) {
+            *idx += 2;
+            return Some(val.clone());
+        }
+        *idx += 1;
+        return None;
+    }
+    let prefix = format!("{long_flag}=");
+    if let Some(val) = cur.strip_prefix(&prefix) {
+        *idx += 1;
+        return Some(val.to_string());
+    }
+    None
+}
+
+fn take_short_flag_value(args: &[String], idx: &mut usize, short_flag: &str) -> Option<String> {
+    let cur = args.get(*idx)?;
+    if cur == short_flag {
+        if let Some(val) = args.get(*idx + 1) {
+            *idx += 2;
+            return Some(val.clone());
+        }
+        *idx += 1;
+        return None;
+    }
+    if let Some(rest) = cur.strip_prefix(short_flag)
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        *idx += 1;
+        return Some(rest.to_string());
+    }
+    None
+}
+
+fn strip_nix_line_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// Detect canonical host-qualified repository ID (e.g. `github.com/caniko/queryfabric`)
+/// from Git `origin` URL so distinct forge origins NEVER alias one another's consent
+/// grants or portable-test policies.
+#[must_use]
+pub fn infer_repo_id(workspace_root: &Path) -> String {
+    if let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        && output.status.success()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Some(id) = parse_repo_id_from_remote(&raw) {
+            return id;
+        }
+    }
+    let name = workspace_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    format!("local/{name}")
+}
+
+/// Parse a Git remote URL into a canonical host-qualified repository ID (`host/owner/repo`)
+/// compliant with `canix_offload_contract::validate_repo_id`.
+#[must_use]
+pub fn parse_repo_id_from_remote(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (host, path_part) = if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        // `https://[user@]host[:port]/owner/repo`
+        let (authority, path) = after_scheme.split_once('/')?;
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        (host, path)
+    } else if let Some((left, right)) = trimmed.split_once(':') {
+        // SCP-style SSH: `git@github.com:owner/repo`
+        let host = left.rsplit('@').next().unwrap_or(left);
+        (host, right)
+    } else {
+        return None;
+    };
+
+    let host_clean = host.trim().to_ascii_lowercase();
+    if host_clean.is_empty()
+        || !host_clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+
+    let parts: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let candidate = format!("{host_clean}/{}", parts.join("/"));
+    if candidate.len() <= 256
+        && !candidate.contains("..")
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Current Nix-style host system string (`x86_64-linux`, `aarch64-linux`, etc.).
+#[must_use]
+pub fn current_nix_system() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    format!("{arch}-{os}")
+}

@@ -22,6 +22,8 @@ enum TopCommand {
         #[command(subcommand)]
         command: commands::pool::PoolCommand,
     },
+    /// Offload authorized Cargo workloads to cluster workers with fast local fallback.
+    Offload(harbor_rs::offload::cli::OffloadArgs),
     /// Serve build status over MCP stdio (Linux).
     #[cfg(target_os = "linux")]
     Mcp,
@@ -75,6 +77,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         #[cfg(target_os = "linux")]
         TopCommand::Pool { command } => commands::pool::run(command),
+        TopCommand::Offload(args) => harbor_rs::offload::cli::run(&args),
         #[cfg(target_os = "linux")]
         TopCommand::Mcp => commands::pool::mcp(),
         #[cfg(target_os = "linux")]

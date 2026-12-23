@@ -23,13 +23,20 @@ include = [
 all-features = true
 rustdoc-args = ["-D", "warnings"]
 
+[lib]
+name = "harbor_rs"
+path = "src/lib.rs"
+
 [[bin]]
 name = "harbor-rs"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
+filetime = "0.2"
 goblin = { version = "0.10", default-features = false, features = [
   "std",
   "elf64",
@@ -44,18 +51,23 @@ goblin = { version = "0.10", default-features = false, features = [
 ] }
 harbor-cache = { version = "0.1.1", path = "../crates/harbor-cache" }
 harbor-sdk = { package = "caniko-harbor-sdk", version = "0.1.0", path = "../crates/harbor-sdk" }
+httparse = "1"
 regex = "1"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
+toml_edit = "0.22"
+uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 which = "6"
+zstd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 harbor-sandbox = { version = "0.1.0", path = "../crates/harbor-sandbox" }
-signal-hook = "0.3"
-serde_json = "1"
-serde = { version = "1", features = ["derive"] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rmcp = { version = "3.9.0", features = ["server", "transport-io", "macros"] }
+rustix = { version = "1", features = ["event", "net", "process"] }
+signal-hook = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
 
 [dev-dependencies]

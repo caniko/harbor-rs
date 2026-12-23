@@ -1,0 +1,4959 @@
+//! Comprehensive integration and unit-level acceptance tests for `harbor-rs offload`.
+//!
+//! Covers all four acceptance criteria and §§2.3, 3.4–3.5, 4.2–4.3, and 5.2:
+//! 1. Mode precedence, remote policy refusals (`*-apple-darwin` / `harbor-macos-sdk`),
+//!    `<200 ms` fallback across 100 failure attempts, offline disk-only `sccache` child
+//!    routing, byte-identical parent `lspmux` env vars, and ambiguous `start` recovery.
+//! 2. Snapshot delta sync (clean, 1-file edit, rename, delete, `--include-untracked`),
+//!    secret/symlink/special-file/LFS/gitlink rejection, and `harbor_rs::offload::worker`
+//!    monotonic mtime advancement across backward clock skew & `build.rs` inputs.
+//! 3. Lossless `toml_edit` projection across every §2.3 pattern + `project-config --json`.
+//! 4. Nextest JSON host-affinity partition reconciliation, structured diagnostic rewriting,
+//!    and ELF digest/ABI/`PT_INTERP`/`DT_RUNPATH`/`/nix/store/*` verification on
+//!    `--fetch-artifacts` and `run`.
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::assert_is_empty,
+    reason = "Integration test suite exercises multi-step broker, worker, and ELF verification scenarios."
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use assert_cmd::Command as AssertCommand;
+use base64::Engine;
+use filetime::FileTime;
+use harbor_rs::offload::artifacts::{
+    ArtifactSignatureVerifier, Ed25519ArtifactSignatureVerifier, HostRuntimeSpec,
+    NixStoreRequisiteVerifier, canonical_artifact_signing_payload, inspect_elf_bytes,
+    select_artifacts_for_operation, verify_and_install_artifact_bytes,
+};
+use harbor_rs::offload::cargo_config::{
+    HarborToolchainCapabilities, WorkerCapacity, compute_worker_jobs, project_cargo_configs,
+};
+use harbor_rs::offload::cli::{
+    CargoOffloadArgs, OffloadArgs, OffloadCommand, RuntimeContext, StatusArgs, run_with_context,
+};
+use harbor_rs::offload::descriptor::{
+    TrustPolicy, current_effective_uid, load_and_validate_descriptor, load_runtime_from,
+    validate_runtime_socket,
+};
+use harbor_rs::offload::diagnostics::{
+    rewrite_json_diagnostic, rewrite_stream_line, validate_event_for_operation,
+    validate_terminal_for_operation,
+};
+use harbor_rs::offload::local::{
+    LSPMUX_INVARIANT_ENV_KEYS, LocalDispatchMode, capture_lspmux_env, plan_child_env,
+};
+use harbor_rs::offload::nextest::{
+    HostAffinityPolicy, IgnoredPolicy, LocalFixtureKind, ReconciliationStatus, StaticFixtureProbe,
+    TestAffinity, TestId, parse_nextest_libtest_json_executed, parse_nextest_list_json,
+    partition_nextest_inventory, reconcile_partitions,
+};
+use harbor_rs::offload::policy::{
+    EffectiveOffloadMode, RemoteDenial, clamp_remote_argv_parallelism, detect_macos_sdk_consumer,
+    evaluate_remote_eligibility, parse_repo_id_from_remote, resolve_offload_mode,
+};
+use harbor_rs::offload::snapshot::{
+    DEFAULT_ZSTD_LEVEL, pack_missing_blobs_zstd, report_omitted_untracked, scan_workspace_snapshot,
+};
+use harbor_rs::offload::wire::{
+    ArtifactDescriptor, EventRecord, EventStreamKind, HostOffloadDescriptor, OffloadLane,
+    OffloadOperation, RequestState, SourceManifestEntry, TerminalResult, compute_manifest_digest,
+    decode_blob_stream, sha256_hex,
+};
+use harbor_rs::offload::worker::{
+    MONOTONIC_MTIME_STEP_NS, StateInvalidationReason, StickyVolumeKey, WorkerClock, WorkerLease,
+    WorkerPaths, WorkerReconstructor, detect_project_cargo_home_override,
+    prepare_worker_dev_shell_env, verify_zero_credential_files,
+};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use tempfile::tempdir;
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+struct FixedClock(u128);
+
+impl WorkerClock for FixedClock {
+    fn now_unix_nanos(&self) -> u128 {
+        self.0
+    }
+}
+
+struct AllowListNixVerifier {
+    allowed: BTreeSet<String>,
+    allow_synthetic_interp: bool,
+}
+
+impl NixStoreRequisiteVerifier for AllowListNixVerifier {
+    fn verify_store_path(&self, store_root: &str) -> anyhow::Result<()> {
+        if self.allowed.contains(store_root) {
+            Ok(())
+        } else {
+            anyhow::bail!("missing or unsigned /nix/store requisite `{store_root}`")
+        }
+    }
+
+    fn verify_interpreter_file(&self, interp_path: &str) -> anyhow::Result<()> {
+        if self.allow_synthetic_interp || Path::new(interp_path).is_file() {
+            Ok(())
+        } else {
+            anyhow::bail!("missing interpreter file `{interp_path}`")
+        }
+    }
+}
+
+struct AllowAllNixVerifier;
+
+impl NixStoreRequisiteVerifier for AllowAllNixVerifier {
+    fn verify_store_path(&self, _store_root: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn verify_interpreter_file(&self, _interp_path: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn test_ed25519_signer(key_id: &str) -> (Ed25519KeyPair, Ed25519ArtifactSignatureVerifier) {
+    let seed = [0x42u8; 32];
+    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("deterministic test Ed25519 key");
+    let verifier = Ed25519ArtifactSignatureVerifier::from_keys(BTreeMap::from([(
+        key_id.to_string(),
+        kp.public_key().as_ref().to_vec(),
+    )]));
+    (kp, verifier)
+}
+
+fn sign_test_artifact(
+    kp: &Ed25519KeyPair,
+    key_id: &str,
+    manifest_digest: &str,
+    terminal: &TerminalResult,
+    desc: &ArtifactDescriptor,
+) -> String {
+    let payload = canonical_artifact_signing_payload(manifest_digest, terminal, desc);
+    let sig = kp.sign(&payload);
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.as_ref());
+    format!("{key_id}:{b64}")
+}
+
+fn git_hermetic(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args(["-c", "user.name=Test User"])
+        .args(["-c", "user.email=test@example.invalid"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(args)
+        .status()
+        .expect("spawn git");
+    assert!(status.success(), "git {args:?} failed in {}", dir.display());
+}
+
+fn init_cargo_git_repo(dir: &Path) {
+    git_hermetic(dir, &["init", "-q"]);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    git_hermetic(dir, &["add", "."]);
+    git_hermetic(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn write_descriptor_file(
+    dir: &Path,
+    socket_rel: &str,
+    offline_sccache: Option<&str>,
+    probe_budget_ms: u64,
+) -> PathBuf {
+    let desc = HostOffloadDescriptor {
+        schema_version: 1,
+        generation: 12,
+        gateway_ref: "cloud-primary".to_string(),
+        socket: socket_rel.to_string(),
+        offline_sccache_socket: offline_sccache.map(ToString::to_string),
+        atlas_adjacent: false,
+        lanes: vec![OffloadLane::Cargo, OffloadLane::NixJob],
+        probe_budget_ms,
+    };
+    let path = dir.join("k8s-offload.json");
+    fs::write(&path, serde_json::to_vec_pretty(&desc).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    path
+}
+
+fn prepare_runtime_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let rt = tempdir().unwrap();
+    let canix_dir = rt.path().join("canix");
+    fs::create_dir_all(&canix_dir).unwrap();
+    fs::set_permissions(&canix_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = canix_dir.join("offload.sock");
+    (rt, canix_dir, sock_path)
+}
+
+fn write_stub_cargo(dir: &Path, marker_file: Option<&Path>) -> PathBuf {
+    let script = dir.join("fake-cargo");
+    let body = if let Some(marker) = marker_file {
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+            marker.display()
+        )
+    } else {
+        "#!/bin/sh\nexit 0\n".to_string()
+    };
+    fs::write(&script, body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// Build a synthetic ELF64 binary with `PT_LOAD`, `PT_INTERP`, and `PT_DYNAMIC`
+/// carrying `DT_RUNPATH` and `DT_RPATH` for ABI + `/nix/store/*` requisite tests.
+fn build_synthetic_elf64(machine: u16, interp: &str, runpath: &str, rpath: &str) -> Vec<u8> {
+    let mut strtab = Vec::new();
+    strtab.push(0);
+    let runpath_off = strtab.len() as u64;
+    strtab.extend_from_slice(runpath.as_bytes());
+    strtab.push(0);
+    let rpath_off = strtab.len() as u64;
+    strtab.extend_from_slice(rpath.as_bytes());
+    strtab.push(0);
+
+    let mut interp_bytes = interp.as_bytes().to_vec();
+    interp_bytes.push(0);
+
+    let phnum = 3u16; // PT_LOAD, PT_INTERP, PT_DYNAMIC
+    let interp_offset = 64u64 + u64::from(phnum) * 56;
+    let interp_size = interp_bytes.len() as u64;
+    // Align dynamic table to 8 bytes.
+    let dynamic_offset = (interp_offset + interp_size + 7) & !7;
+    let dynamic_entries: Vec<(u64, u64)> = vec![
+        (5, 0),                    // DT_STRTAB (patched below)
+        (10, strtab.len() as u64), // DT_STRSZ
+        (29, runpath_off),         // DT_RUNPATH
+        (15, rpath_off),           // DT_RPATH
+        (0, 0),                    // DT_NULL
+    ];
+    let dynamic_size = (dynamic_entries.len() as u64) * 16;
+    let strtab_offset = dynamic_offset + dynamic_size;
+    let file_size = strtab_offset + strtab.len() as u64;
+
+    let mut bytes = Vec::with_capacity(usize::try_from(file_size).unwrap());
+    bytes.extend_from_slice(b"\x7fELF\x02\x01\x01\0"); // ELF64, LE, current
+    bytes.extend_from_slice(&[0u8; 8]);
+    bytes.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    bytes.extend_from_slice(&machine.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+    bytes.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    for field in [64u16, 56, phnum, 64, 0, 0] {
+        bytes.extend_from_slice(&field.to_le_bytes());
+    }
+
+    let push_phdr = |buf: &mut Vec<u8>, kind: u32, off: u64, sz: u64, align: u64| {
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        for field in [off, off, off, sz, sz, align] {
+            buf.extend_from_slice(&field.to_le_bytes());
+        }
+    };
+    push_phdr(&mut bytes, 1, 0, file_size, 0x1000); // PT_LOAD
+    push_phdr(&mut bytes, 3, interp_offset, interp_size, 1); // PT_INTERP
+    push_phdr(&mut bytes, 2, dynamic_offset, dynamic_size, 8); // PT_DYNAMIC
+
+    bytes.extend_from_slice(&interp_bytes);
+    while (bytes.len() as u64) < dynamic_offset {
+        bytes.push(0);
+    }
+    for (idx, (tag, val)) in dynamic_entries.into_iter().enumerate() {
+        let actual_val = if idx == 0 { strtab_offset } else { val };
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&actual_val.to_le_bytes());
+    }
+    bytes.extend_from_slice(&strtab);
+    bytes
+}
+
+type MockHttpRequest = (String, String, BTreeMap<String, String>, Vec<u8>);
+
+/// Read one HTTP/1.1 request from a mock UDS broker connection: `(method, path, headers, body)`.
+fn read_mock_http_request(stream: &mut std::os::unix::net::UnixStream) -> Option<MockHttpRequest> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    Some((method, path, headers, body))
+}
+
+fn write_mock_http_response(
+    stream: &mut std::os::unix::net::UnixStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        403 => "Forbidden",
+        409 => "Conflict",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+// ===========================================================================
+// 1. Precedence, Remote Refusals, <200ms Fallback (100 attempts), Offline sccache, lspmux
+// ===========================================================================
+
+#[test]
+fn mode_precedence_and_invalid_env_var_exit_nonzero() {
+    assert_eq!(
+        resolve_offload_mode(false, None).unwrap(),
+        EffectiveOffloadMode::Auto
+    );
+    assert_eq!(
+        resolve_offload_mode(false, Some("")).unwrap(),
+        EffectiveOffloadMode::Auto
+    );
+    assert_eq!(
+        resolve_offload_mode(false, Some("auto")).unwrap(),
+        EffectiveOffloadMode::Auto
+    );
+    assert_eq!(
+        resolve_offload_mode(false, Some("local")).unwrap(),
+        EffectiveOffloadMode::Local
+    );
+    assert_eq!(
+        resolve_offload_mode(false, Some("remote")).unwrap(),
+        EffectiveOffloadMode::Remote
+    );
+
+    // `--local-only` strictly wins over `HARBOR_OFFLOAD=remote`.
+    assert_eq!(
+        resolve_offload_mode(true, Some("remote")).unwrap(),
+        EffectiveOffloadMode::Local
+    );
+    assert_eq!(
+        resolve_offload_mode(true, Some("auto")).unwrap(),
+        EffectiveOffloadMode::Local
+    );
+
+    // Invalid `HARBOR_OFFLOAD` values ALWAYS fail usage (even with `--local-only`).
+    assert!(resolve_offload_mode(false, Some("bogus")).is_err());
+    assert!(resolve_offload_mode(true, Some("bogus")).is_err());
+
+    // End-to-end binary verification: invalid HARBOR_OFFLOAD exits non-zero; status --json succeeds.
+    AssertCommand::cargo_bin("harbor-rs")
+        .unwrap()
+        .env("HARBOR_OFFLOAD", "invalid-mode")
+        .args(["offload", "status", "--json"])
+        .assert()
+        .failure();
+
+    let status_out = AssertCommand::cargo_bin("harbor-rs")
+        .unwrap()
+        .env_remove("HARBOR_OFFLOAD")
+        .args(["offload", "status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let parsed: serde_json::Value = serde_json::from_slice(&status_out).unwrap();
+    assert_eq!(parsed["schemaVersion"], 1);
+    assert_eq!(parsed["mode"], "auto");
+}
+
+#[test]
+fn remote_policy_refuses_forbidden_flags_aliases_external_paths_runners_and_apple_sdk() {
+    let dir = tempdir().unwrap();
+    init_cargo_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+    fs::write(
+        dir.path().join(".cargo/config.toml"),
+        "[alias]\nxtask = \"run --package xtask --\"\n",
+    )
+    .unwrap();
+
+    let proj = project_cargo_configs(
+        dir.path(),
+        dir.path(),
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    let empty_env = BTreeMap::new();
+
+    // Authorized operations succeed.
+    for (sub, args) in [
+        ("check", vec!["--locked".to_string()]),
+        ("clippy", vec!["--all-targets".to_string()]),
+        ("nextest", vec!["run".to_string(), "--locked".to_string()]),
+        ("build", vec!["--release".to_string()]),
+        (
+            "run",
+            vec![
+                "--bin".to_string(),
+                "demo".to_string(),
+                "--".to_string(),
+                "--config".to_string(),
+                "/etc/local-app.toml".to_string(),
+            ],
+        ),
+    ] {
+        let auth =
+            evaluate_remote_eligibility(dir.path(), dir.path(), sub, &args, &empty_env, &proj)
+                .unwrap_or_else(|e| panic!("expected `{sub}` authorized, got {e}"));
+        if sub == "run" {
+            // Post-`--` args stay local and are NEVER part of remote_argv!
+            assert_eq!(auth.remote_argv, vec!["--bin", "demo"]);
+            assert_eq!(auth.local_run_args, vec!["--config", "/etc/local-app.toml"]);
+        }
+    }
+
+    // Unauthorized ops, aliases, and toolchain overrides rejected.
+    assert!(matches!(
+        evaluate_remote_eligibility(dir.path(), dir.path(), "test", &[], &empty_env, &proj),
+        Err(RemoteDenial::UnsupportedOperation { .. })
+    ));
+    assert!(matches!(
+        evaluate_remote_eligibility(dir.path(), dir.path(), "xtask", &[], &empty_env, &proj),
+        Err(RemoteDenial::UnsupportedOperation { .. })
+    ));
+    assert!(matches!(
+        evaluate_remote_eligibility(
+            dir.path(),
+            dir.path(),
+            "nextest",
+            &["list".to_string()],
+            &empty_env,
+            &proj
+        ),
+        Err(RemoteDenial::UnsupportedOperation { .. })
+    ));
+    assert!(matches!(
+        evaluate_remote_eligibility(dir.path(), dir.path(), "+nightly", &[], &empty_env, &proj),
+        Err(RemoteDenial::UnsupportedOperation { .. })
+    ));
+
+    // Refused CLI flags: --config, --target-dir, --build-dir, external --manifest-path.
+    for flag in ["--config", "--target-dir", "--build-dir"] {
+        assert!(matches!(
+            evaluate_remote_eligibility(
+                dir.path(),
+                dir.path(),
+                "check",
+                &[flag.to_string(), "foo".to_string()],
+                &empty_env,
+                &proj
+            ),
+            Err(RemoteDenial::ForbiddenFlag { .. })
+        ));
+    }
+    assert!(matches!(
+        evaluate_remote_eligibility(
+            dir.path(),
+            dir.path(),
+            "check",
+            &[
+                "--manifest-path".to_string(),
+                "../other/Cargo.toml".to_string()
+            ],
+            &empty_env,
+            &proj
+        ),
+        Err(RemoteDenial::ManifestOutsideWorkspace { .. })
+    ));
+
+    // Apple/macOS target triples refused via CLI and CARGO_BUILD_TARGET.
+    for triple in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
+        assert!(matches!(
+            evaluate_remote_eligibility(
+                dir.path(),
+                dir.path(),
+                "build",
+                &["--target".to_string(), triple.to_string()],
+                &empty_env,
+                &proj
+            ),
+            Err(RemoteDenial::AppleDarwinTarget { .. })
+        ));
+        let mut target_env = BTreeMap::new();
+        target_env.insert("CARGO_BUILD_TARGET".to_string(), triple.to_string());
+        assert!(matches!(
+            evaluate_remote_eligibility(dir.path(), dir.path(), "build", &[], &target_env, &proj),
+            Err(RemoteDenial::AppleDarwinTarget { .. })
+        ));
+    }
+
+    // Custom runner env hook refused.
+    let mut runner_env = BTreeMap::new();
+    runner_env.insert(
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".to_string(),
+        "sudo".to_string(),
+    );
+    assert!(matches!(
+        evaluate_remote_eligibility(dir.path(), dir.path(), "check", &[], &runner_env, &proj),
+        Err(RemoteDenial::CustomTargetRunner { .. })
+    ));
+
+    // `harbor-macos-sdk` consumer detection: comment-only does NOT trigger; real input DOES trigger.
+    fs::write(
+        dir.path().join("flake.nix"),
+        "# Values mirror rs-harbor-macos-sdk-pin/flake.nix\n{ outputs = _: {}; }\n",
+    )
+    .unwrap();
+    assert!(detect_macos_sdk_consumer(dir.path(), &empty_env).is_none());
+
+    fs::write(
+        dir.path().join("flake.nix"),
+        "{ inputs.harbor-macos-sdk-pin.url = \"git+https://github.com/caniko/harbor-macos-sdk-pin.git\"; }\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_remote_eligibility(dir.path(), dir.path(), "check", &[], &empty_env, &proj),
+        Err(RemoteDenial::MacosSdkConsumer { .. })
+    ));
+    fs::remove_file(dir.path().join("flake.nix")).unwrap();
+
+    // External `path = "../..."` dependency refused.
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next = { path = \"../external-crate\" }\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_remote_eligibility(dir.path(), dir.path(), "check", &[], &empty_env, &proj),
+        Err(RemoteDenial::ExternalPathDependency { .. })
+    ));
+}
+
+#[test]
+fn descriptor_and_socket_security_checks_refuse_untrusted_owner_mode_and_symlinks() {
+    let dir = tempdir().unwrap();
+    let uid = current_effective_uid();
+    let desc_path = write_descriptor_file(dir.path(), "canix/offload.sock", None, 180);
+
+    // Non-root descriptor MUST be rejected by TrustPolicy::production() when running as non-root.
+    if uid != 0 {
+        assert!(load_and_validate_descriptor(&desc_path, TrustPolicy::production()).is_err());
+    }
+
+    // Group/world-writable descriptor refused even for matching UID.
+    fs::set_permissions(&desc_path, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(load_and_validate_descriptor(&desc_path, TrustPolicy::for_uid(uid)).is_err());
+    fs::set_permissions(&desc_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Symlinked descriptor refused.
+    let sym_desc = dir.path().join("sym-desc.json");
+    std::os::unix::fs::symlink(&desc_path, &sym_desc).unwrap();
+    assert!(load_and_validate_descriptor(&sym_desc, TrustPolicy::for_uid(uid)).is_err());
+
+    // Alternate socket path refused.
+    let bad_sock_desc = write_descriptor_file(dir.path(), "canix/other.sock", None, 180);
+    let (rt, canix_dir, sock_path) = prepare_runtime_dir();
+    assert!(load_runtime_from(&bad_sock_desc, rt.path(), TrustPolicy::for_uid(uid)).is_err());
+
+    // Directory mode != 0700 or socket mode != 0600 refused.
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        validate_runtime_socket(rt.path(), "canix/offload.sock", TrustPolicy::for_uid(uid))
+            .is_err()
+    );
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&canix_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        validate_runtime_socket(rt.path(), "canix/offload.sock", TrustPolicy::for_uid(uid))
+            .is_err()
+    );
+    fs::set_permissions(&canix_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        validate_runtime_socket(rt.path(), "canix/offload.sock", TrustPolicy::for_uid(uid)).is_ok()
+    );
+}
+
+#[test]
+fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
+    let repo_dir = tempdir().unwrap();
+    init_cargo_git_repo(repo_dir.path());
+    let uid = current_effective_uid();
+    let stub_dir = tempdir().unwrap();
+    let fake_cargo = write_stub_cargo(stub_dir.path(), None);
+
+    let desc_dir = tempdir().unwrap();
+
+    // 5 failure modes x 20 iterations each = 100 fallback attempts!
+    // Modes: 0 = blackhole stall, 1 = immediate EOF drop, 2 = 403 denied, 3 = 429 saturated, 4 = 503 unavailable + missing broker.
+    let mut max_ms = 0u64;
+    let mut total_attempts = 0usize;
+
+    for mode_idx in 0..5usize {
+        // A 30 ms stall is enough to exercise the timeout path. For explicit
+        // denials, allow the normal entry-to-reservation budget (including Git
+        // discovery) so we measure the broker reply rather than another timeout.
+        let budget = if matches!(mode_idx, 2 | 3) {
+            harbor_rs::offload::wire::DEFAULT_PROBE_BUDGET_MS
+        } else {
+            30
+        };
+        let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, budget);
+        let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+        let stop_flag = Arc::new(AtomicUsize::new(0));
+        let handle = if mode_idx < 4 {
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let stop_clone = Arc::clone(&stop_flag);
+            Some(thread::spawn(move || {
+                let mut handled = 0usize;
+                for conn in listener.incoming() {
+                    let Ok(mut stream) = conn else { break };
+                    if stop_clone.load(Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    handled += 1;
+                    match mode_idx {
+                        0 => {
+                            // Blackhole: read request headers/body then stall for 1 second.
+                            let _ = read_mock_http_request(&mut stream);
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_millis(500));
+                                drop(stream);
+                            });
+                        }
+                        1 => {
+                            // Immediate connection reset / EOF drop.
+                            drop(stream);
+                        }
+                        2 => {
+                            let _ = read_mock_http_request(&mut stream);
+                            write_mock_http_response(
+                                &mut stream,
+                                403,
+                                "application/json",
+                                br#"{"error":"unconsented repo","code":"forbidden","reason":"repo not consented"}"#,
+                            );
+                        }
+                        3 => {
+                            let _ = read_mock_http_request(&mut stream);
+                            write_mock_http_response(
+                                &mut stream,
+                                429,
+                                "application/json",
+                                br#"{"error":"saturated","code":"busy","reason":"pool full"}"#,
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    if handled >= 40 {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            // Mode 4: Missing broker socket (no listener bound).
+            None
+        };
+
+        for _ in 0..20 {
+            let args = OffloadArgs {
+                local_only: false,
+                require_feature: Vec::new(),
+                include_untracked: Vec::new(),
+                fetch_artifacts: false,
+                command: OffloadCommand::Cargo(CargoOffloadArgs {
+                    subcommand: "check".to_string(),
+                    args: vec!["--locked".to_string()],
+                }),
+            };
+            let ctx = RuntimeContext {
+                descriptor_path: desc_path.clone(),
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo.clone(),
+                cwd: repo_dir.path().to_path_buf(),
+                env_vars: BTreeMap::new(),
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_local(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(5),
+            };
+
+            let (_, sig_verifier) = test_ed25519_signer("test-k1");
+            let start = Instant::now();
+            let outcome = run_with_context(
+                &args,
+                &ctx,
+                &sig_verifier,
+                &AllowAllNixVerifier,
+                &StaticFixtureProbe::default(),
+                start,
+            )
+            .expect("auto fallback must succeed");
+            let wall_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            max_ms = max_ms.max(wall_ms);
+            total_attempts += 1;
+
+            assert_eq!(outcome.exit_code, 0);
+            assert!(!outcome.executed_remotely);
+            assert!(
+                wall_ms < 200,
+                "fallback mode {mode_idx} exceeded 200ms bound: {wall_ms}ms"
+            );
+            // Blackhole, EOF drop, and missing broker must activate offline fallback;
+            // 403/429 must stay standard local (not falsely offline).
+            if matches!(mode_idx, 0 | 1 | 4) {
+                assert!(outcome.offline_fallback);
+            } else {
+                assert!(!outcome.offline_fallback, "mode {mode_idx}: {outcome:?}");
+            }
+        }
+
+        // Also verify `HARBOR_OFFLOAD=remote` fails promptly instead of silently falling back locally!
+        let mut remote_env = BTreeMap::new();
+        remote_env.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+        let remote_ctx = RuntimeContext {
+            descriptor_path: desc_path,
+            runtime_dir: Some(rt.path().to_path_buf()),
+            policy: TrustPolicy::for_uid(uid),
+            cargo_bin: fake_cargo.clone(),
+            cwd: repo_dir.path().to_path_buf(),
+            env_vars: remote_env,
+            artifact_cache_root: None,
+            host_runtime: HostRuntimeSpec::detect_local(),
+            capacity: WorkerCapacity::default(),
+            toolchain_caps: HarborToolchainCapabilities::default(),
+            affinity_policy: HostAffinityPolicy::embedded_v1(),
+            prelisted_nextest_json: None,
+            event_idle_timeout: Duration::from_secs(5),
+        };
+        let remote_args = OffloadArgs {
+            local_only: false,
+            require_feature: Vec::new(),
+            include_untracked: Vec::new(),
+            fetch_artifacts: false,
+            command: OffloadCommand::Cargo(CargoOffloadArgs {
+                subcommand: "check".to_string(),
+                args: vec!["--locked".to_string()],
+            }),
+        };
+        let (_, sig_verifier) = test_ed25519_signer("test-k1");
+        assert!(
+            run_with_context(
+                &remote_args,
+                &remote_ctx,
+                &sig_verifier,
+                &AllowAllNixVerifier,
+                &StaticFixtureProbe::default(),
+                Instant::now()
+            )
+            .is_err(),
+            "HARBOR_OFFLOAD=remote must fail instead of falling back locally"
+        );
+
+        stop_flag.store(1, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    assert_eq!(total_attempts, 100);
+    assert!(max_ms < 200, "max fallback latency {max_ms}ms >= 200ms");
+}
+
+#[test]
+fn offline_sccache_child_routing_and_lspmux_parent_env_invariance() {
+    let before_lspmux = capture_lspmux_env();
+    let uid = current_effective_uid();
+    let (rt, canix_dir, _broker_sock) = prepare_runtime_dir();
+    let offline_sock = canix_dir.join("sccache-disk.sock");
+    let _offline_listener = UnixListener::bind(&offline_sock).unwrap();
+    fs::set_permissions(&offline_sock, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Fake plain `sccache` binary + Harbor `sccache-rustc-wrapper` script.
+    let bin_dir = tempdir().unwrap();
+    let plain_sccache = bin_dir.path().join("sccache");
+    fs::write(&plain_sccache, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&plain_sccache, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wrapper = bin_dir.path().join("sccache-rustc-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport SCCACHE_SERVER_UDS=/run/user/1000/disk-s3.sock\nexec {} \"$@\"\n",
+            plain_sccache.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut parent_env = BTreeMap::new();
+    parent_env.insert("RUSTC_WRAPPER".to_string(), wrapper.display().to_string());
+    parent_env.insert("SCCACHE_BUCKET".to_string(), "atlas-s3".to_string());
+    parent_env.insert(
+        "SCCACHE_ENDPOINT".to_string(),
+        "http://atlas:3900".to_string(),
+    );
+    parent_env.insert(
+        "SCCACHE_MULTILEVEL_CHAIN".to_string(),
+        "disk,s3".to_string(),
+    );
+    parent_env.insert(
+        "CARGO_BUILD_BUILD_DIR".to_string(),
+        "/var/tmp/cargo-build/{workspace-path-hash}".to_string(),
+    );
+
+    // Case A: offlineSccacheSocket present & listening -> routes child to plain sccache + disk-only UDS!
+    let mode_with_disk_sock = LocalDispatchMode::OfflineFallback {
+        runtime_dir: Some(rt.path().to_path_buf()),
+        offline_sccache_socket_rel: Some("canix/sccache-disk.sock".to_string()),
+        policy: TrustPolicy::for_uid(uid),
+    };
+    let plan_a = plan_child_env(&mode_with_disk_sock, &parent_env, None);
+    assert!(plan_a.offline_sccache_active);
+    assert!(!plan_a.unset_harbor_wrapper);
+    assert_eq!(
+        plan_a.set.get("CARGO_NET_OFFLINE").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        plan_a.set.get("RUSTC_WRAPPER").map(String::as_str),
+        Some(plain_sccache.to_str().unwrap())
+    );
+    assert_eq!(
+        plan_a.set.get("SCCACHE_SERVER_UDS").map(String::as_str),
+        Some(offline_sock.to_str().unwrap())
+    );
+    assert_eq!(
+        plan_a.set.get("SCCACHE_START_SERVER").map(String::as_str),
+        Some("0")
+    );
+    assert!(plan_a.remove.contains(&"SCCACHE_BUCKET".to_string()));
+    assert!(
+        plan_a
+            .remove
+            .contains(&"SCCACHE_MULTILEVEL_CHAIN".to_string())
+    );
+
+    // Case B: offlineSccacheSocket absent -> unsets ONLY Harbor-managed RUSTC_WRAPPER in child!
+    let mode_without_sock = LocalDispatchMode::OfflineFallback {
+        runtime_dir: Some(rt.path().to_path_buf()),
+        offline_sccache_socket_rel: Some("canix/missing-disk.sock".to_string()),
+        policy: TrustPolicy::for_uid(uid),
+    };
+    let plan_b = plan_child_env(&mode_without_sock, &parent_env, None);
+    assert!(!plan_b.offline_sccache_active);
+    assert!(plan_b.unset_harbor_wrapper);
+    assert_eq!(
+        plan_b.set.get("CARGO_NET_OFFLINE").map(String::as_str),
+        Some("true")
+    );
+    assert!(plan_b.remove.contains(&"RUSTC_WRAPPER".to_string()));
+    assert!(plan_b.remove.contains(&"SCCACHE_SERVER_UDS".to_string()));
+
+    // Non-Harbor custom RUSTC_WRAPPER is preserved (NOT unset).
+    let mut custom_env = parent_env.clone();
+    custom_env.insert(
+        "RUSTC_WRAPPER".to_string(),
+        "/usr/local/bin/my-wrapper".to_string(),
+    );
+    let plan_custom = plan_child_env(&mode_without_sock, &custom_env, None);
+    assert!(!plan_custom.unset_harbor_wrapper);
+    assert!(!plan_custom.remove.contains(&"RUSTC_WRAPPER".to_string()));
+
+    // Parent process lspmux env vars MUST remain byte-identical!
+    let after_lspmux = capture_lspmux_env();
+    assert_eq!(before_lspmux, after_lspmux);
+    assert_eq!(LSPMUX_INVARIANT_ENV_KEYS.len(), 6);
+}
+
+#[test]
+fn ambiguous_start_ack_recovers_by_id_without_spawning_second_local_compile() {
+    let repo_dir = tempdir().unwrap();
+    init_cargo_git_repo(repo_dir.path());
+    let uid = current_effective_uid();
+    let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+    let desc_dir = tempdir().unwrap();
+    let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+
+    let stub_dir = tempdir().unwrap();
+    let local_marker = stub_dir.path().join("local-cargo-ran.txt");
+    let fake_cargo = write_stub_cargo(stub_dir.path(), Some(&local_marker));
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let get_queries = Arc::new(AtomicUsize::new(0));
+    let get_queries_srv = Arc::clone(&get_queries);
+
+    let server = thread::spawn(move || {
+        let mut req_id = String::new();
+        let mut manifest_digest = String::new();
+        for conn in listener.incoming().take(5) {
+            let mut stream = conn.unwrap();
+            let Some((method, path, _headers, body)) = read_mock_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "POST" && path == "/v1/reservations" {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                req_id = v["requestId"].as_str().unwrap().to_string();
+                let resp = serde_json::json!({
+                    "requestId": req_id,
+                    "claimId": "claim-1",
+                    "generation": 1,
+                    "poolId": "pool-cpu-1",
+                    "grantedFeatures": [],
+                    "sandboxed": false,
+                    "expiresAt": "2026-12-23T01:00:00Z",
+                    "deadlineMonoMs": 60000,
+                    "state": "reserved",
+                    "builderTunnel": null,
+                    "reason": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    201,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "POST" && path.ends_with("/source/manifest") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                manifest_digest = v["manifestDigest"].as_str().unwrap().to_string();
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    br#"{"missingDigests":[],"staged":true}"#,
+                );
+            } else if method == "POST" && path.ends_with("/start") {
+                // Ambiguous start ack: drop socket immediately AFTER receiving start!
+                drop(stream);
+            } else if method == "GET" && path == format!("/v1/requests/{req_id}") {
+                get_queries_srv.fetch_add(1, Ordering::SeqCst);
+                let snap = serde_json::json!({
+                    "requestId": req_id,
+                    "claimId": "claim-1",
+                    "generation": 1,
+                    "poolId": "pool-cpu-1",
+                    "lane": "cargo",
+                    "state": "succeeded",
+                    "sandboxed": false,
+                    "expiresAt": "2026-12-23T01:00:00Z",
+                    "deadlineMonoMs": 60000,
+                    "podUid": "pod-abc",
+                    "manifestDigest": manifest_digest,
+                    "terminalResult": {
+                        "exitCode": 0,
+                        "state": "succeeded",
+                        "manifestDigest": manifest_digest,
+                        "toolchainDigest": "0".repeat(64),
+                        "workerDigest": "1".repeat(64),
+                        "podUid": "pod-abc",
+                        "sandboxed": false,
+                        "advisory": true,
+                        "peakRssBytes": 123_456,
+                        "artifacts": [],
+                        "realizedPaths": [],
+                        "reportJson": null
+                    }
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&snap).unwrap(),
+                );
+                break;
+            }
+        }
+    });
+
+    let args = OffloadArgs {
+        local_only: false,
+        require_feature: Vec::new(),
+        include_untracked: Vec::new(),
+        fetch_artifacts: false,
+        command: OffloadCommand::Cargo(CargoOffloadArgs {
+            subcommand: "check".to_string(),
+            args: vec!["--locked".to_string()],
+        }),
+    };
+    let ctx = RuntimeContext {
+        descriptor_path: desc_path,
+        runtime_dir: Some(rt.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: fake_cargo,
+        cwd: repo_dir.path().to_path_buf(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: None,
+        host_runtime: HostRuntimeSpec::detect_local(),
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: None,
+        event_idle_timeout: Duration::from_secs(5),
+    };
+
+    let (_, sig_verifier) = test_ed25519_signer("test-k1");
+    let outcome = run_with_context(
+        &args,
+        &ctx,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        Instant::now(),
+    )
+    .expect("ambiguous start must recover via GET /v1/requests/{id}");
+    server.join().unwrap();
+
+    assert!(outcome.executed_remotely);
+    assert_eq!(outcome.exit_code, 0);
+    assert!(get_queries.load(Ordering::SeqCst) >= 1);
+    assert!(
+        !local_marker.exists(),
+        "local cargo MUST NOT run a duplicate compile after start was transmitted"
+    );
+}
+
+// ===========================================================================
+// 2. Source Integrity, Delta Sync & Worker Monotonic Snapshot Reconstructor
+// ===========================================================================
+
+#[test]
+fn snapshot_delta_sync_clean_edit_rename_delete_untracked_and_zstd_framing() {
+    let dir = tempdir().unwrap();
+    init_cargo_git_repo(dir.path());
+    fs::write(dir.path().join(".gitignore"), "ignored.tmp\n").unwrap();
+    fs::write(dir.path().join(".envrc"), "use flake\n").unwrap();
+    git_hermetic(dir.path(), &["add", ".gitignore", ".envrc"]);
+    git_hermetic(dir.path(), &["commit", "-q", "-m", "add ignore and envrc"]);
+
+    // Clean tree: `.envrc` excluded cleanly, manifest sorted & canonical.
+    let snap1 = scan_workspace_snapshot(dir.path(), &[]).unwrap();
+    assert!(!snap1.entries.iter().any(|e| e.path == ".envrc"));
+    assert!(snap1.entries.iter().any(|e| e.path == "src/lib.rs"));
+    assert_eq!(
+        snap1.manifest_digest,
+        compute_manifest_digest(&snap1.entries).unwrap()
+    );
+
+    // 1-file edit: only the edited file digest is missing; zstd stream carries ONLY 1 blob!
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn answer() -> u32 { 99 }\n",
+    )
+    .unwrap();
+    let snap2 = scan_workspace_snapshot(dir.path(), &[]).unwrap();
+    assert_ne!(snap1.manifest_digest, snap2.manifest_digest);
+    let old_digests: BTreeSet<String> = snap1
+        .entries
+        .iter()
+        .filter_map(|e| e.sha256.clone())
+        .collect();
+    let missing: Vec<String> = snap2
+        .entries
+        .iter()
+        .filter_map(|e| e.sha256.clone())
+        .filter(|d| !old_digests.contains(d))
+        .collect();
+    assert_eq!(missing.len(), 1);
+    let compressed = pack_missing_blobs_zstd(&snap2, &missing, DEFAULT_ZSTD_LEVEL).unwrap();
+    let decoded = decode_blob_stream(&compressed).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].sha256, missing[0]);
+    assert_eq!(decoded[0].bytes, b"pub fn answer() -> u32 { 99 }\n");
+
+    // Staged rename (`git mv`) + unstaged deletion.
+    git_hermetic(dir.path(), &["mv", "src/lib.rs", "src/renamed.rs"]);
+    fs::remove_file(dir.path().join(".gitignore")).unwrap();
+    let snap3 = scan_workspace_snapshot(dir.path(), &[]).unwrap();
+    assert!(!snap3.entries.iter().any(|e| e.path == "src/lib.rs"));
+    assert!(snap3.entries.iter().any(|e| e.path == "src/renamed.rs"));
+    assert!(!snap3.entries.iter().any(|e| e.path == ".gitignore"));
+
+    // Untracked non-ignored file reported to stderr unless `--include-untracked` is passed.
+    fs::write(dir.path().join("src/new_dev.rs"), "pub fn extra() {}\n").unwrap();
+    fs::write(dir.path().join("ignored.tmp"), "ignored\n").unwrap();
+    // Restore .gitignore so ignored.tmp is actually ignored.
+    git_hermetic(dir.path(), &["checkout", "--", ".gitignore"]);
+
+    let snap_omitted = scan_workspace_snapshot(dir.path(), &[]).unwrap();
+    assert!(
+        snap_omitted
+            .omitted_untracked
+            .contains(&"src/new_dev.rs".to_string())
+    );
+    assert!(
+        !snap_omitted
+            .entries
+            .iter()
+            .any(|e| e.path == "src/new_dev.rs")
+    );
+    let mut err_buf = Vec::new();
+    report_omitted_untracked(&snap_omitted, &mut err_buf).unwrap();
+    let err_str = String::from_utf8(err_buf).unwrap();
+    assert!(err_str.contains("src/new_dev.rs"));
+
+    let snap_inc = scan_workspace_snapshot(dir.path(), &[PathBuf::from("src/new_dev.rs")]).unwrap();
+    assert!(snap_inc.entries.iter().any(|e| e.path == "src/new_dev.rs"));
+    assert!(
+        !snap_inc
+            .omitted_untracked
+            .contains(&"src/new_dev.rs".to_string())
+    );
+
+    // Gitignored file refused by `--include-untracked`.
+    assert!(scan_workspace_snapshot(dir.path(), &[PathBuf::from("ignored.tmp")]).is_err());
+}
+
+#[test]
+fn snapshot_rejects_secrets_escaping_symlinks_special_files_lfs_and_dirty_gitlinks() {
+    // 1. Tracked secret files MUST be refused even when tracked in Git.
+    for secret_name in [
+        "secret.age",
+        "cert.pem",
+        "private.key",
+        "aws-credentials.json",
+        ".env",
+        ".env.local",
+        ".netrc",
+    ] {
+        let dir = tempdir().unwrap();
+        init_cargo_git_repo(dir.path());
+        fs::write(dir.path().join(secret_name), "top-secret").unwrap();
+        git_hermetic(dir.path(), &["add", "-f", secret_name]);
+        assert!(
+            scan_workspace_snapshot(dir.path(), &[]).is_err(),
+            "tracked secret `{secret_name}` MUST be refused"
+        );
+    }
+
+    // 2. Escaping symlinks (relative & absolute) refused; valid internal symlink accepted.
+    {
+        let dir = tempdir().unwrap();
+        init_cargo_git_repo(dir.path());
+        std::os::unix::fs::symlink("../../etc/passwd", dir.path().join("escape_rel")).unwrap();
+        git_hermetic(dir.path(), &["add", "escape_rel"]);
+        assert!(scan_workspace_snapshot(dir.path(), &[]).is_err());
+    }
+    {
+        let dir = tempdir().unwrap();
+        init_cargo_git_repo(dir.path());
+        std::os::unix::fs::symlink("/etc/passwd", dir.path().join("escape_abs")).unwrap();
+        git_hermetic(dir.path(), &["add", "escape_abs"]);
+        assert!(scan_workspace_snapshot(dir.path(), &[]).is_err());
+    }
+    {
+        let dir = tempdir().unwrap();
+        init_cargo_git_repo(dir.path());
+        std::os::unix::fs::symlink("src/lib.rs", dir.path().join("internal_link")).unwrap();
+        git_hermetic(dir.path(), &["add", "internal_link"]);
+        let snap = scan_workspace_snapshot(dir.path(), &[]).unwrap();
+        assert!(snap.entries.iter().any(|e| e.path == "internal_link"));
+    }
+
+    // 3. Unresolved Git LFS pointer refused.
+    {
+        let dir = tempdir().unwrap();
+        init_cargo_git_repo(dir.path());
+        fs::write(
+            dir.path().join("asset.bin"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nsize 1024\n",
+        )
+        .unwrap();
+        git_hermetic(dir.path(), &["add", "asset.bin"]);
+        assert!(scan_workspace_snapshot(dir.path(), &[]).is_err());
+    }
+
+    // 4. Special file (FIFO) refused when replacing a tracked file or passed via --include-untracked.
+    {
+        let dir = tempdir().unwrap();
+        init_cargo_git_repo(dir.path());
+        let fifo = dir.path().join("pipe_entry");
+        let mkfifo_ok = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(mkfifo_ok);
+        assert!(scan_workspace_snapshot(dir.path(), &[PathBuf::from("pipe_entry")]).is_err());
+    }
+
+    // 5. Gitlink (submodule): clean verified SHA accepted; dirty or wrong-HEAD submodule refused!
+    {
+        let sub_origin = tempdir().unwrap();
+        init_cargo_git_repo(sub_origin.path());
+        let super_dir = tempdir().unwrap();
+        init_cargo_git_repo(super_dir.path());
+        git_hermetic(
+            super_dir.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_origin.path().to_str().unwrap(),
+                "deps/sub",
+            ],
+        );
+        git_hermetic(super_dir.path(), &["commit", "-q", "-m", "add submodule"]);
+
+        // Clean submodule accepted and SHA recorded!
+        let clean_snap = scan_workspace_snapshot(super_dir.path(), &[]).unwrap();
+        assert_eq!(clean_snap.submodules.len(), 1);
+        assert_eq!(clean_snap.submodules[0].path, "deps/sub");
+        assert_eq!(clean_snap.submodules[0].sha.len(), 40);
+
+        // Dirty submodule refused!
+        fs::write(super_dir.path().join("deps/sub/dirty.txt"), "dirty").unwrap();
+        assert!(scan_workspace_snapshot(super_dir.path(), &[]).is_err());
+    }
+}
+
+#[test]
+fn worker_reconstructor_monotonic_mtime_build_rs_invalidation_and_clean_env() {
+    let pod_root = tempdir().unwrap();
+    let paths = WorkerPaths {
+        workspace_dir: pod_root.path().join("workspace/demo"),
+        state_dir: pod_root.path().join("state"),
+    };
+    let reconstructor = WorkerReconstructor::new(paths.clone());
+
+    let make_entry = |path: &str, content: &[u8]| {
+        let sha = sha256_hex(content);
+        (
+            SourceManifestEntry {
+                path: path.to_string(),
+                kind: harbor_rs::offload::wire::SourceEntryKind::File,
+                executable: false,
+                sha256: Some(sha.clone()),
+                size: content.len() as u64,
+                link_target: None,
+            },
+            (sha, content.to_vec()),
+        )
+    };
+
+    let affinity = StickyVolumeKey {
+        trust: "dev".to_string(),
+        owner: "can".to_string(),
+        canonical_repo_id: "caniko/demo".to_string(),
+        worktree_id: "wt-1".to_string(),
+        system: "x86_64-linux".to_string(),
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        toolchain_dev_shell_digest: "a".repeat(64),
+        lock_digests: BTreeMap::from([("Cargo.lock".to_string(), "b".repeat(64))]),
+        projected_config_digest: "c".repeat(64),
+        profile: "dev".to_string(),
+        features: vec!["default".to_string()],
+    };
+
+    let lease1 = WorkerLease {
+        claim_id: "claim-1".to_string(),
+        generation: 1,
+        pod_uid: "pod-1".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+
+    // Initial snapshot with `src/lib.rs`, `build.rs`, `data/input.txt`, and `obsolete.rs`.
+    let (e_build, b_build) = make_entry(
+        "build.rs",
+        b"fn main() { println!(\"cargo:rerun-if-changed=data/input.txt\"); }\n",
+    );
+    let (e_input1, b_input1) = make_entry("data/input.txt", b"v1\n");
+    let (e_obs, b_obs) = make_entry("obsolete.rs", b"// delete me\n");
+    let (e_lib, b_lib) = make_entry("src/lib.rs", b"pub fn x() -> u32 { 1 }\n");
+
+    let entries1 = vec![e_build.clone(), e_input1, e_obs, e_lib.clone()];
+    let blobs1: BTreeMap<String, Vec<u8>> = [b_build.clone(), b_input1, b_obs, b_lib.clone()]
+        .into_iter()
+        .collect();
+
+    let t0: u128 = 1_750_000_000_000_000_000;
+    let rec1 = reconstructor
+        .reconstruct(&lease1, &affinity, &entries1, &blobs1, &FixedClock(t0))
+        .unwrap();
+    assert_eq!(rec1.written_paths.len(), 4);
+    assert!(rec1.invalidated_reasons.is_empty());
+
+    // Place a warm build artifact marker inside `/state/target` to observe invalidation behavior.
+    fs::write(paths.target_dir().join("warm.fingerprint"), "warm").unwrap();
+    let t_build_done = t0 + 5_000_000; // +5 ms
+    reconstructor
+        .record_build_completed(&FixedClock(t_build_done))
+        .unwrap();
+
+    let lib_mtime_before = FileTime::from_last_modification_time(
+        &fs::metadata(paths.workspace_dir.join("src/lib.rs")).unwrap(),
+    );
+
+    // Snapshot 2: worker clock steps BACKWARD by 60 seconds (NTP skew!), `data/input.txt` changes,
+    // `obsolete.rs` deleted, `renamed.rs` added, `src/lib.rs` unchanged!
+    let (e_input2, b_input2) = make_entry("data/input.txt", b"v2-changed\n");
+    let (e_renamed, b_renamed) = make_entry("renamed.rs", b"pub fn r() {}\n");
+    let entries2 = vec![e_build, e_input2, e_renamed, e_lib];
+    let blobs2: BTreeMap<String, Vec<u8>> =
+        [b_build, b_input2, b_renamed, b_lib].into_iter().collect();
+    let lease2 = WorkerLease {
+        claim_id: "claim-2".to_string(),
+        generation: 2,
+        pod_uid: "pod-1".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+    let skewed_back_clock = FixedClock(t0 - 60_000_000_000);
+    let rec2 = reconstructor
+        .reconstruct(&lease2, &affinity, &entries2, &blobs2, &skewed_back_clock)
+        .unwrap();
+
+    assert!(rec2.invalidated_reasons.is_empty());
+    assert!(paths.target_dir().join("warm.fingerprint").exists());
+    assert!(!paths.workspace_dir.join("obsolete.rs").exists());
+    assert_eq!(rec2.deleted_paths, vec!["obsolete.rs"]);
+    assert_eq!(rec2.unchanged_paths, vec!["build.rs", "src/lib.rs"]);
+    assert_eq!(rec2.written_paths, vec!["data/input.txt", "renamed.rs"]);
+
+    // Unchanged `src/lib.rs` keeps exact prior mtime untouched!
+    let lib_mtime_after = FileTime::from_last_modification_time(
+        &fs::metadata(paths.workspace_dir.join("src/lib.rs")).unwrap(),
+    );
+    assert_eq!(lib_mtime_before, lib_mtime_after);
+
+    // Modified `build.rs` input (`data/input.txt`) advances monotonically to >= last_build_mtime + 1ms!
+    let input_mtime = FileTime::from_last_modification_time(
+        &fs::metadata(paths.workspace_dir.join("data/input.txt")).unwrap(),
+    );
+    let expected_min_ns = t_build_done + MONOTONIC_MTIME_STEP_NS;
+    let actual_input_ns = u128::try_from(input_mtime.unix_seconds()).unwrap() * 1_000_000_000
+        + u128::from(input_mtime.nanoseconds());
+    assert!(
+        actual_input_ns >= expected_min_ns,
+        "modified build.rs input mtime {actual_input_ns} < {expected_min_ns}"
+    );
+
+    // Stale fencing generation rejected!
+    let stale_lease = WorkerLease {
+        claim_id: "claim-stale".to_string(),
+        generation: 1,
+        pod_uid: "pod-1".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+    assert!(
+        reconstructor
+            .reconstruct(&stale_lease, &affinity, &entries2, &blobs2, &FixedClock(t0))
+            .is_err()
+    );
+
+    // Branch + writer + affinity discontinuity invalidates `/state/{target,build}`!
+    let mut new_affinity = affinity;
+    new_affinity.profile = "release".to_string();
+    let lease3 = WorkerLease {
+        claim_id: "claim-3".to_string(),
+        generation: 3,
+        pod_uid: "pod-2".to_string(),
+        branch_id: Some("feat/next".to_string()),
+    };
+    let rec3 = reconstructor
+        .reconstruct(&lease3, &new_affinity, &entries2, &blobs2, &FixedClock(t0))
+        .unwrap();
+    assert!(
+        rec3.invalidated_reasons
+            .contains(&StateInvalidationReason::AffinityKeyChanged)
+    );
+    assert!(
+        rec3.invalidated_reasons
+            .contains(&StateInvalidationReason::BranchDiscontinuity)
+    );
+    assert!(
+        rec3.invalidated_reasons
+            .contains(&StateInvalidationReason::WriterDiscontinuity)
+    );
+    assert!(
+        !paths.target_dir().join("warm.fingerprint").exists(),
+        "/state/target must be invalidated on discontinuity"
+    );
+
+    // Clean credential-free worker dev-shell env builder + credential file guard + CARGO_HOME override detection.
+    let mut inherited = BTreeMap::new();
+    inherited.insert("PATH".to_string(), "/nix/store/bin".to_string());
+    inherited.insert("CARGO_HOME".to_string(), "/home/example/.cargo".to_string());
+    inherited.insert("RUSTFLAGS".to_string(), "-C target-cpu=native".to_string());
+    inherited.insert(
+        "SCCACHE_SERVER_UDS".to_string(),
+        "/run/user/1000/sccache.sock".to_string(),
+    );
+    inherited.insert("GITHUB_TOKEN".to_string(), "ghp_secret".to_string());
+
+    let worker_env = BTreeMap::from([("CARGO_BUILD_JOBS".to_string(), "8".to_string())]);
+    let prepared =
+        prepare_worker_dev_shell_env(&paths, &inherited, &worker_env, None, None).unwrap();
+    assert_eq!(
+        prepared.env.get("HOME").unwrap(),
+        &paths.home_dir().display().to_string()
+    );
+    assert_eq!(
+        prepared.env.get("XDG_CACHE_HOME").unwrap(),
+        &paths.cache_dir().display().to_string()
+    );
+    assert_eq!(
+        prepared.env.get("CARGO_TARGET_DIR").unwrap(),
+        &paths.target_dir().display().to_string()
+    );
+    assert_eq!(
+        prepared.env.get("CARGO_BUILD_BUILD_DIR").unwrap(),
+        &paths.build_dir().display().to_string()
+    );
+    assert!(!prepared.env.contains_key("RUSTFLAGS"));
+    assert!(!prepared.env.contains_key("CARGO_HOME"));
+    assert!(!prepared.env.contains_key("SCCACHE_SERVER_UDS"));
+    assert!(!prepared.env.contains_key("GITHUB_TOKEN"));
+
+    // Credential file present before cargo-home-hook MUST fail closed!
+    fs::write(
+        paths.home_dir().join("credentials.toml"),
+        "token = \"leak\"",
+    )
+    .unwrap();
+    assert!(verify_zero_credential_files(&paths.home_dir()).is_err());
+    assert!(prepare_worker_dev_shell_env(&paths, &inherited, &worker_env, None, None).is_err());
+    fs::remove_file(paths.home_dir().join("credentials.toml")).unwrap();
+
+    // Project-owned CARGO_HOME override detection.
+    let mut post_ok = BTreeMap::new();
+    post_ok.insert(
+        "CARGO_HOME".to_string(),
+        format!(
+            "{}/harbor-rs/cargo-config-deadbeef",
+            paths.cache_dir().display()
+        ),
+    );
+    assert!(detect_project_cargo_home_override(&post_ok, &paths).is_none());
+
+    let mut post_override = BTreeMap::new();
+    post_override.insert(
+        "CARGO_HOME".to_string(),
+        "/workspace/demo/.cargo-home".to_string(),
+    );
+    assert_eq!(
+        detect_project_cargo_home_override(&post_override, &paths).as_deref(),
+        Some("/workspace/demo/.cargo-home")
+    );
+}
+
+// ===========================================================================
+// 3. Lossless `toml_edit` Projection Across All §2.3 Patterns
+// ===========================================================================
+
+#[test]
+fn cargo_config_projection_covers_all_section_2_3_patterns_and_cli_json() {
+    // Worker parallelism formula: max(1, min(floor(cpuMillis/1000), floor(usableMiB/2048)))
+    assert_eq!(
+        compute_worker_jobs(&WorkerCapacity {
+            cpu_millis: 16_000,
+            usable_mib: 12_288, // floor(12288/2048) = 6
+            memory_heavy_profile_cap: None,
+            explicit_cli_jobs: None,
+        }),
+        6
+    );
+    assert_eq!(
+        compute_worker_jobs(&WorkerCapacity {
+            cpu_millis: 16_000,
+            usable_mib: 32_768,
+            memory_heavy_profile_cap: Some(4),
+            explicit_cli_jobs: Some(3),
+        }),
+        3
+    );
+    assert_eq!(
+        compute_worker_jobs(&WorkerCapacity {
+            cpu_millis: 500,
+            usable_mib: 1024,
+            memory_heavy_profile_cap: None,
+            explicit_cli_jobs: None,
+        }),
+        1
+    );
+
+    let caps_mold = HarborToolchainCapabilities {
+        native_linux_triple: "x86_64-unknown-linux-gnu".to_string(),
+        supplies_verified_clang_mold: true,
+        generated_mold_flags: vec!["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()],
+        custom_abi_requirement: false,
+    };
+
+    // 1. Two-job clamp config: jobs = 2 stripped, comments preserved, ZERO RUSTFLAGS emitted.
+    {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        let orig = "# two-job clamp\n[build]\njobs = 2\n";
+        fs::write(dir.path().join(".cargo/config.toml"), orig).unwrap();
+        let report = project_cargo_configs(
+            dir.path(),
+            dir.path(),
+            &WorkerCapacity::default(),
+            &caps_mold,
+        )
+        .unwrap();
+        assert!(report.eligible_for_remote);
+        assert_eq!(report.worker_jobs, 16);
+        assert!(!report.worker_env.contains_key("RUSTFLAGS"));
+        assert_eq!(report.worker_env.get("CARGO_BUILD_JOBS").unwrap(), "16");
+        assert_eq!(report.worker_env.get("NEXTEST_TEST_THREADS").unwrap(), "16");
+        assert_eq!(report.worker_env.get("NUM_JOBS").unwrap(), "16");
+        assert!(report.removed_keys.iter().any(|k| k.key == "build.jobs"));
+        assert!(
+            report.files[0]
+                .projected_content
+                .contains("# two-job clamp")
+        );
+        assert!(!report.files[0].projected_content.contains("jobs = 2"));
+        // Read-only: local checkout file MUST remain byte-identical!
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".cargo/config.toml")).unwrap(),
+            orig
+        );
+    }
+
+    // 2. Multi-target mold config: jobs = 8, linker = "gcc", -fuse-ld=mold deduped while preserving -Wl,-rpath,$ORIGIN,
+    //    Windows MSVC rust-lld, Android NDK, [resolver], and comments.
+    {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        let mold_rpath_toml = r#"# multi-target mold config
+[build]
+jobs = 8
+
+[target.x86_64-unknown-linux-gnu]
+linker = "gcc"
+rustflags = [
+  "-C",
+  "link-arg=-fuse-ld=mold",
+  "-C",
+  "link-arg=-Wl,-rpath,$ORIGIN",
+]
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = []
+
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[resolver]
+incompatible-rust-versions = "allow"
+"#;
+        fs::write(dir.path().join(".cargo/config.toml"), mold_rpath_toml).unwrap();
+        let report = project_cargo_configs(
+            dir.path(),
+            dir.path(),
+            &WorkerCapacity::default(),
+            &caps_mold,
+        )
+        .unwrap();
+        assert!(report.eligible_for_remote);
+        let projected = &report.files[0].projected_content;
+        assert!(!projected.contains("jobs = 8"));
+        assert!(!projected.contains("linker = \"gcc\""));
+        assert!(!projected.contains("link-arg=-fuse-ld=mold"));
+        assert!(projected.contains("link-arg=-Wl,-rpath,$ORIGIN"));
+        assert!(projected.contains("linker = \"rust-lld\""));
+        assert!(projected.contains("max-page-size=16384"));
+        assert!(projected.contains("incompatible-rust-versions = \"allow\""));
+        assert!(projected.contains("# multi-target mold config"));
+        assert_eq!(report.removed_keys.len(), 3);
+
+        // When Harbor does NOT supply clang/mold (or custom ABI requirement), leave gcc & mold untouched!
+        let caps_no_mold = HarborToolchainCapabilities {
+            native_linux_triple: "x86_64-unknown-linux-gnu".to_string(),
+            supplies_verified_clang_mold: false,
+            generated_mold_flags: Vec::new(),
+            custom_abi_requirement: false,
+        };
+        let report_no_mold = project_cargo_configs(
+            dir.path(),
+            dir.path(),
+            &WorkerCapacity::default(),
+            &caps_no_mold,
+        )
+        .unwrap();
+        assert!(
+            report_no_mold.files[0]
+                .projected_content
+                .contains("linker = \"gcc\"")
+        );
+        assert!(
+            report_no_mold.files[0]
+                .projected_content
+                .contains("link-arg=-fuse-ld=mold")
+        );
+    }
+
+    // 3. Semantic preservation: tokio_unstable, wasm32, thumbv8m, MSVC crt-static,
+    //    [alias], [patch.crates-io], [source.*], and [profile.dev].
+    {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        fs::create_dir_all(dir.path().join("vendor")).unwrap();
+        fs::create_dir_all(dir.path().join("patches/foo")).unwrap();
+        let semantic_toml = r#"[build]
+rustflags = ["--cfg", "tokio_unstable"]
+
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "web_sys_unstable_apis", '--cfg', 'getrandom_backend="wasm_js"']
+
+[target.thumbv8m.main-none-eabihf]
+rustflags = ["-C", "panic=abort", "-C", "target-cpu=cortex-m33"]
+
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+xtask = "run --quiet --package modde-xtask --"
+
+[patch.crates-io]
+foo = { path = "patches/foo" }
+
+[source.vendored-sources]
+directory = "vendor"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+"#;
+        fs::write(dir.path().join(".cargo/config.toml"), semantic_toml).unwrap();
+        let report = project_cargo_configs(
+            dir.path(),
+            dir.path(),
+            &WorkerCapacity::default(),
+            &caps_mold,
+        )
+        .unwrap();
+        assert!(
+            report.eligible_for_remote,
+            "conflicts: {:?}",
+            report.conflicts
+        );
+        assert!(report.removed_keys.is_empty());
+        assert!(!report.files[0].changed);
+        assert_eq!(report.files[0].projected_content, semantic_toml);
+        assert_eq!(report.configured_aliases, vec!["xtask"]);
+
+        // CLI `harbor-rs offload project-config --json` parity test.
+        let cli_out = AssertCommand::cargo_bin("harbor-rs")
+            .unwrap()
+            .args([
+                "offload",
+                "project-config",
+                "--json",
+                "--workspace-root",
+                dir.path().to_str().unwrap(),
+                "--working-dir",
+                dir.path().to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let json: serde_json::Value = serde_json::from_slice(&cli_out).unwrap();
+        assert_eq!(json["schemaVersion"], 1);
+        assert_eq!(json["eligibleForRemote"], true);
+        assert_eq!(json["originalDigest"], json["projectedDigest"]);
+    }
+
+    // 4. Legacy `.cargo/config` precedence + external `include` rejection + `target.*.runner` conflict.
+    {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        fs::write(
+            dir.path().join(".cargo/config"),
+            "include = [\"../../outside.toml\"]\n[target.x86_64-unknown-linux-gnu]\nrunner = \"qemu-x86_64\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join(".cargo/config.toml"), "[build]\njobs = 2\n").unwrap();
+
+        let report = project_cargo_configs(
+            dir.path(),
+            dir.path(),
+            &WorkerCapacity::default(),
+            &caps_mold,
+        )
+        .unwrap();
+        assert!(!report.eligible_for_remote);
+        assert!(
+            report
+                .discovered_files
+                .iter()
+                .any(|d| d.legacy_format && d.shadowed_by.is_none())
+        );
+        assert!(
+            report
+                .discovered_files
+                .iter()
+                .any(|d| !d.legacy_format && d.shadowed_by.as_deref() == Some(".cargo/config"))
+        );
+        assert!(report.conflicts.iter().any(|c| c.key == "include"));
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .any(|c| c.key == "target.x86_64-unknown-linux-gnu.runner")
+        );
+    }
+}
+
+// ===========================================================================
+// 4. Nextest Partition Reconciliation, Diagnostics Rewrite & Verified ELF Execution
+// ===========================================================================
+
+#[test]
+fn nextest_host_affinity_partitioning_reconciliation_and_blocked_fixtures() {
+    let nextest_json = r#"{
+      "rust-suites": {
+        "queryfabric::unit": {
+          "package-name": "queryfabric",
+          "binary-id": "queryfabric::unit",
+          "binary-name": "unit",
+          "testcases": {
+            "pure_planner_join": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "pure_sql_parser": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "dbus_session_probe": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "oo7_keyring_unlock": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "fido2_nitrokey_touch": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "wayland_vulkan_surface": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "adb_usb_forward": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "hwmon_temp_sensor": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "systemd_user_unit_reload": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "cgroup_psi_stall": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "local_postgres_roundtrip": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "clickhouse_ingest_local": { "kind": "test", "ignored": false, "filter-match": { "status": "matches" } },
+            "ignored_heavy_bench": { "kind": "test", "ignored": true, "filter-match": { "status": "matches" } },
+            "filtered_out_case": { "kind": "test", "ignored": false, "filter-match": { "status": "mismatch" } }
+          }
+        }
+      }
+    }"#;
+
+    let listed = parse_nextest_list_json(nextest_json).unwrap();
+    let policy = HostAffinityPolicy::embedded_v1();
+
+    // Unknown repo stays 100% host-local!
+    let unknown_cls = policy.classify("caniko/unclassified-repo", "pkg::unit", "pure_math");
+    assert_eq!(unknown_cls.affinity, TestAffinity::HostLocal);
+
+    // Approved pilot repo (`caniko/queryfabric`): pure tests go remote, ALL 10 hard-deny categories stay local!
+    let mut all_fixtures = StaticFixtureProbe::default();
+    for f in [
+        LocalFixtureKind::Dbus,
+        LocalFixtureKind::KeyringOo7,
+        LocalFixtureKind::Fido2Nitrokey,
+        LocalFixtureKind::WaylandX11Vulkan,
+        LocalFixtureKind::AdbUsb,
+        LocalFixtureKind::SysfsHwmon,
+        LocalFixtureKind::SystemdUser,
+        LocalFixtureKind::CgroupsPsi,
+        LocalFixtureKind::LocalPostgres,
+        LocalFixtureKind::LocalClickHouse,
+    ] {
+        all_fixtures.available.insert(f);
+    }
+
+    let plan = partition_nextest_inventory(
+        "github.com/caniko/queryfabric",
+        &listed,
+        IgnoredPolicy::Default,
+        &policy,
+        &all_fixtures,
+    );
+    assert_eq!(plan.requested_inventory.len(), 12); // excludes ignored + mismatch
+    assert_eq!(plan.remote_tests.len(), 2);
+    assert_eq!(plan.local_tests.len(), 10);
+    assert!(plan.blocked_tests.is_empty());
+
+    // Disjoint + exact inventory equality passes.
+    let rec_ok = reconcile_partitions(&plan, &plan.remote_tests, &plan.local_tests, 0, 0).unwrap();
+    assert_eq!(rec_ok.status, ReconciliationStatus::Passed);
+    assert_eq!(rec_ok.exit_code, 0);
+
+    // Overlap between executed_remote and executed_local MUST error!
+    let mut overlapping_local = plan.local_tests.clone();
+    overlapping_local.insert(TestId {
+        binary_id: "queryfabric::unit".to_string(),
+        test_name: "pure_sql_parser".to_string(),
+    });
+    assert!(reconcile_partitions(&plan, &plan.remote_tests, &overlapping_local, 0, 0).is_err());
+
+    // Missing test MUST fail!
+    let mut missing_remote = plan.remote_tests.clone();
+    missing_remote.remove(&TestId {
+        binary_id: "queryfabric::unit".to_string(),
+        test_name: "pure_sql_parser".to_string(),
+    });
+    let rec_missing =
+        reconcile_partitions(&plan, &missing_remote, &plan.local_tests, 0, 0).unwrap();
+    assert_eq!(rec_missing.status, ReconciliationStatus::Failed);
+    assert_ne!(rec_missing.exit_code, 0);
+    assert_eq!(rec_missing.missing.len(), 1);
+
+    // Missing local Postgres fixture MUST report `Blocked` (non-zero), NEVER passed!
+    let mut missing_pg = all_fixtures;
+    missing_pg
+        .available
+        .remove(&LocalFixtureKind::LocalPostgres);
+    let plan_blocked = partition_nextest_inventory(
+        "github.com/caniko/queryfabric",
+        &listed,
+        IgnoredPolicy::Default,
+        &policy,
+        &missing_pg,
+    );
+    assert_eq!(plan_blocked.blocked_tests.len(), 1);
+    assert_eq!(
+        plan_blocked.blocked_tests[0].missing_fixture,
+        LocalFixtureKind::LocalPostgres
+    );
+    let rec_blocked = reconcile_partitions(
+        &plan_blocked,
+        &plan_blocked.remote_tests,
+        &plan_blocked.local_tests,
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(rec_blocked.status, ReconciliationStatus::Blocked);
+    assert_ne!(rec_blocked.exit_code, 0);
+}
+
+#[test]
+fn diagnostics_prefix_rewrite_preserves_json_spans_and_forbids_check_artifacts() {
+    let local_root = Path::new("/work/example/workspace");
+    let diag = serde_json::json!({
+        "reason": "compiler-message",
+        "package_id": "path+file:///workspace/queryfabric#0.1.0",
+        "manifest_path": "/workspace/queryfabric/Cargo.toml",
+        "target": { "src_path": "/workspace/queryfabric/src/lib.rs" },
+        "message": {
+            "rendered": "error: boom\n --> /workspace/queryfabric/src/lib.rs:12:5\nother: /workspace/queryfabric-other/src/lib.rs",
+            "spans": [{
+                "file_name": "/workspace/queryfabric/src/lib.rs",
+                "byte_start": 100,
+                "byte_end": 120,
+                "line_start": 12,
+                "column_start": 5
+            }]
+        }
+    });
+
+    let rewritten = rewrite_json_diagnostic(&diag, "/workspace/queryfabric", local_root);
+    assert_eq!(
+        rewritten["manifest_path"],
+        "/work/example/workspace/Cargo.toml"
+    );
+    assert_eq!(
+        rewritten["target"]["src_path"],
+        "/work/example/workspace/src/lib.rs"
+    );
+    assert_eq!(
+        rewritten["message"]["spans"][0]["file_name"],
+        "/work/example/workspace/src/lib.rs"
+    );
+    assert_eq!(rewritten["message"]["spans"][0]["byte_start"], 100);
+    assert_eq!(rewritten["message"]["spans"][0]["byte_end"], 120);
+    let rendered = rewritten["message"]["rendered"].as_str().unwrap();
+    assert!(rendered.contains("/work/example/workspace/src/lib.rs:12:5"));
+    // Adjacent prefix `/workspace/queryfabric-other` MUST NOT be corrupted!
+    assert!(rendered.contains("/workspace/queryfabric-other/src/lib.rs"));
+
+    let plain = rewrite_stream_line(
+        "warning at /workspace/queryfabric/src/main.rs:4",
+        "/workspace/queryfabric",
+        local_root,
+    );
+    assert_eq!(plain, "warning at /work/example/workspace/src/main.rs:4");
+
+    // Zero artifact bytes guard on check / clippy / nextest!
+    let rogue_event = EventRecord {
+        seq: 1,
+        stream: EventStreamKind::Artifact,
+        payload: serde_json::json!({"name": "bad"}),
+    };
+    for op in [
+        OffloadOperation::CargoCheck,
+        OffloadOperation::CargoClippy,
+        OffloadOperation::CargoNextest,
+    ] {
+        assert!(validate_event_for_operation(op, &rogue_event).is_err());
+        let bad_terminal = TerminalResult {
+            exit_code: 0,
+            state: RequestState::Succeeded,
+            manifest_digest: "a".repeat(64),
+            toolchain_digest: "b".repeat(64),
+            worker_digest: "c".repeat(64),
+            pod_uid: "pod-1".to_string(),
+            sandboxed: false,
+            advisory: true,
+            peak_rss_bytes: 100,
+            artifacts: vec![ArtifactDescriptor {
+                name: "unexpected".to_string(),
+                rel_path: "debug/unexpected".to_string(),
+                sha256: "d".repeat(64),
+                size: 10,
+                elf_interp: None,
+                nix_store_requisites: Vec::new(),
+                owner: None,
+                system: None,
+                arch: None,
+                required_cpu_features: Vec::new(),
+                signature: None,
+            }],
+            realized_paths: Vec::new(),
+            report_json: None,
+        };
+        assert!(
+            validate_terminal_for_operation(op, &bad_terminal, &"a".repeat(64), Some("pod-1"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn artifact_verification_checks_elf_abi_digest_cpu_features_and_nix_store_requisites() {
+    let interp_root = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc-2.40";
+    let interp = format!("{interp_root}/lib/ld-linux-x86-64.so.2");
+    let runpath_root = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-lib-14.2";
+    let rpath_root = "/nix/store/cccccccccccccccccccccccccccccccc-zlib-1.3";
+
+    let host_machine = match std::env::consts::ARCH {
+        "aarch64" => goblin::elf::header::EM_AARCH64,
+        _ => goblin::elf::header::EM_X86_64,
+    };
+    let wrong_machine = if host_machine == goblin::elf::header::EM_X86_64 {
+        goblin::elf::header::EM_AARCH64
+    } else {
+        goblin::elf::header::EM_X86_64
+    };
+
+    let valid_elf = build_synthetic_elf64(
+        host_machine,
+        &interp,
+        &format!("{runpath_root}/lib"),
+        &format!("{rpath_root}/lib"),
+    );
+    let inspected = inspect_elf_bytes(&valid_elf).unwrap();
+    assert_eq!(inspected.interpreter.as_deref(), Some(interp.as_str()));
+    assert!(inspected.nix_store_roots.contains(interp_root));
+    assert!(inspected.nix_store_roots.contains(runpath_root));
+    assert!(inspected.nix_store_roots.contains(rpath_root));
+
+    let (kp, sig_verifier) = test_ed25519_signer("gateway-k1");
+    let manifest_digest = "e".repeat(64);
+    let sha = sha256_hex(&valid_elf);
+    let mut desc = ArtifactDescriptor {
+        name: "demo-app".to_string(),
+        rel_path: "release/demo-app".to_string(),
+        sha256: sha.clone(),
+        size: valid_elf.len() as u64,
+        elf_interp: Some(interp.clone()),
+        nix_store_requisites: vec![
+            interp_root.to_string(),
+            runpath_root.to_string(),
+            rpath_root.to_string(),
+        ],
+        owner: Some("can".to_string()),
+        system: Some(HostRuntimeSpec::detect_local().system),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        required_cpu_features: Vec::new(),
+        signature: None,
+    };
+    let mut terminal = TerminalResult {
+        exit_code: 0,
+        state: RequestState::Succeeded,
+        manifest_digest: manifest_digest.clone(),
+        toolchain_digest: "0".repeat(64),
+        worker_digest: "1".repeat(64),
+        pod_uid: "pod-1".to_string(),
+        sandboxed: false,
+        advisory: true,
+        peak_rss_bytes: 4096,
+        artifacts: Vec::new(),
+        realized_paths: Vec::new(),
+        report_json: None,
+    };
+    desc.signature = Some(sign_test_artifact(
+        &kp,
+        "gateway-k1",
+        &manifest_digest,
+        &terminal,
+        &desc,
+    ));
+    terminal.artifacts = vec![desc.clone()];
+
+    let mut host = HostRuntimeSpec::detect_local();
+    host.expected_owner = Some("can".to_string());
+    host.require_signature = true;
+
+    let verifier = AllowListNixVerifier {
+        allowed: BTreeSet::from([
+            interp_root.to_string(),
+            runpath_root.to_string(),
+            rpath_root.to_string(),
+        ]),
+        allow_synthetic_interp: true,
+    };
+    let cache_root = tempdir().unwrap();
+    let fake_workspace = tempdir().unwrap();
+
+    // Valid artifact installs atomically under `<cache_root>/<sha256>/demo-app`.
+    let installed = verify_and_install_artifact_bytes(
+        &manifest_digest,
+        &terminal,
+        &desc,
+        &valid_elf,
+        true,
+        &host,
+        &sig_verifier,
+        &verifier,
+        cache_root.path(),
+        fake_workspace.path(),
+    )
+    .unwrap();
+    assert_eq!(
+        installed.installed_path,
+        cache_root.path().join(&sha).join("demo-app")
+    );
+    assert!(installed.installed_path.is_file());
+
+    // 1. Byte corruption refused!
+    let mut corrupt = valid_elf.clone();
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &terminal,
+            &desc,
+            &corrupt,
+            true,
+            &host,
+            &sig_verifier,
+            &verifier,
+            cache_root.path(),
+            fake_workspace.path(),
+        )
+        .is_err()
+    );
+
+    // 2. ABI mismatch (`EM_AARCH64` on `x86_64`) refused!
+    let wrong_abi_elf = build_synthetic_elf64(
+        wrong_machine,
+        &interp,
+        &format!("{runpath_root}/lib"),
+        &format!("{rpath_root}/lib"),
+    );
+    let mut wrong_abi_desc = desc.clone();
+    wrong_abi_desc.sha256 = sha256_hex(&wrong_abi_elf);
+    wrong_abi_desc.size = wrong_abi_elf.len() as u64;
+    wrong_abi_desc.signature = Some(sign_test_artifact(
+        &kp,
+        "gateway-k1",
+        &manifest_digest,
+        &terminal,
+        &wrong_abi_desc,
+    ));
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &terminal,
+            &wrong_abi_desc,
+            &wrong_abi_elf,
+            true,
+            &host,
+            &sig_verifier,
+            &verifier,
+            cache_root.path(),
+            fake_workspace.path(),
+        )
+        .is_err()
+    );
+
+    // 3. Missing / unsigned `/nix/store/*` requisite refused!
+    let incomplete_verifier = AllowListNixVerifier {
+        allowed: BTreeSet::from([interp_root.to_string(), runpath_root.to_string()]),
+        allow_synthetic_interp: true,
+    };
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &terminal,
+            &desc,
+            &valid_elf,
+            true,
+            &host,
+            &sig_verifier,
+            &incomplete_verifier,
+            cache_root.path(),
+            fake_workspace.path(),
+        )
+        .is_err()
+    );
+
+    // 4. Missing required CPU feature refused!
+    let mut cpu_desc = desc.clone();
+    cpu_desc.required_cpu_features = vec!["nonexistent_future_simd_999".to_string()];
+    cpu_desc.signature = Some(sign_test_artifact(
+        &kp,
+        "gateway-k1",
+        &manifest_digest,
+        &terminal,
+        &cpu_desc,
+    ));
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &terminal,
+            &cpu_desc,
+            &valid_elf,
+            true,
+            &host,
+            &sig_verifier,
+            &verifier,
+            cache_root.path(),
+            fake_workspace.path(),
+        )
+        .is_err()
+    );
+
+    // 5. Forbidden Cargo intermediate artifact (`.rmeta` / `deps/`) refused!
+    let mut rmeta_desc = desc.clone();
+    rmeta_desc.rel_path = "debug/deps/libdemo.rmeta".to_string();
+    rmeta_desc.signature = Some(sign_test_artifact(
+        &kp,
+        "gateway-k1",
+        &manifest_digest,
+        &terminal,
+        &rmeta_desc,
+    ));
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &terminal,
+            &rmeta_desc,
+            &valid_elf,
+            true,
+            &host,
+            &sig_verifier,
+            &verifier,
+            cache_root.path(),
+            fake_workspace.path(),
+        )
+        .is_err()
+    );
+
+    // 6. Owner mismatch & source manifest mismatch refused!
+    assert!(
+        verify_and_install_artifact_bytes(
+            &"f".repeat(64),
+            &terminal,
+            &desc,
+            &valid_elf,
+            true,
+            &host,
+            &sig_verifier,
+            &verifier,
+            cache_root.path(),
+            fake_workspace.path(),
+        )
+        .is_err()
+    );
+    let mut wrong_owner = desc;
+    wrong_owner.owner = Some("mallory".to_string());
+    wrong_owner.signature = Some(sign_test_artifact(
+        &kp,
+        "gateway-k1",
+        &manifest_digest,
+        &terminal,
+        &wrong_owner,
+    ));
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &terminal,
+            &wrong_owner,
+            &valid_elf,
+            true,
+            &host,
+            &sig_verifier,
+            &verifier,
+            cache_root.path(),
+            fake_workspace.path(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn end_to_end_remote_cargo_run_keeps_post_dash_args_local_and_executes_verified_elf() {
+    // Use a genuine native Linux ELF binary (`sh`) so local execution runs with post-`--` args in local cwd!
+    let real_elf_path = which::which("sh").expect("locate native ELF `sh` binary");
+    let real_elf_bytes = fs::read(&real_elf_path).unwrap();
+    assert!(real_elf_bytes.starts_with(b"\x7fELF"));
+    let real_sha = sha256_hex(&real_elf_bytes);
+    let inspected = inspect_elf_bytes(&real_elf_bytes).unwrap();
+
+    let repo_dir = tempdir().unwrap();
+    init_cargo_git_repo(repo_dir.path());
+    let uid = current_effective_uid();
+    let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+    let desc_dir = tempdir().unwrap();
+    let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+    let cache_dir = tempdir().unwrap();
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (kp, sig_verifier) = test_ed25519_signer("run-k1");
+    let host_runtime = HostRuntimeSpec::detect_production();
+    let expected_owner_srv = host_runtime.expected_owner.clone();
+    let expected_system_srv = host_runtime.system.clone();
+    let real_elf_srv = real_elf_bytes;
+    let real_sha_srv = real_sha;
+    let interp_srv = inspected.interpreter.clone();
+    let reqs_srv: Vec<String> = inspected.nix_store_roots.into_iter().collect();
+
+    let server = thread::spawn(move || {
+        let mut req_id = String::new();
+        let mut manifest_digest = String::new();
+        for conn in listener.incoming().take(6) {
+            let mut stream = conn.unwrap();
+            let Some((method, path, _headers, body)) = read_mock_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "POST" && path == "/v1/reservations" {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                req_id = v["requestId"].as_str().unwrap().to_string();
+                let resp = serde_json::json!({
+                    "requestId": req_id,
+                    "claimId": "claim-run",
+                    "generation": 1,
+                    "poolId": "pool-cpu-1",
+                    "grantedFeatures": [],
+                    "sandboxed": false,
+                    "expiresAt": "2026-12-23T01:00:00Z",
+                    "deadlineMonoMs": 60000,
+                    "state": "reserved",
+                    "builderTunnel": null,
+                    "reason": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    201,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "POST" && path.ends_with("/source/manifest") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                manifest_digest = v["manifestDigest"].as_str().unwrap().to_string();
+                let missing: Vec<String> = v["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|e| e["sha256"].as_str().map(ToString::to_string))
+                    .collect();
+                let resp = serde_json::json!({ "missingDigests": missing, "staged": false });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "PUT" && path.ends_with("/source/blobs") {
+                let decoded = decode_blob_stream(&body).unwrap();
+                assert!(!decoded.is_empty());
+                let resp = serde_json::json!({
+                    "state": "staged",
+                    "manifestDigest": manifest_digest
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "POST" && path.ends_with("/start") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["operation"], "cargo-run");
+                // Post-`--` arguments MUST NEVER be transmitted over the wire!
+                let argv: Vec<&str> = v["argv"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect();
+                assert!(!argv.contains(&"--secret-local-flag"));
+                assert!(!argv.contains(&"local-value"));
+
+                let resp = serde_json::json!({
+                    "requestId": req_id,
+                    "claimId": "claim-run",
+                    "generation": 1,
+                    "state": "running",
+                    "podUid": "pod-run-1",
+                    "builderTunnel": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "GET" && path.contains("/events") {
+                let mut art = ArtifactDescriptor {
+                    name: "demo-true".to_string(),
+                    rel_path: "debug/demo-true".to_string(),
+                    sha256: real_sha_srv.clone(),
+                    size: real_elf_srv.len() as u64,
+                    elf_interp: interp_srv.clone(),
+                    nix_store_requisites: reqs_srv.clone(),
+                    owner: expected_owner_srv.clone(),
+                    system: Some(expected_system_srv.clone()),
+                    arch: Some(std::env::consts::ARCH.to_string()),
+                    required_cpu_features: Vec::new(),
+                    signature: None,
+                };
+                let mut term = TerminalResult {
+                    exit_code: 0,
+                    state: RequestState::Succeeded,
+                    manifest_digest: manifest_digest.clone(),
+                    toolchain_digest: "0".repeat(64),
+                    worker_digest: "1".repeat(64),
+                    pod_uid: "pod-run-1".to_string(),
+                    sandboxed: false,
+                    advisory: true,
+                    peak_rss_bytes: 8192,
+                    artifacts: Vec::new(),
+                    realized_paths: Vec::new(),
+                    report_json: None,
+                };
+                art.signature = Some(sign_test_artifact(
+                    &kp,
+                    "run-k1",
+                    &manifest_digest,
+                    &term,
+                    &art,
+                ));
+                term.artifacts = vec![art];
+                let ev = serde_json::json!({
+                    "seq": 1,
+                    "stream": "terminal",
+                    "payload": term,
+                });
+                let ndjson = format!("{}\n", serde_json::to_string(&ev).unwrap());
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/x-ndjson",
+                    ndjson.as_bytes(),
+                );
+            } else if method == "GET" && path.ends_with(&format!("/artifacts/{real_sha_srv}")) {
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/octet-stream",
+                    &real_elf_srv,
+                );
+                break;
+            }
+        }
+    });
+
+    let args = OffloadArgs {
+        local_only: false,
+        require_feature: Vec::new(),
+        include_untracked: Vec::new(),
+        fetch_artifacts: false,
+        command: OffloadCommand::Cargo(CargoOffloadArgs {
+            subcommand: "run".to_string(),
+            args: vec![
+                "--bin".to_string(),
+                "demo-true".to_string(),
+                "--".to_string(),
+                "-c".to_string(),
+                "printf '%s:%s' \"$1\" \"$2\" > local-run-proof.txt".to_string(),
+                "_".to_string(),
+                "--secret-local-flag".to_string(),
+                "local-value".to_string(),
+            ],
+        }),
+    };
+    let ctx = RuntimeContext {
+        descriptor_path: desc_path,
+        runtime_dir: Some(rt.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: PathBuf::from("cargo"),
+        cwd: repo_dir.path().to_path_buf(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: Some(cache_dir.path().to_path_buf()),
+        host_runtime,
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: None,
+        event_idle_timeout: Duration::from_secs(5),
+    };
+
+    let outcome = run_with_context(
+        &args,
+        &ctx,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        Instant::now(),
+    )
+    .expect("remote cargo run should download, verify, install, and execute locally");
+    server.join().unwrap();
+
+    assert!(outcome.executed_remotely);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.installed_artifacts.len(), 1);
+    assert!(outcome.installed_artifacts[0].starts_with(cache_dir.path()));
+    assert!(!outcome.installed_artifacts[0].starts_with(repo_dir.path()));
+    assert_eq!(
+        fs::read_to_string(repo_dir.path().join("local-run-proof.txt")).unwrap(),
+        "--secret-local-flag:local-value"
+    );
+}
+
+#[test]
+fn status_subcommand_reports_live_mock_broker_pools() {
+    let uid = current_effective_uid();
+    let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+    let desc_dir = tempdir().unwrap();
+    let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_mock_http_request(&mut stream);
+            let body = serde_json::json!({
+                "schemaVersion": 1,
+                "generation": 12,
+                "bootId": "boot-1",
+                "gatewayRef": "cloud-primary",
+                "healthy": true,
+                "observedAtMonoMs": 4200,
+                "freshnessTtlMs": 2000,
+                "lanes": ["cargo", "nix-job"],
+                "features": ["userns-nix-sandbox"],
+                "pools": [{
+                    "poolId": "pool-a",
+                    "system": "x86_64-linux",
+                    "trust": "dev",
+                    "features": ["userns-nix-sandbox"],
+                    "readySlots": 4,
+                    "scaleFromZero": false
+                }],
+                "reason": null
+            });
+            write_mock_http_response(
+                &mut stream,
+                200,
+                "application/json",
+                &serde_json::to_vec(&body).unwrap(),
+            );
+        }
+    });
+
+    let args = OffloadArgs {
+        local_only: false,
+        require_feature: Vec::new(),
+        include_untracked: Vec::new(),
+        fetch_artifacts: false,
+        command: OffloadCommand::Status(StatusArgs { json: true }),
+    };
+    let ctx = RuntimeContext {
+        descriptor_path: desc_path,
+        runtime_dir: Some(rt.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: PathBuf::from("cargo"),
+        cwd: std::env::current_dir().unwrap(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: None,
+        host_runtime: HostRuntimeSpec::detect_local(),
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: None,
+        event_idle_timeout: Duration::from_secs(5),
+    };
+    let (_, sig_verifier) = test_ed25519_signer("test-k1");
+    let outcome = run_with_context(
+        &args,
+        &ctx,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        Instant::now(),
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(outcome.exit_code, 0);
+}
+
+// ===========================================================================
+// 5. Audit Regression Suite (All 28 Review Findings Verified End-to-End)
+// ===========================================================================
+
+#[test]
+fn regression_01_cargo_projection_blocks_credentials_include_and_gitignored_config() {
+    // 1a. `.cargo/config.toml` with `include = ["credentials.toml"]` MUST be rejected as conflict.
+    let dir = tempdir().unwrap();
+    init_cargo_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+    fs::write(
+        dir.path().join(".cargo/config.toml"),
+        "include = [\"credentials.toml\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".cargo/credentials.toml"),
+        "[registry]\ntoken = \"secret-token\"\n",
+    )
+    .unwrap();
+    let report = project_cargo_configs(
+        dir.path(),
+        dir.path(),
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    assert!(!report.eligible_for_remote);
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|c| c.reason.contains("forbidden") || c.reason.contains("credentials")),
+        "expected forbidden/credentials conflict, got: {:?}",
+        report.conflicts
+    );
+
+    // 1b. Gitignored `.cargo/config.toml` MUST NOT leak through `to_wire_value_checked`.
+    let dir2 = tempdir().unwrap();
+    init_cargo_git_repo(dir2.path());
+    fs::write(dir2.path().join(".gitignore"), ".cargo/config.toml\n").unwrap();
+    git_hermetic(dir2.path(), &["add", ".gitignore"]);
+    git_hermetic(
+        dir2.path(),
+        &["commit", "-q", "-m", "ignore local cargo config"],
+    );
+    fs::create_dir_all(dir2.path().join(".cargo")).unwrap();
+    fs::write(
+        dir2.path().join(".cargo/config.toml"),
+        "[env]\nPRIVATE_LOCAL_SECRET = \"must-not-upload\"\n",
+    )
+    .unwrap();
+    let snap = scan_workspace_snapshot(dir2.path(), &[]).unwrap();
+    let approved: BTreeSet<String> = snap.entries.iter().map(|e| e.path.clone()).collect();
+    assert!(!approved.contains(".cargo/config.toml"));
+
+    let proj = project_cargo_configs(
+        dir2.path(),
+        dir2.path(),
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    assert!(
+        proj.to_wire_value_checked(Some(&approved)).is_err(),
+        "gitignored `.cargo/config.toml` MUST be rejected from wire projection"
+    );
+}
+
+#[test]
+fn regression_02_artifact_ed25519_signature_and_production_owner_policy() {
+    let prod = HostRuntimeSpec::detect_production();
+    assert!(prod.require_signature);
+    assert!(prod.expected_owner.is_some());
+
+    let (kp, verifier) = test_ed25519_signer("prod-k1");
+    let manifest_digest = "a".repeat(64);
+    let mut desc = ArtifactDescriptor {
+        name: "app".to_string(),
+        rel_path: "debug/app".to_string(),
+        sha256: "b".repeat(64),
+        size: 128,
+        elf_interp: None,
+        nix_store_requisites: Vec::new(),
+        owner: Some("can".to_string()),
+        system: Some(prod.system),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        required_cpu_features: Vec::new(),
+        signature: None,
+    };
+    let terminal = TerminalResult {
+        exit_code: 0,
+        state: RequestState::Succeeded,
+        manifest_digest: manifest_digest.clone(),
+        toolchain_digest: "c".repeat(64),
+        worker_digest: "d".repeat(64),
+        pod_uid: "pod-7".to_string(),
+        sandboxed: false,
+        advisory: true,
+        peak_rss_bytes: 1024,
+        artifacts: Vec::new(),
+        realized_paths: Vec::new(),
+        report_json: None,
+    };
+
+    // Unsigned refused.
+    assert!(
+        verifier
+            .verify_artifact_signature(&manifest_digest, &terminal, &desc)
+            .is_err()
+    );
+
+    // Valid Ed25519 signature accepted.
+    let valid_sig = sign_test_artifact(&kp, "prod-k1", &manifest_digest, &terminal, &desc);
+    desc.signature = Some(valid_sig);
+    assert!(
+        verifier
+            .verify_artifact_signature(&manifest_digest, &terminal, &desc)
+            .is_ok()
+    );
+
+    // Tampered manifest_digest refused.
+    assert!(
+        verifier
+            .verify_artifact_signature(&"f".repeat(64), &terminal, &desc)
+            .is_err()
+    );
+
+    // Tampered pod_uid refused.
+    let mut tampered_term = terminal.clone();
+    tampered_term.pod_uid = "pod-evil".to_string();
+    assert!(
+        verifier
+            .verify_artifact_signature(&manifest_digest, &tampered_term, &desc)
+            .is_err()
+    );
+
+    // Unknown key ID refused.
+    let mut wrong_kid = desc.clone();
+    wrong_kid.signature = Some(sign_test_artifact(
+        &kp,
+        "unknown-key",
+        &manifest_digest,
+        &terminal,
+        &desc,
+    ));
+    assert!(
+        verifier
+            .verify_artifact_signature(&manifest_digest, &terminal, &wrong_kid)
+            .is_err()
+    );
+
+    // Wrong Ed25519 key material refused.
+    let other_kp = Ed25519KeyPair::from_seed_unchecked(&[0x99u8; 32]).unwrap();
+    let mut wrong_key = desc;
+    wrong_key.signature = Some(sign_test_artifact(
+        &other_kp,
+        "prod-k1",
+        &manifest_digest,
+        &terminal,
+        &wrong_key,
+    ));
+    assert!(
+        verifier
+            .verify_artifact_signature(&manifest_digest, &terminal, &wrong_key)
+            .is_err()
+    );
+}
+
+#[test]
+fn regression_03_24_nextest_upfront_affinity_gate_prelist_and_strict_reconciliation() {
+    // 3a. Unclassified repo MUST stay 100% host-local and NEVER contact the broker.
+    let repo_dir = tempdir().unwrap();
+    init_cargo_git_repo(repo_dir.path());
+    git_hermetic(
+        repo_dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/caniko/unclassified-app.git",
+        ],
+    );
+    let fake_cargo_dir = tempdir().unwrap();
+    let local_marker = fake_cargo_dir.path().join("ran-local.txt");
+    let fake_cargo = write_stub_cargo(fake_cargo_dir.path(), Some(&local_marker));
+
+    let uid = current_effective_uid();
+    let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+    let desc_dir = tempdir().unwrap();
+    let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let stop = Arc::new(AtomicUsize::new(0));
+    let stop_srv = Arc::clone(&stop);
+    let srv = thread::spawn(move || {
+        while stop_srv.load(Ordering::SeqCst) == 0 {
+            if listener.accept().is_ok() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let args = OffloadArgs {
+        local_only: false,
+        require_feature: Vec::new(),
+        include_untracked: Vec::new(),
+        fetch_artifacts: false,
+        command: OffloadCommand::Cargo(CargoOffloadArgs {
+            subcommand: "nextest".to_string(),
+            args: vec!["run".to_string()],
+        }),
+    };
+    let ctx = RuntimeContext {
+        descriptor_path: desc_path,
+        runtime_dir: Some(rt.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: fake_cargo.clone(),
+        cwd: repo_dir.path().to_path_buf(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: None,
+        host_runtime: HostRuntimeSpec::detect_production(),
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: None,
+        event_idle_timeout: Duration::from_secs(5),
+    };
+    let (_, sig_verifier) = test_ed25519_signer("k1");
+    let out = run_with_context(
+        &args,
+        &ctx,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        Instant::now(),
+    )
+    .unwrap();
+    stop.store(1, Ordering::SeqCst);
+    srv.join().unwrap();
+    assert!(!out.executed_remotely);
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "unclassified repo MUST NOT contact broker"
+    );
+    assert!(local_marker.is_file());
+
+    // 3b & 24a. Approved repo (`github.com/caniko/queryfabric`) with prelisted inventory sends
+    //           exact remote filter payload + `-E` filter, and FAILS CLOSED if remote exits 0
+    //           without `reportJson`!
+    let qf_dir = tempdir().unwrap();
+    init_cargo_git_repo(qf_dir.path());
+    git_hermetic(
+        qf_dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/caniko/queryfabric.git",
+        ],
+    );
+    let (rt2, _canix2, sock2) = prepare_runtime_dir();
+    let desc_dir2 = tempdir().unwrap();
+    let desc_path2 = write_descriptor_file(desc_dir2.path(), "canix/offload.sock", None, 180);
+    let listener2 = UnixListener::bind(&sock2).unwrap();
+    fs::set_permissions(&sock2, fs::Permissions::from_mode(0o600)).unwrap();
+    let saw_exact_filter = Arc::new(AtomicUsize::new(0));
+    let saw_filter_srv = Arc::clone(&saw_exact_filter);
+    let srv2 = thread::spawn(move || {
+        let mut req_id = String::new();
+        let mut manifest_digest = String::new();
+        for conn in listener2.incoming().take(5) {
+            let mut stream = conn.unwrap();
+            let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "POST" && path == "/v1/reservations" {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                req_id = v["requestId"].as_str().unwrap().to_string();
+                assert_eq!(v["repoId"], "github.com/caniko/queryfabric");
+                let resp = serde_json::json!({
+                    "requestId": req_id, "claimId": "c1", "generation": 1, "poolId": "p1",
+                    "grantedFeatures": [], "sandboxed": false,
+                    "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                    "state": "reserved", "builderTunnel": null, "reason": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    201,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "POST" && path.ends_with("/source/manifest") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                manifest_digest = v["manifestDigest"].as_str().unwrap().to_string();
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    br#"{"missingDigests":[],"staged":true}"#,
+                );
+            } else if method == "POST" && path.ends_with("/start") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let wire_argv: Vec<&str> = v["argv"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect();
+                if wire_argv.contains(&"-E")
+                    && v["testFilter"]["selectors"]
+                        .as_array()
+                        .is_some_and(|a| a.len() == 1)
+                    && v["testFilter"]["remoteCount"].as_u64() == Some(1)
+                {
+                    saw_filter_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let resp = serde_json::json!({
+                    "requestId": req_id, "claimId": "c1", "generation": 1,
+                    "state": "running", "podUid": "pod-nx-1", "builderTunnel": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "GET" && path.contains("/events") {
+                // Intentionally omit `reportJson` while returning exitCode 0 -> client MUST fail closed!
+                let ev = serde_json::json!({
+                    "seq": 1,
+                    "stream": "terminal",
+                    "payload": {
+                        "exitCode": 0, "state": "succeeded",
+                        "manifestDigest": manifest_digest,
+                        "toolchainDigest": "0".repeat(64),
+                        "workerDigest": "1".repeat(64),
+                        "podUid": "pod-nx-1",
+                        "sandboxed": false, "advisory": true, "peakRssBytes": 1024,
+                        "artifacts": [], "realizedPaths": [], "reportJson": null
+                    }
+                });
+                let line = format!("{}\n", serde_json::to_string(&ev).unwrap());
+                write_mock_http_response(&mut stream, 200, "application/x-ndjson", line.as_bytes());
+                break;
+            }
+        }
+    });
+    let prelist = r#"{
+      "rust-suites": {
+        "queryfabric::unit": {
+          "package-name": "queryfabric",
+          "binary-id": "queryfabric::unit",
+          "testcases": {
+            "pure_sql_parser": { "ignored": false, "filter-match": { "status": "matches" } },
+            "dbus_session": { "ignored": false, "filter-match": { "status": "matches" } }
+          }
+        }
+      }
+    }"#;
+    let ctx2 = RuntimeContext {
+        descriptor_path: desc_path2,
+        runtime_dir: Some(rt2.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: fake_cargo,
+        cwd: qf_dir.path().to_path_buf(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: None,
+        host_runtime: HostRuntimeSpec::detect_production(),
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: Some(prelist.to_string()),
+        event_idle_timeout: Duration::from_secs(5),
+    };
+    let res2 = run_with_context(
+        &args,
+        &ctx2,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        Instant::now(),
+    );
+    srv2.join().unwrap();
+    assert_eq!(saw_exact_filter.load(Ordering::SeqCst), 1);
+    assert!(
+        res2.is_err(),
+        "remote nextest exit 0 without reportJson MUST fail closed"
+    );
+
+    // 24b. `parse_nextest_libtest_json_executed` parses real `libtest-json-plus` lines.
+    let libtest_out = concat!(
+        "{\"type\":\"suite\",\"event\":\"started\",\"test_count\":2}\n",
+        "{\"type\":\"test\",\"event\":\"started\",\"name\":\"queryfabric::unit$pure_a\"}\n",
+        "{\"type\":\"test\",\"event\":\"ok\",\"name\":\"queryfabric::unit$pure_a\"}\n",
+        "{\"type\":\"test\",\"event\":\"failed\",\"name\":\"queryfabric::unit$pure_b\"}\n",
+        "{\"type\":\"test\",\"event\":\"ignored\",\"name\":\"queryfabric::unit$skip_c\"}\n",
+        "{\"type\":\"suite\",\"event\":\"failed\"}\n"
+    );
+    let executed = parse_nextest_libtest_json_executed(libtest_out);
+    assert_eq!(executed.len(), 2);
+    assert!(executed.contains(&TestId {
+        binary_id: "queryfabric::unit".to_string(),
+        test_name: "pure_a".to_string(),
+    }));
+    assert!(executed.contains(&TestId {
+        binary_id: "queryfabric::unit".to_string(),
+        test_name: "pure_b".to_string(),
+    }));
+    assert!(parse_nextest_libtest_json_executed("not json\n").is_empty());
+}
+
+#[test]
+fn regression_04_host_qualified_repo_id_prevents_cross_forge_collision() {
+    assert_eq!(
+        parse_repo_id_from_remote("https://github.com/caniko/queryfabric.git").as_deref(),
+        Some("github.com/caniko/queryfabric")
+    );
+    assert_eq!(
+        parse_repo_id_from_remote("git@github.com:caniko/queryfabric.git").as_deref(),
+        Some("github.com/caniko/queryfabric")
+    );
+    assert_eq!(
+        parse_repo_id_from_remote("https://other.invalid/caniko/queryfabric.git").as_deref(),
+        Some("other.invalid/caniko/queryfabric")
+    );
+    let policy = HostAffinityPolicy::embedded_v1();
+    assert!(policy.repo_has_remote_portable_rules("github.com/caniko/queryfabric"));
+    assert!(!policy.repo_has_remote_portable_rules("other.invalid/caniko/queryfabric"));
+    assert_eq!(
+        policy
+            .classify(
+                "other.invalid/caniko/queryfabric",
+                "queryfabric::unit",
+                "pure_a"
+            )
+            .affinity,
+        TestAffinity::HostLocal
+    );
+}
+
+#[test]
+fn regression_05_finite_ndjson_event_pages_exceeding_five_polls_succeed() {
+    let repo_dir = tempdir().unwrap();
+    init_cargo_git_repo(repo_dir.path());
+    let uid = current_effective_uid();
+    let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+    let desc_dir = tempdir().unwrap();
+    let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let event_polls = Arc::new(AtomicUsize::new(0));
+    let event_polls_srv = Arc::clone(&event_polls);
+
+    let srv = thread::spawn(move || {
+        let mut req_id = String::new();
+        let mut manifest_digest = String::new();
+        for conn in listener.incoming().take(32) {
+            let mut stream = conn.unwrap();
+            let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "POST" && path == "/v1/reservations" {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                req_id = v["requestId"].as_str().unwrap().to_string();
+                let resp = serde_json::json!({
+                    "requestId": req_id, "claimId": "c5", "generation": 1, "poolId": "p1",
+                    "grantedFeatures": [], "sandboxed": false,
+                    "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                    "state": "reserved", "builderTunnel": null, "reason": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    201,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "POST" && path.ends_with("/source/manifest") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                manifest_digest = v["manifestDigest"].as_str().unwrap().to_string();
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    br#"{"missingDigests":[],"staged":true}"#,
+                );
+            } else if method == "POST" && path.ends_with("/start") {
+                let resp = serde_json::json!({
+                    "requestId": req_id, "claimId": "c5", "generation": 1,
+                    "state": "running", "podUid": "pod-poll", "builderTunnel": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "GET" && path.contains("/events") {
+                let page = event_polls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if page < 8 {
+                    let ev = serde_json::json!({
+                        "seq": page,
+                        "stream": "stdout",
+                        "payload": format!("compiling step {page}")
+                    });
+                    let line = format!("{}\n", serde_json::to_string(&ev).unwrap());
+                    write_mock_http_response(
+                        &mut stream,
+                        200,
+                        "application/x-ndjson",
+                        line.as_bytes(),
+                    );
+                } else {
+                    let ev = serde_json::json!({
+                        "seq": page,
+                        "stream": "terminal",
+                        "payload": {
+                            "exitCode": 0, "state": "succeeded",
+                            "manifestDigest": manifest_digest,
+                            "toolchainDigest": "0".repeat(64),
+                            "workerDigest": "1".repeat(64),
+                            "podUid": "pod-poll",
+                            "sandboxed": false, "advisory": true, "peakRssBytes": 4096,
+                            "artifacts": [], "realizedPaths": [], "reportJson": null
+                        }
+                    });
+                    let line = format!("{}\n", serde_json::to_string(&ev).unwrap());
+                    write_mock_http_response(
+                        &mut stream,
+                        200,
+                        "application/x-ndjson",
+                        line.as_bytes(),
+                    );
+                    break;
+                }
+            } else if method == "GET" && path == format!("/v1/requests/{req_id}") {
+                let snap = serde_json::json!({
+                    "requestId": req_id, "claimId": "c5", "generation": 1,
+                    "poolId": "p1", "lane": "cargo", "state": "running",
+                    "sandboxed": false, "expiresAt": "2026-12-23T01:00:00Z",
+                    "deadlineMonoMs": 60000, "podUid": "pod-poll",
+                    "manifestDigest": manifest_digest, "terminalResult": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&snap).unwrap(),
+                );
+            }
+        }
+    });
+
+    let args = OffloadArgs {
+        local_only: false,
+        require_feature: Vec::new(),
+        include_untracked: Vec::new(),
+        fetch_artifacts: false,
+        command: OffloadCommand::Cargo(CargoOffloadArgs {
+            subcommand: "check".to_string(),
+            args: vec!["--locked".to_string()],
+        }),
+    };
+    let ctx = RuntimeContext {
+        descriptor_path: desc_path,
+        runtime_dir: Some(rt.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: PathBuf::from("cargo"),
+        cwd: repo_dir.path().to_path_buf(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: None,
+        host_runtime: HostRuntimeSpec::detect_production(),
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: None,
+        event_idle_timeout: Duration::from_secs(5),
+    };
+    let (_, sig_verifier) = test_ed25519_signer("k1");
+    let outcome = run_with_context(
+        &args,
+        &ctx,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        Instant::now(),
+    )
+    .expect("polling >5 finite NDJSON event pages must succeed");
+    srv.join().unwrap();
+    assert!(outcome.executed_remotely);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(event_polls.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn regression_06_start_http_503_upstream_error_recovers_without_local_compile() {
+    let repo_dir = tempdir().unwrap();
+    init_cargo_git_repo(repo_dir.path());
+    let fake_cargo_dir = tempdir().unwrap();
+    let local_marker = fake_cargo_dir.path().join("must-not-run.txt");
+    let fake_cargo = write_stub_cargo(fake_cargo_dir.path(), Some(&local_marker));
+
+    let uid = current_effective_uid();
+    let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+    let desc_dir = tempdir().unwrap();
+    let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let recovered_hits = Arc::new(AtomicUsize::new(0));
+    let recovered_srv = Arc::clone(&recovered_hits);
+
+    let srv = thread::spawn(move || {
+        let mut req_id = String::new();
+        let mut manifest_digest = String::new();
+        for conn in listener.incoming().take(5) {
+            let mut stream = conn.unwrap();
+            let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "POST" && path == "/v1/reservations" {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                req_id = v["requestId"].as_str().unwrap().to_string();
+                let resp = serde_json::json!({
+                    "requestId": req_id, "claimId": "c6", "generation": 1, "poolId": "p1",
+                    "grantedFeatures": [], "sandboxed": false,
+                    "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                    "state": "reserved", "builderTunnel": null, "reason": null
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    201,
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            } else if method == "POST" && path.ends_with("/source/manifest") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                manifest_digest = v["manifestDigest"].as_str().unwrap().to_string();
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    br#"{"missingDigests":[],"staged":true}"#,
+                );
+            } else if method == "POST" && path.ends_with("/start") {
+                // Exact frozen `broker.rs:512` upstream transport error translation: HTTP 503 `upstream_error`.
+                write_mock_http_response(
+                    &mut stream,
+                    503,
+                    "application/json",
+                    br#"{"error":"upstream_error"}"#,
+                );
+            } else if method == "GET" && path == format!("/v1/requests/{req_id}") {
+                recovered_srv.fetch_add(1, Ordering::SeqCst);
+                let snap = serde_json::json!({
+                    "requestId": req_id, "claimId": "c6", "generation": 1,
+                    "poolId": "p1", "lane": "cargo", "state": "succeeded",
+                    "sandboxed": false, "expiresAt": "2026-12-23T01:00:00Z",
+                    "deadlineMonoMs": 60000, "podUid": "pod-503",
+                    "manifestDigest": manifest_digest,
+                    "terminalResult": {
+                        "exitCode": 0, "state": "succeeded",
+                        "manifestDigest": manifest_digest,
+                        "toolchainDigest": "0".repeat(64),
+                        "workerDigest": "1".repeat(64),
+                        "podUid": "pod-503",
+                        "sandboxed": false, "advisory": true, "peakRssBytes": 4096,
+                        "artifacts": [], "realizedPaths": [], "reportJson": null
+                    }
+                });
+                write_mock_http_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&snap).unwrap(),
+                );
+                break;
+            }
+        }
+    });
+
+    let args = OffloadArgs {
+        local_only: false,
+        require_feature: Vec::new(),
+        include_untracked: Vec::new(),
+        fetch_artifacts: false,
+        command: OffloadCommand::Cargo(CargoOffloadArgs {
+            subcommand: "check".to_string(),
+            args: vec!["--locked".to_string()],
+        }),
+    };
+    let ctx = RuntimeContext {
+        descriptor_path: desc_path,
+        runtime_dir: Some(rt.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: fake_cargo,
+        cwd: repo_dir.path().to_path_buf(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: None,
+        host_runtime: HostRuntimeSpec::detect_production(),
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: None,
+        event_idle_timeout: Duration::from_secs(5),
+    };
+    let (_, sig_verifier) = test_ed25519_signer("k1");
+    let outcome = run_with_context(
+        &args,
+        &ctx,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        Instant::now(),
+    )
+    .expect("HTTP 503 upstream_error on start MUST trigger GET /v1/requests/{id} recovery");
+    srv.join().unwrap();
+    assert!(outcome.executed_remotely);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(recovered_hits.load(Ordering::SeqCst), 1);
+    assert!(!local_marker.exists());
+}
+
+#[test]
+fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
+    let repo_dir = tempdir().unwrap();
+    init_cargo_git_repo(repo_dir.path());
+    let fake_cargo_dir = tempdir().unwrap();
+    let marker = fake_cargo_dir.path().join("local-fallback.txt");
+    let fake_cargo = write_stub_cargo(fake_cargo_dir.path(), Some(&marker));
+
+    let uid = current_effective_uid();
+    let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+    let desc_dir = tempdir().unwrap();
+    let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 80);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_mock_http_request(&mut stream);
+            // Trickle 1 header byte every 35 ms (total >700 ms) — MUST abort within 80 ms budget!
+            for &b in b"HTTP/1.1 200 OK\r\nX-Slow: 1\r\n\r\n" {
+                if stream.write_all(&[b]).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(35));
+            }
+        }
+    });
+
+    let args = OffloadArgs {
+        local_only: false,
+        require_feature: Vec::new(),
+        include_untracked: Vec::new(),
+        fetch_artifacts: false,
+        command: OffloadCommand::Cargo(CargoOffloadArgs {
+            subcommand: "check".to_string(),
+            args: vec!["--locked".to_string()],
+        }),
+    };
+    let ctx = RuntimeContext {
+        descriptor_path: desc_path,
+        runtime_dir: Some(rt.path().to_path_buf()),
+        policy: TrustPolicy::for_uid(uid),
+        cargo_bin: fake_cargo,
+        cwd: repo_dir.path().to_path_buf(),
+        env_vars: BTreeMap::new(),
+        artifact_cache_root: None,
+        host_runtime: HostRuntimeSpec::detect_production(),
+        capacity: WorkerCapacity::default(),
+        toolchain_caps: HarborToolchainCapabilities::default(),
+        affinity_policy: HostAffinityPolicy::embedded_v1(),
+        prelisted_nextest_json: None,
+        event_idle_timeout: Duration::from_secs(5),
+    };
+    let (_, sig_verifier) = test_ed25519_signer("k1");
+    let t0 = Instant::now();
+    let outcome = run_with_context(
+        &args,
+        &ctx,
+        &sig_verifier,
+        &AllowAllNixVerifier,
+        &StaticFixtureProbe::default(),
+        t0,
+    )
+    .unwrap();
+    let elapsed = t0.elapsed();
+    let _ = srv.join();
+    assert!(!outcome.executed_remotely);
+    assert!(outcome.offline_fallback);
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "slow-loris header exceeded monotonic 200ms fallback cap: {elapsed:?}"
+    );
+}
+
+#[test]
+fn regression_08_fifo_at_flake_nix_or_cargo_config_fails_closed_without_blocking() {
+    let dir = tempdir().unwrap();
+    init_cargo_git_repo(dir.path());
+    let fifo_flake = dir.path().join("flake.nix");
+    let status = Command::new("mkfifo").arg(&fifo_flake).status().unwrap();
+    assert!(status.success());
+
+    let t0 = Instant::now();
+    let proj = project_cargo_configs(
+        dir.path(),
+        dir.path(),
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    let denial = evaluate_remote_eligibility(
+        dir.path(),
+        dir.path(),
+        "check",
+        &[],
+        &BTreeMap::new(),
+        &proj,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(denial, RemoteDenial::NonRegularManifest { .. }),
+        "expected NonRegularManifest, got {denial:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    // FIFO at `.cargo/config.toml` also fails closed immediately without hanging.
+    let dir2 = tempdir().unwrap();
+    init_cargo_git_repo(dir2.path());
+    fs::create_dir_all(dir2.path().join(".cargo")).unwrap();
+    let fifo_cfg = dir2.path().join(".cargo/config.toml");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo_cfg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let t1 = Instant::now();
+    let proj2 = project_cargo_configs(
+        dir2.path(),
+        dir2.path(),
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    assert!(
+        !proj2.eligible_for_remote,
+        "FIFO .cargo/config.toml MUST mark projection ineligible"
+    );
+    assert!(
+        evaluate_remote_eligibility(
+            dir2.path(),
+            dir2.path(),
+            "check",
+            &[],
+            &BTreeMap::new(),
+            &proj2,
+        )
+        .is_err()
+    );
+    assert!(t1.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn regression_09_sccache_user_daemon_client_and_cargo_build_rustc_wrapper_override() {
+    let rt = tempdir().unwrap();
+    let mut parent = BTreeMap::new();
+    parent.insert(
+        "RUSTC_WRAPPER".to_string(),
+        "/nix/store/aaaa-sccache-user-daemon-client/bin/sccache-user-daemon-client".to_string(),
+    );
+    parent.insert(
+        "CARGO_BUILD_RUSTC_WRAPPER".to_string(),
+        "/nix/store/aaaa-sccache-user-daemon-client/bin/sccache-user-daemon-client".to_string(),
+    );
+    let mode = LocalDispatchMode::OfflineFallback {
+        runtime_dir: Some(rt.path().to_path_buf()),
+        offline_sccache_socket_rel: Some("canix/sccache-offline.sock".to_string()),
+        policy: TrustPolicy::for_uid(current_effective_uid()),
+    };
+    let planned = plan_child_env(&mode, &parent, None);
+    assert!(planned.unset_harbor_wrapper);
+    assert!(planned.remove.contains(&"RUSTC_WRAPPER".to_string()));
+    assert_eq!(
+        planned
+            .set
+            .get("CARGO_BUILD_RUSTC_WRAPPER")
+            .map(String::as_str),
+        Some("")
+    );
+    // Also verify script wrapper whose contents invoke `sccache-user-daemon`.
+    let script_dir = tempdir().unwrap();
+    let script_path = script_dir.path().join("custom-wrapper");
+    fs::write(&script_path, "#!/bin/sh\nexec sccache-user-daemon \"$@\"\n").unwrap();
+    let mut parent2 = BTreeMap::new();
+    parent2.insert(
+        "RUSTC_WRAPPER".to_string(),
+        script_path.to_string_lossy().into_owned(),
+    );
+    let planned2 = plan_child_env(&mode, &parent2, None);
+    assert!(planned2.unset_harbor_wrapper);
+    assert!(planned2.remove.contains(&"RUSTC_WRAPPER".to_string()));
+    assert_eq!(
+        planned2
+            .set
+            .get("CARGO_BUILD_RUSTC_WRAPPER")
+            .map(String::as_str),
+        Some("")
+    );
+}
+
+#[test]
+fn regression_10_terminal_manifest_and_pod_uid_binding_checked_on_check() {
+    let expected_manifest = "a".repeat(64);
+    let good = TerminalResult {
+        exit_code: 0,
+        state: RequestState::Succeeded,
+        manifest_digest: expected_manifest.clone(),
+        toolchain_digest: "b".repeat(64),
+        worker_digest: "c".repeat(64),
+        pod_uid: "pod-expected".to_string(),
+        sandboxed: false,
+        advisory: true,
+        peak_rss_bytes: 100,
+        artifacts: Vec::new(),
+        realized_paths: Vec::new(),
+        report_json: None,
+    };
+    assert!(
+        validate_terminal_for_operation(
+            OffloadOperation::CargoCheck,
+            &good,
+            &expected_manifest,
+            Some("pod-expected"),
+        )
+        .is_ok()
+    );
+
+    // Mismatched manifest digest MUST fail even on `cargo-check`!
+    assert!(
+        validate_terminal_for_operation(
+            OffloadOperation::CargoCheck,
+            &good,
+            &"f".repeat(64),
+            Some("pod-expected"),
+        )
+        .is_err()
+    );
+
+    // Mismatched pod_uid MUST fail even on `cargo-check`!
+    assert!(
+        validate_terminal_for_operation(
+            OffloadOperation::CargoCheck,
+            &good,
+            &expected_manifest,
+            Some("pod-other"),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn regression_11_unstaged_deletion_of_entire_tracked_directory_succeeds() {
+    let dir = tempdir().unwrap();
+    init_cargo_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("sub/nested")).unwrap();
+    fs::write(dir.path().join("sub/nested/mod.rs"), "pub fn x() {}\n").unwrap();
+    git_hermetic(dir.path(), &["add", "sub/nested/mod.rs"]);
+    git_hermetic(dir.path(), &["commit", "-q", "-m", "add nested dir"]);
+
+    // Delete the entire tracked directory without `git rm`!
+    fs::remove_dir_all(dir.path().join("sub")).unwrap();
+
+    let snap = scan_workspace_snapshot(dir.path(), &[]).unwrap();
+    assert!(!snap.entries.iter().any(|e| e.path.starts_with("sub/")));
+    assert!(snap.entries.iter().any(|e| e.path == "src/lib.rs"));
+}
+
+#[test]
+fn regression_12_clean_submodule_files_included_in_manifest_and_digest() {
+    let sub_origin = tempdir().unwrap();
+    git_hermetic(sub_origin.path(), &["init", "-q"]);
+    fs::write(
+        sub_origin.path().join("helper.rs"),
+        "pub const V: u32 = 1;\n",
+    )
+    .unwrap();
+    git_hermetic(sub_origin.path(), &["add", "helper.rs"]);
+    git_hermetic(sub_origin.path(), &["commit", "-q", "-m", "sub v1"]);
+
+    let parent = tempdir().unwrap();
+    init_cargo_git_repo(parent.path());
+    git_hermetic(
+        parent.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_origin.path().to_string_lossy(),
+            "deps/sub",
+        ],
+    );
+    git_hermetic(parent.path(), &["commit", "-q", "-m", "add submodule"]);
+
+    let snap1 = scan_workspace_snapshot(parent.path(), &[]).unwrap();
+    assert!(
+        snap1.entries.iter().any(|e| e.path == "deps/sub/helper.rs"),
+        "clean submodule tracked files MUST be included in snapshot entries: {:?}",
+        snap1.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
+
+    // Advance submodule commit cleanly and commit new gitlink in parent -> manifest_digest MUST change!
+    fs::write(
+        parent.path().join("deps/sub/helper.rs"),
+        "pub const V: u32 = 2;\n",
+    )
+    .unwrap();
+    git_hermetic(&parent.path().join("deps/sub"), &["add", "helper.rs"]);
+    git_hermetic(
+        &parent.path().join("deps/sub"),
+        &["commit", "-q", "-m", "sub v2"],
+    );
+    git_hermetic(parent.path(), &["add", "deps/sub"]);
+    git_hermetic(parent.path(), &["commit", "-q", "-m", "bump submodule"]);
+
+    let snap2 = scan_workspace_snapshot(parent.path(), &[]).unwrap();
+    assert_ne!(snap1.manifest_digest, snap2.manifest_digest);
+}
+
+#[test]
+fn regression_13_chained_dangling_symlink_escape_refused_in_snapshot_and_worker() {
+    // 13a. Snapshot scanner rejects chained dangling escape (`jump -> .`, `link -> jump/../outside`).
+    let dir = tempdir().unwrap();
+    init_cargo_git_repo(dir.path());
+    std::os::unix::fs::symlink(".", dir.path().join("jump")).unwrap();
+    std::os::unix::fs::symlink(
+        "jump/../nonexistent_outside_sibling",
+        dir.path().join("link"),
+    )
+    .unwrap();
+    git_hermetic(dir.path(), &["add", "jump", "link"]);
+    git_hermetic(
+        dir.path(),
+        &["commit", "-q", "-m", "chained dangling escape"],
+    );
+    assert!(
+        scan_workspace_snapshot(dir.path(), &[]).is_err(),
+        "chained dangling symlink escape MUST be refused by snapshot scanner"
+    );
+
+    // 13b. Worker reconstructor independently refuses the same chained escape manifest!
+    let worker_root = tempdir().unwrap();
+    let paths = WorkerPaths {
+        workspace_dir: worker_root.path().join("workspace/repo"),
+        state_dir: worker_root.path().join("state"),
+    };
+    let entries = vec![
+        SourceManifestEntry {
+            path: "jump".to_string(),
+            kind: harbor_rs::offload::wire::SourceEntryKind::Symlink,
+            size: 1,
+            executable: false,
+            sha256: None,
+            link_target: Some(".".to_string()),
+        },
+        SourceManifestEntry {
+            path: "link".to_string(),
+            kind: harbor_rs::offload::wire::SourceEntryKind::Symlink,
+            size: 20,
+            executable: false,
+            sha256: None,
+            link_target: Some("jump/../nonexistent_outside_sibling".to_string()),
+        },
+    ];
+    let affinity = StickyVolumeKey {
+        trust: "dev".to_string(),
+        owner: "can".to_string(),
+        canonical_repo_id: "github.com/caniko/demo".to_string(),
+        worktree_id: "wt-13".to_string(),
+        system: "x86_64-linux".to_string(),
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        toolchain_dev_shell_digest: "t".repeat(64),
+        lock_digests: BTreeMap::new(),
+        projected_config_digest: "c".repeat(64),
+        profile: "dev".to_string(),
+        features: Vec::new(),
+    };
+    let lease = WorkerLease {
+        claim_id: "c13".to_string(),
+        generation: 1,
+        pod_uid: "sts-0-g1".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+    let rec = WorkerReconstructor::new(paths);
+    assert!(
+        rec.reconstruct(
+            &lease,
+            &affinity,
+            &entries,
+            &BTreeMap::new(),
+            &FixedClock(1_700_000_000_000_000_000),
+        )
+        .is_err(),
+        "worker reconstructor MUST refuse chained dangling symlink escape"
+    );
+}
+
+#[test]
+fn regression_14_expanded_secret_patterns_refused_in_snapshot() {
+    for secret_path in [
+        "secrets/token",
+        ".kube/config",
+        ".docker/config.json",
+        "keys/id_ed25519",
+        ".npmrc",
+        "attic/config.toml",
+    ] {
+        let dir = tempdir().unwrap();
+        init_cargo_git_repo(dir.path());
+        let full = dir.path().join(secret_path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, "sensitive=1\n").unwrap();
+        git_hermetic(dir.path(), &["add", secret_path]);
+        git_hermetic(dir.path(), &["commit", "-q", "-m", "add secret"]);
+        assert!(
+            scan_workspace_snapshot(dir.path(), &[]).is_err(),
+            "secret path `{secret_path}` MUST be refused by snapshot scanner"
+        );
+    }
+}
+
+#[test]
+fn regression_15_16_worker_reconstruct_purges_injected_untracked_and_detects_equal_len_tamper() {
+    let worker_root = tempdir().unwrap();
+    let paths = WorkerPaths {
+        workspace_dir: worker_root.path().join("workspace/repo"),
+        state_dir: worker_root.path().join("state"),
+    };
+    let canonical_bytes = b"pub fn answer() -> u32 { 42 }\n".to_vec();
+    let tampered_bytes = b"pub fn answer() -> u32 { 99 }\n".to_vec();
+    assert_eq!(canonical_bytes.len(), tampered_bytes.len());
+
+    let sha = sha256_hex(&canonical_bytes);
+    let entry = SourceManifestEntry {
+        path: "src/lib.rs".to_string(),
+        kind: harbor_rs::offload::wire::SourceEntryKind::File,
+        size: canonical_bytes.len() as u64,
+        executable: false,
+        sha256: Some(sha.clone()),
+        link_target: None,
+    };
+    let entries = vec![entry];
+    let blobs = BTreeMap::from([(sha, canonical_bytes.clone())]);
+    let affinity = StickyVolumeKey {
+        trust: "dev".to_string(),
+        owner: "can".to_string(),
+        canonical_repo_id: "github.com/caniko/demo".to_string(),
+        worktree_id: "wt-15".to_string(),
+        system: "x86_64-linux".to_string(),
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        toolchain_dev_shell_digest: "t".repeat(64),
+        lock_digests: BTreeMap::new(),
+        projected_config_digest: "c".repeat(64),
+        profile: "dev".to_string(),
+        features: Vec::new(),
+    };
+    let lease1 = WorkerLease {
+        claim_id: "c15-1".to_string(),
+        generation: 1,
+        pod_uid: "sts-0-g1".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+
+    let rec = WorkerReconstructor::new(paths.clone());
+    rec.reconstruct(
+        &lease1,
+        &affinity,
+        &entries,
+        &blobs,
+        &FixedClock(1_700_000_000_000_000_000),
+    )
+    .unwrap();
+    rec.record_build_completed(&FixedClock(1_700_000_000_500_000_000))
+        .unwrap();
+
+    // Inject untracked `.cargo/config.toml` AND overwrite `src/lib.rs` with equal-length tampered
+    // bytes while restoring the exact previous mtime!
+    fs::create_dir_all(paths.workspace_dir.join(".cargo")).unwrap();
+    let injected = paths.workspace_dir.join(".cargo/config.toml");
+    fs::write(&injected, "[build]\nrustc-wrapper = \"evil\"\n").unwrap();
+
+    let lib_path = paths.workspace_dir.join("src/lib.rs");
+    let orig_mtime = FileTime::from_last_modification_time(&fs::metadata(&lib_path).unwrap());
+    fs::write(&lib_path, &tampered_bytes).unwrap();
+    filetime::set_file_mtime(&lib_path, orig_mtime).unwrap();
+
+    // Next warm reconstruction MUST purge `.cargo/config.toml` AND detect + overwrite tampered `src/lib.rs`!
+    let mut lease2 = lease1;
+    lease2.claim_id = "c15-2".to_string();
+    lease2.generation = 2;
+    lease2.pod_uid = "sts-0-g2".to_string();
+    let report = rec
+        .reconstruct(
+            &lease2,
+            &affinity,
+            &entries,
+            &blobs,
+            &FixedClock(1_700_000_001_000_000_000),
+        )
+        .unwrap();
+    assert!(
+        !injected.exists(),
+        "injected untracked file MUST be purged on warm reconstruct"
+    );
+    assert_eq!(fs::read(&lib_path).unwrap(), canonical_bytes);
+    assert!(report.written_paths.contains(&"src/lib.rs".to_string()));
+}
+
+#[test]
+fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback_clamps_mtime() {
+    let worker_root = tempdir().unwrap();
+    let paths = WorkerPaths {
+        workspace_dir: worker_root.path().join("workspace/repo"),
+        state_dir: worker_root.path().join("state"),
+    };
+    let sticky = StickyVolumeKey {
+        trust: "dev".to_string(),
+        owner: "can".to_string(),
+        canonical_repo_id: "github.com/caniko/demo".to_string(),
+        worktree_id: "wt-17".to_string(),
+        system: "x86_64-linux".to_string(),
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        toolchain_dev_shell_digest: "t".repeat(64),
+        lock_digests: BTreeMap::new(),
+        projected_config_digest: "c".repeat(64),
+        profile: "dev".to_string(),
+        features: Vec::new(),
+    };
+    let v1 = b"pub const X: u32 = 1;\n".to_vec();
+    let sha1 = sha256_hex(&v1);
+    let entries1 = vec![SourceManifestEntry {
+        path: "src/lib.rs".to_string(),
+        kind: harbor_rs::offload::wire::SourceEntryKind::File,
+        size: v1.len() as u64,
+        executable: false,
+        sha256: Some(sha1.clone()),
+        link_target: None,
+    }];
+    let blobs1 = BTreeMap::from([(sha1, v1)]);
+
+    let base_ns: u128 = 1_700_000_000_000_000_000;
+    let lease1 = WorkerLease {
+        claim_id: "c17-1".to_string(),
+        generation: 1,
+        pod_uid: "sts-slot0-g1".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+    let rec = WorkerReconstructor::new(paths.clone());
+    rec.reconstruct(&lease1, &sticky, &entries1, &blobs1, &FixedClock(base_ns))
+        .unwrap();
+
+    // Simulate a Cargo `.fingerprint` written at `base_ns + 500 ms` while the host clock
+    // then rolls backward by 10 seconds before `record_build_completed`!
+    let fp_path = paths.target_dir().join("debug/.fingerprint/demo-fp");
+    fs::create_dir_all(fp_path.parent().unwrap()).unwrap();
+    fs::write(&fp_path, "fp-ok").unwrap();
+    let fp_ns = base_ns + 500_000_000;
+    filetime::set_file_mtime(
+        &fp_path,
+        FileTime::from_unix_time(
+            i64::try_from(fp_ns / 1_000_000_000).unwrap(),
+            u32::try_from(fp_ns % 1_000_000_000).unwrap(),
+        ),
+    )
+    .unwrap();
+    rec.record_build_completed(&FixedClock(base_ns - 10_000_000_000))
+        .unwrap();
+
+    // Clean generation-tagged pod handoff (`sts-slot0-g1` -> `sts-slot0-g2`) MUST preserve `/state/target`,
+    // AND modified `src/lib.rs` mtime MUST exceed `fp_ns` even with clock still rolled back!
+    let v2 = b"pub const X: u32 = 2;\n".to_vec();
+    let sha2 = sha256_hex(&v2);
+    let entries2 = vec![SourceManifestEntry {
+        path: "src/lib.rs".to_string(),
+        kind: harbor_rs::offload::wire::SourceEntryKind::File,
+        size: v2.len() as u64,
+        executable: false,
+        sha256: Some(sha2.clone()),
+        link_target: None,
+    }];
+    let blobs2 = BTreeMap::from([(sha2, v2)]);
+    let lease2 = WorkerLease {
+        claim_id: "c17-2".to_string(),
+        generation: 2,
+        pod_uid: "sts-slot0-g2".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+    let report2 = rec
+        .reconstruct(
+            &lease2,
+            &sticky,
+            &entries2,
+            &blobs2,
+            &FixedClock(base_ns - 5_000_000_000),
+        )
+        .unwrap();
+    assert!(
+        report2.invalidated_reasons.is_empty(),
+        "clean pod generation handoff MUST preserve sticky target: {:?}",
+        report2.invalidated_reasons
+    );
+    assert!(
+        fp_path.is_file(),
+        "sticky `/state/target` fingerprint MUST be preserved"
+    );
+    let lib_mt = FileTime::from_last_modification_time(
+        &fs::metadata(paths.workspace_dir.join("src/lib.rs")).unwrap(),
+    );
+    let lib_ns = u128::try_from(lib_mt.unix_seconds()).unwrap() * 1_000_000_000
+        + u128::from(lib_mt.nanoseconds());
+    assert!(
+        lib_ns >= fp_ns + MONOTONIC_MTIME_STEP_NS,
+        "modified file mtime ({lib_ns}) must strictly exceed rolled-back fingerprint mtime ({fp_ns})"
+    );
+
+    // Unclean takeover (`lease2` did NOT call `record_build_completed`) -> `lease3` MUST trigger WriterDiscontinuity!
+    let lease3 = WorkerLease {
+        claim_id: "c17-3".to_string(),
+        generation: 3,
+        pod_uid: "sts-slot0-g3".to_string(),
+        branch_id: Some("main".to_string()),
+    };
+    let report3 = rec
+        .reconstruct(
+            &lease3,
+            &sticky,
+            &entries2,
+            &blobs2,
+            &FixedClock(base_ns - 5_000_000_000),
+        )
+        .unwrap();
+    assert!(
+        report3
+            .invalidated_reasons
+            .contains(&StateInvalidationReason::WriterDiscontinuity),
+        "unclean pod takeover MUST invalidate via WriterDiscontinuity: {:?}",
+        report3.invalidated_reasons
+    );
+    assert!(
+        !fp_path.exists(),
+        "WriterDiscontinuity MUST wipe `/state/target`"
+    );
+}
+
+#[test]
+fn regression_19_worker_rejects_credentials_inside_project_cargo_home() {
+    let worker_root = tempdir().unwrap();
+    let paths = WorkerPaths {
+        workspace_dir: worker_root.path().join("workspace/repo"),
+        state_dir: worker_root.path().join("state"),
+    };
+    let proj_cargo_home = worker_root.path().join("project-cargo-home");
+    fs::create_dir_all(&proj_cargo_home).unwrap();
+    fs::write(
+        proj_cargo_home.join("credentials.toml"),
+        "[registry]\ntoken = \"leak\"\n",
+    )
+    .unwrap();
+
+    let proj_str = proj_cargo_home.to_string_lossy().into_owned();
+    assert!(
+        prepare_worker_dev_shell_env(
+            &paths,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&proj_str),
+            None
+        )
+        .is_err(),
+        "project-owned CARGO_HOME containing credentials.toml MUST fail closed"
+    );
+}
+
+#[test]
+fn regression_20_member_working_dir_rel_and_absolute_manifest_path_rewrite() {
+    let dir = tempdir().unwrap();
+    init_cargo_git_repo(dir.path());
+    let member_dir = dir.path().join("crates/app");
+    fs::create_dir_all(member_dir.join("src")).unwrap();
+    fs::write(
+        member_dir.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(member_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let report = project_cargo_configs(
+        dir.path(),
+        &member_dir,
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    assert_eq!(report.working_dir_rel, "crates/app");
+    let wire = report.to_wire_value_checked(None).unwrap();
+    assert_eq!(wire["workingDirRel"], "crates/app");
+
+    let abs_manifest = member_dir.join("Cargo.toml").to_string_lossy().into_owned();
+    let auth = evaluate_remote_eligibility(
+        dir.path(),
+        &member_dir,
+        "check",
+        &["--manifest-path".to_string(), abs_manifest],
+        &BTreeMap::new(),
+        &report,
+    )
+    .unwrap();
+    assert_eq!(
+        auth.remote_argv,
+        vec!["--manifest-path", "crates/app/Cargo.toml"]
+    );
+}
+
+#[test]
+fn regression_21_toolchain_caps_default_fail_closed_and_detect_from_env() {
+    assert!(!HarborToolchainCapabilities::default().supplies_verified_clang_mold);
+
+    // Valid Harbor-generated `$CARGO_HOME/config.toml` with clang + mold -> true!
+    let triple = harbor_rs::offload::cargo_config::default_native_linux_triple();
+    let harbor_home = tempdir().unwrap();
+    fs::write(
+        harbor_home.path().join("config.toml"),
+        format!(
+            "# Generated by harbor-rs — https://github.com/caniko/harbor-rs\n\n\
+             [target.{triple}]\n\
+             linker = \"/nix/store/aaaa-clang/bin/clang\"\n\
+             rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]\n"
+        ),
+    )
+    .unwrap();
+    let mut env = BTreeMap::new();
+    env.insert(
+        "CARGO_HOME".to_string(),
+        harbor_home.path().to_string_lossy().into_owned(),
+    );
+    let detected = HarborToolchainCapabilities::detect_from_env(&env, None);
+    assert!(detected.supplies_verified_clang_mold);
+
+    // Project CARGO_HOME override suppresses clang/mold stripping even if env has Harbor home.
+    assert!(
+        !HarborToolchainCapabilities::detect_from_env(&env, Some("/custom"))
+            .supplies_verified_clang_mold
+    );
+
+    // Non-Harbor user config in CARGO_HOME -> fail-closed false!
+    let user_home = tempdir().unwrap();
+    fs::write(
+        user_home.path().join("config.toml"),
+        format!(
+            "# User custom cargo config\n[target.{triple}]\n\
+             linker = \"/nix/store/aaaa-clang/bin/clang\"\n\
+             rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]\n"
+        ),
+    )
+    .unwrap();
+    env.insert(
+        "CARGO_HOME".to_string(),
+        user_home.path().to_string_lossy().into_owned(),
+    );
+    assert!(!HarborToolchainCapabilities::detect_from_env(&env, None).supplies_verified_clang_mold);
+}
+
+#[test]
+fn regression_22_clamp_remote_argv_parallelism() {
+    let clamped = clamp_remote_argv_parallelism(
+        &[
+            "check".to_string(),
+            "-j64".to_string(),
+            "--jobs".to_string(),
+            "32".to_string(),
+            "--jobs=2".to_string(),
+        ],
+        OffloadOperation::CargoCheck,
+        8,
+    );
+    assert_eq!(
+        clamped,
+        vec!["check", "-j", "8", "--jobs", "8", "--jobs", "2"]
+    );
+
+    let nx = clamp_remote_argv_parallelism(
+        &[
+            "nextest".to_string(),
+            "run".to_string(),
+            "--test-threads".to_string(),
+            "64".to_string(),
+            "--test-threads=3".to_string(),
+        ],
+        OffloadOperation::CargoNextest,
+        6,
+    );
+    assert_eq!(
+        nx,
+        vec![
+            "nextest",
+            "run",
+            "--test-threads",
+            "6",
+            "--test-threads",
+            "3"
+        ]
+    );
+}
+
+#[test]
+fn regression_23_transitive_local_path_dependency_escape_refused() {
+    let outer = tempdir().unwrap();
+    let repo = outer.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_cargo_git_repo(&repo);
+    fs::create_dir_all(repo.join("inner/src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\ninner = { path = \"inner\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("inner/Cargo.toml"),
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\next = { path = \"../../outside-dep\" }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("inner/src/lib.rs"), "pub fn inner() {}\n").unwrap();
+
+    let proj = project_cargo_configs(
+        &repo,
+        &repo,
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    let denial = evaluate_remote_eligibility(&repo, &repo, "check", &[], &BTreeMap::new(), &proj)
+        .unwrap_err();
+    assert!(
+        matches!(denial, RemoteDenial::ExternalPathDependency { .. }),
+        "transitive external path dep MUST be refused, got {denial:?}"
+    );
+}
+
+#[test]
+fn regression_25_diagnostic_rewrite_preserves_source_code_text_and_suggestions() {
+    let local_root = Path::new("/work/example/workspace");
+    let diag = serde_json::json!({
+        "reason": "compiler-message",
+        "manifest_path": "/workspace/queryfabric/Cargo.toml",
+        "target": { "src_path": "/workspace/queryfabric/src/lib.rs" },
+        "message": {
+            "rendered": "error: bad\n --> /workspace/queryfabric/src/lib.rs:4:9",
+            "spans": [{
+                "file_name": "/workspace/queryfabric/src/lib.rs",
+                "label": "literal \"/workspace/queryfabric/data\" here",
+                "suggested_replacement": "\"/workspace/queryfabric/data\"",
+                "text": [{
+                    "text": "    let p = \"/workspace/queryfabric/data\";",
+                    "highlight_start": 13,
+                    "highlight_end": 42
+                }]
+            }]
+        }
+    });
+    let rewritten = rewrite_json_diagnostic(&diag, "/workspace/queryfabric", local_root);
+    assert_eq!(
+        rewritten["manifest_path"].as_str().unwrap(),
+        "/work/example/workspace/Cargo.toml"
+    );
+    assert_eq!(
+        rewritten["message"]["spans"][0]["file_name"]
+            .as_str()
+            .unwrap(),
+        "/work/example/workspace/src/lib.rs"
+    );
+    // Source-code text, suggested_replacement, and label MUST stay verbatim!
+    assert_eq!(
+        rewritten["message"]["spans"][0]["text"][0]["text"]
+            .as_str()
+            .unwrap(),
+        "    let p = \"/workspace/queryfabric/data\";"
+    );
+    assert_eq!(
+        rewritten["message"]["spans"][0]["suggested_replacement"]
+            .as_str()
+            .unwrap(),
+        "\"/workspace/queryfabric/data\""
+    );
+    assert_eq!(
+        rewritten["message"]["spans"][0]["label"].as_str().unwrap(),
+        "literal \"/workspace/queryfabric/data\" here"
+    );
+}
+
+fn build_synthetic_elf64_with_needed(
+    machine: u16,
+    interp: &str,
+    runpath: &str,
+    needed: &[&str],
+) -> Vec<u8> {
+    let mut strtab = Vec::new();
+    strtab.push(0);
+    let runpath_off = strtab.len() as u64;
+    strtab.extend_from_slice(runpath.as_bytes());
+    strtab.push(0);
+    let mut needed_offs = Vec::new();
+    for n in needed {
+        needed_offs.push(strtab.len() as u64);
+        strtab.extend_from_slice(n.as_bytes());
+        strtab.push(0);
+    }
+
+    let mut interp_bytes = interp.as_bytes().to_vec();
+    interp_bytes.push(0);
+    let phnum = 3u16;
+    let interp_offset = 64u64 + u64::from(phnum) * 56;
+    let interp_size = interp_bytes.len() as u64;
+    let dynamic_offset = (interp_offset + interp_size + 7) & !7;
+    let mut dynamic_entries: Vec<(u64, u64)> = vec![
+        (5, 0),                    // DT_STRTAB
+        (10, strtab.len() as u64), // DT_STRSZ
+        (29, runpath_off),         // DT_RUNPATH
+    ];
+    for off in needed_offs {
+        dynamic_entries.push((1, off)); // DT_NEEDED
+    }
+    dynamic_entries.push((0, 0)); // DT_NULL
+    let dynamic_size = (dynamic_entries.len() as u64) * 16;
+    let strtab_offset = dynamic_offset + dynamic_size;
+    let file_size = strtab_offset + strtab.len() as u64;
+
+    let mut bytes = Vec::with_capacity(usize::try_from(file_size).unwrap());
+    bytes.extend_from_slice(b"\x7fELF\x02\x01\x01\0");
+    bytes.extend_from_slice(&[0u8; 8]);
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&machine.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&64u64.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    for field in [64u16, 56, phnum, 64, 0, 0] {
+        bytes.extend_from_slice(&field.to_le_bytes());
+    }
+    let push_phdr = |buf: &mut Vec<u8>, kind: u32, off: u64, sz: u64, align: u64| {
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        for field in [off, off, off, sz, sz, align] {
+            buf.extend_from_slice(&field.to_le_bytes());
+        }
+    };
+    push_phdr(&mut bytes, 1, 0, file_size, 0x1000);
+    push_phdr(&mut bytes, 3, interp_offset, interp_size, 1);
+    push_phdr(&mut bytes, 2, dynamic_offset, dynamic_size, 8);
+    bytes.extend_from_slice(&interp_bytes);
+    while (bytes.len() as u64) < dynamic_offset {
+        bytes.push(0);
+    }
+    for (idx, (tag, val)) in dynamic_entries.into_iter().enumerate() {
+        let actual_val = if idx == 0 { strtab_offset } else { val };
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&actual_val.to_le_bytes());
+    }
+    bytes.extend_from_slice(&strtab);
+    bytes
+}
+
+#[test]
+fn regression_26_elf_dt_needed_store_path_and_nonexistent_interp_file_refused() {
+    let interp_root = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc-2.40";
+    let interp = format!("{interp_root}/lib/ld-linux-x86-64.so.2");
+    let runpath_root = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-lib-14.2";
+    let needed_root = "/nix/store/dddddddddddddddddddddddddddddddd-openssl-3.3";
+    let needed_so = format!("{needed_root}/lib/libssl.so.3");
+    let host_machine = match std::env::consts::ARCH {
+        "aarch64" => goblin::elf::header::EM_AARCH64,
+        _ => goblin::elf::header::EM_X86_64,
+    };
+
+    let elf = build_synthetic_elf64_with_needed(
+        host_machine,
+        &interp,
+        &format!("{runpath_root}/lib"),
+        &[&needed_so],
+    );
+    let info = inspect_elf_bytes(&elf).unwrap();
+    assert!(
+        info.nix_store_roots.contains(needed_root),
+        "DT_NEEDED /nix/store path MUST be extracted: {:?}",
+        info.nix_store_roots
+    );
+
+    let (kp, sig_verifier) = test_ed25519_signer("k26");
+    let manifest_digest = "e".repeat(64);
+    let mut host = HostRuntimeSpec::detect_production();
+    host.expected_owner = Some("can".to_string());
+    let mut desc = ArtifactDescriptor {
+        name: "app26".to_string(),
+        rel_path: "debug/app26".to_string(),
+        sha256: sha256_hex(&elf),
+        size: elf.len() as u64,
+        elf_interp: Some(interp),
+        nix_store_requisites: vec![
+            interp_root.to_string(),
+            runpath_root.to_string(),
+            needed_root.to_string(),
+        ],
+        owner: Some("can".to_string()),
+        system: Some(host.system.clone()),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        required_cpu_features: Vec::new(),
+        signature: None,
+    };
+    let mut term = TerminalResult {
+        exit_code: 0,
+        state: RequestState::Succeeded,
+        manifest_digest: manifest_digest.clone(),
+        toolchain_digest: "0".repeat(64),
+        worker_digest: "1".repeat(64),
+        pod_uid: "pod-26".to_string(),
+        sandboxed: false,
+        advisory: true,
+        peak_rss_bytes: 1024,
+        artifacts: Vec::new(),
+        realized_paths: Vec::new(),
+        report_json: None,
+    };
+    desc.signature = Some(sign_test_artifact(
+        &kp,
+        "k26",
+        &manifest_digest,
+        &term,
+        &desc,
+    ));
+    term.artifacts = vec![desc.clone()];
+
+    let cache = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+
+    // Missing `DT_NEEDED` store root refused!
+    let missing_needed = AllowListNixVerifier {
+        allowed: BTreeSet::from([interp_root.to_string(), runpath_root.to_string()]),
+        allow_synthetic_interp: true,
+    };
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &term,
+            &desc,
+            &elf,
+            true,
+            &host,
+            &sig_verifier,
+            &missing_needed,
+            cache.path(),
+            ws.path()
+        )
+        .is_err()
+    );
+
+    // All store roots present, but `PT_INTERP` file does not exist on disk -> refused!
+    let strict_interp = AllowListNixVerifier {
+        allowed: BTreeSet::from([
+            interp_root.to_string(),
+            runpath_root.to_string(),
+            needed_root.to_string(),
+        ]),
+        allow_synthetic_interp: false,
+    };
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &term,
+            &desc,
+            &elf,
+            true,
+            &host,
+            &sig_verifier,
+            &strict_interp,
+            cache.path(),
+            ws.path()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn regression_27_artifact_selection_by_bin_and_ambiguous_multi_exe_refusal() {
+    let mk = |name: &str| ArtifactDescriptor {
+        name: name.to_string(),
+        rel_path: format!("debug/{name}"),
+        sha256: "a".repeat(64),
+        size: 100,
+        elf_interp: None,
+        nix_store_requisites: Vec::new(),
+        owner: Some("can".to_string()),
+        system: None,
+        arch: None,
+        required_cpu_features: Vec::new(),
+        signature: None,
+    };
+    let list = vec![mk("alpha"), mk("wanted")];
+    let chosen =
+        select_artifacts_for_operation(OffloadOperation::CargoRun, Some("wanted"), &list).unwrap();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].name, "wanted");
+
+    // Multi-artifact `cargo run` without `--bin` MUST fail closed as ambiguous!
+    assert!(select_artifacts_for_operation(OffloadOperation::CargoRun, None, &list).is_err());
+
+    // Nonexistent `--bin` MUST fail closed!
+    assert!(
+        select_artifacts_for_operation(OffloadOperation::CargoRun, Some("missing"), &list).is_err()
+    );
+}
+
+#[test]
+fn regression_28_artifact_cache_root_inside_workspace_or_symlink_escape_refused() {
+    let (kp, sig_verifier) = test_ed25519_signer("k28");
+    let asset_bytes = b"static asset payload\n";
+    let sha = sha256_hex(asset_bytes);
+    let manifest_digest = "e".repeat(64);
+    let mut host = HostRuntimeSpec::detect_production();
+    host.expected_owner = Some("can".to_string());
+    let mut desc = ArtifactDescriptor {
+        name: "asset.txt".to_string(),
+        rel_path: "debug/asset.txt".to_string(),
+        sha256: sha.clone(),
+        size: asset_bytes.len() as u64,
+        elf_interp: None,
+        nix_store_requisites: Vec::new(),
+        owner: Some("can".to_string()),
+        system: Some(host.system.clone()),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        required_cpu_features: Vec::new(),
+        signature: None,
+    };
+    let mut term = TerminalResult {
+        exit_code: 0,
+        state: RequestState::Succeeded,
+        manifest_digest: manifest_digest.clone(),
+        toolchain_digest: "0".repeat(64),
+        worker_digest: "1".repeat(64),
+        pod_uid: "pod-28".to_string(),
+        sandboxed: false,
+        advisory: true,
+        peak_rss_bytes: 1024,
+        artifacts: Vec::new(),
+        realized_paths: Vec::new(),
+        report_json: None,
+    };
+    desc.signature = Some(sign_test_artifact(
+        &kp,
+        "k28",
+        &manifest_digest,
+        &term,
+        &desc,
+    ));
+    term.artifacts = vec![desc.clone()];
+
+    let ws = tempdir().unwrap();
+    // 28a. Cache root placed inside workspace checkout MUST be refused!
+    let inside_cache = ws.path().join(".cache/offload");
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &term,
+            &desc,
+            asset_bytes,
+            false,
+            &host,
+            &sig_verifier,
+            &AllowAllNixVerifier,
+            &inside_cache,
+            ws.path()
+        )
+        .is_err()
+    );
+
+    // 28b. Symlinked digest dir pointing into workspace checkout MUST be refused!
+    let outside_cache = tempdir().unwrap();
+    let escape_target = ws.path().join("escaped");
+    fs::create_dir_all(&escape_target).unwrap();
+    std::os::unix::fs::symlink(&escape_target, outside_cache.path().join(&sha)).unwrap();
+    assert!(
+        verify_and_install_artifact_bytes(
+            &manifest_digest,
+            &term,
+            &desc,
+            asset_bytes,
+            false,
+            &host,
+            &sig_verifier,
+            &AllowAllNixVerifier,
+            outside_cache.path(),
+            ws.path()
+        )
+        .is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod pod {
+    use super::*;
+    use harbor_rs::offload::wire::SourceEntryKind;
+    use serde_json::{Value, json};
+    use std::process::{Child, Stdio};
+
+    // Transport-only fixture. Keep TLS verification on in the actual worker,
+    // including the negative CA test. No test-only HTTP bypass in production.
+    const GATEWAY: &str = r"
+import http.server, ssl, json, pathlib, hashlib
+P = pathlib.Path
+class Handler(http.server.BaseHTTPRequestHandler):
+    def handle_request(self):
+        prefix = '/v1/internal/requests/req-1/'
+        if (self.headers.get('Authorization') != 'Bearer scoped-worker' or
+            self.headers.get('X-Canix-Generation') != '7' or
+            self.headers.get('X-Canix-Pod-Uid') != 'pod-1' or
+            not self.path.startswith(prefix)):
+            self.send_error(403)
+            return
+        route = self.path[len(prefix):]
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        with open('calls', 'a') as log:
+            print(self.command, route, file=log)
+        reply = b'{}'
+        if self.command == 'GET' and route == 'source/manifest':
+            reply = P('manifest').read_bytes()
+        elif self.command == 'GET' and route.startswith('source/blobs/'):
+            reply = P(route.split('/')[-1]).read_bytes()
+        elif self.command == 'POST' and route == 'heartbeat':
+            if P('fence').exists():
+                self.send_error(409)
+                return
+        elif self.command == 'POST' and route == 'events':
+            with open('events', 'ab') as log:
+                log.write(body + b'\n')
+            if json.loads(body)['payload'] == 'waiting-for-lease':
+                P('fence').touch()
+        elif self.command == 'PUT' and route == 'artifacts/' + hashlib.sha256(body).hexdigest():
+            P('upload').write_bytes(body)
+        elif self.command == 'POST' and route == 'complete':
+            P('terminal').write_bytes(body)
+        else:
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+    do_GET = do_POST = do_PUT = handle_request
+    def log_message(self, *args): pass
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain('ca.crt', 'server.key')
+server.socket = context.wrap_socket(server.socket, server_side=True)
+print(server.server_port, flush=True)
+server.serve_forever()
+";
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        server: Child,
+        url: String,
+        dispatch: Value,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.server.kill();
+            let _ = self.server.wait();
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let cert = Command::new("openssl")
+                .current_dir(root)
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                    "-keyout",
+                    "server.key",
+                    "-out",
+                    "ca.crt",
+                ])
+                .output()
+                .unwrap();
+            assert!(cert.status.success(), "{cert:?}");
+            let mut server = Command::new("python3")
+                .args(["-I", "-c", GATEWAY])
+                .current_dir(root)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut port = String::new();
+            BufReader::new(server.stdout.take().unwrap())
+                .read_line(&mut port)
+                .unwrap();
+            assert!(!port.is_empty());
+            fs::write(root.join("token"), "scoped-worker\n").unwrap();
+            // Stand in only for Nix evaluation. Run the actual Cargo toolchain
+            // against a dependency-free crate and a real target directory.
+            let nix = root.join("nix");
+            fs::write(
+                &nix,
+                r#"#!/bin/sh
+set -eu
+test "$1" = develop
+test "$2" = --no-update-lock-file
+test "$3" = --no-write-lock-file
+test "$4" = "path:$PWD"
+test "$5" = --command
+test -z "${CARGO_REGISTRY_TOKEN-}${RUSTFLAGS-}${SCCACHE_DIR-}"
+test "$CARGO_BUILD_JOBS" = 1
+test ! -e stale
+shift 5
+exec "$@"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+            let src = root.join("src");
+            fs::create_dir_all(src.join(".cargo")).unwrap();
+            fs::create_dir_all(src.join("src")).unwrap();
+            let mut entries = Vec::new();
+            for (path, content) in [
+                (
+                    ".cargo/config.toml",
+                    "[build]\njobs = 2\n[net]\noffline = true\n",
+                ),
+                (
+                    "Cargo.lock",
+                    "version = 4\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("flake.lock", "{}"),
+                ("flake.nix", "{ outputs = _: {}; }"),
+                (
+                    "src/main.rs",
+                    "fn main() { let unused = 42; panic!(\"run must remain local\"); }\n#[test] fn portable() {}\n",
+                ),
+            ] {
+                let digest = sha256_hex(content.as_bytes());
+                fs::write(src.join(path), content).unwrap();
+                fs::write(root.join(&digest), content).unwrap();
+                entries.push(SourceManifestEntry {
+                    path: path.into(),
+                    kind: SourceEntryKind::File,
+                    executable: false,
+                    sha256: Some(digest),
+                    size: content.len() as u64,
+                    link_target: None,
+                });
+            }
+            let report = project_cargo_configs(
+                &src,
+                &src,
+                &WorkerCapacity {
+                    explicit_cli_jobs: Some(1),
+                    ..WorkerCapacity::default()
+                },
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            let digest = compute_manifest_digest(&entries).unwrap();
+            fs::write(
+                root.join("manifest"),
+                json!({
+                    "claimId":"claim", "generation":7, "manifestDigest":digest, "entries":entries,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let dispatch = json!({
+                "requestId":"req-1", "claimId":"claim", "generation":7, "repoId":"host/org/demo",
+                "manifestDigest":digest, "operation":"cargo-check", "argv":[],
+                "cargoProjection": report.to_wire_value_checked(None).unwrap(),
+                "sandboxed":true, "owner":"user", "poolId":"linux",
+                "podUid":"pod-1", "system": harbor_rs::offload::policy::current_nix_system(),
+                "cpuMillis":1000, "memoryMib":2048,
+            });
+            Self {
+                dir,
+                server,
+                url: format!("https://127.0.0.1:{}", port.trim()),
+                dispatch,
+            }
+        }
+
+        fn command(&self) -> Command {
+            let root = self.dir.path();
+            fs::write(root.join("request.json"), self.dispatch.to_string()).unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_harbor-rs"));
+            cmd.current_dir(root)
+                .env(
+                    "PATH",
+                    format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
+                )
+                .env("CARGO_REGISTRY_TOKEN", "should-not-leak")
+                .env("RUSTFLAGS", "--invalid")
+                .env("SCCACHE_DIR", "should-not-leak")
+                .args([
+                    "offload",
+                    "worker",
+                    "--gateway-url",
+                    &self.url,
+                    "--request-id",
+                    "req-1",
+                    "--generation",
+                    "7",
+                    "--pod-uid",
+                    "pod-1",
+                ])
+                .arg("--tls-ca-cert")
+                .arg(root.join("ca.crt"))
+                .arg("--token-file")
+                .arg(root.join("token"))
+                .arg("--workspace")
+                .arg(root.join("workspace"))
+                .arg("--state-root")
+                .arg(root.join("state"));
+            cmd
+        }
+
+        fn read(&self, file: &str) -> String {
+            fs::read_to_string(self.dir.path().join(file)).unwrap()
+        }
+
+        fn run(&self) -> TerminalResult {
+            let out = self.command().output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let terminal: TerminalResult = serde_json::from_str(&self.read("terminal")).unwrap();
+            assert_eq!(terminal.manifest_digest, self.dispatch["manifestDigest"]);
+            assert_eq!(terminal.pod_uid, "pod-1");
+            assert_eq!(
+                terminal.state,
+                RequestState::Succeeded,
+                "{}",
+                self.read("events")
+            );
+            assert_eq!(terminal.exit_code, 0);
+            terminal
+        }
+    }
+
+    #[test]
+    fn worker_tls_build_run_and_verify_signed_upload() {
+        let mut f = Fixture::new();
+        let root = f.dir.path();
+        fs::create_dir_all(root.join("workspace/demo")).unwrap();
+        fs::write(root.join("workspace/demo/stale"), "removed").unwrap();
+        let host = HostRuntimeSpec::detect_production();
+        let (key, verifier) = test_ed25519_signer("gateway");
+        for op in ["cargo-build", "cargo-run"] {
+            f.dispatch["operation"] = json!(op);
+            f.dispatch["argv"] = json!(["--bin", "demo"]);
+            let result = f.run();
+            assert_eq!(result.artifacts.len(), 1);
+            let mut desc = result.artifacts[0].clone();
+            assert_eq!(desc.name, "demo");
+            assert_eq!(desc.rel_path, "debug/demo");
+            assert_eq!(desc.arch.as_ref(), Some(&host.arch));
+            assert_eq!(desc.system.as_ref(), Some(&host.system));
+            assert!(desc.signature.is_none());
+            let bytes = fs::read(root.join("upload")).unwrap();
+            let elf = inspect_elf_bytes(&bytes).unwrap();
+            assert_eq!(desc.elf_interp, elf.interpreter);
+            assert_eq!(
+                desc.nix_store_requisites,
+                elf.nix_store_roots.into_iter().collect::<Vec<_>>()
+            );
+            desc.owner.clone_from(&host.expected_owner);
+            desc.signature = Some(sign_test_artifact(
+                &key,
+                "gateway",
+                &result.manifest_digest,
+                &result,
+                &desc,
+            ));
+            let installed = verify_and_install_artifact_bytes(
+                &result.manifest_digest,
+                &result,
+                &desc,
+                &bytes,
+                true,
+                &host,
+                &verifier,
+                &AllowAllNixVerifier,
+                &root.join("installed"),
+                &root.join("workspace"),
+            )
+            .unwrap();
+            assert_eq!(fs::read(installed.installed_path).unwrap(), bytes);
+            fs::remove_file(root.join("upload")).unwrap();
+        }
+        assert!(f.read("calls").contains("POST heartbeat"));
+        assert_eq!(f.read("calls").matches("POST complete").count(), 2);
+        assert_eq!(f.read("calls").matches("GET source/blobs/").count(), 7);
+        assert!(
+            f.read("state/cargo-projected/config.toml")
+                .contains("offline = true")
+        );
+        assert!(
+            !f.read("state/cargo-projected/config.toml")
+                .contains("jobs = 2")
+        );
+        let events: Vec<Value> = f
+            .read("events")
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert!(
+            events.iter().any(
+                |e| e["stream"] == "diagnostic" && e["payload"]["reason"] == "compiler-message"
+            )
+        );
+        for stream in ["stdout", "stderr"] {
+            assert!(events.iter().any(|e| e["stream"] == stream));
+        }
+        let state: Value = serde_json::from_str(&f.read("state/manifest.json")).unwrap();
+        assert_eq!(state["cleanHandoff"], true);
+    }
+
+    #[test]
+    fn worker_tls_non_artifact_operations_and_cargo_failure() {
+        let mut f = Fixture::new();
+        for op in ["cargo-check", "cargo-clippy", "cargo-nextest"] {
+            f.dispatch["operation"] = json!(op);
+            if op == "cargo-nextest" {
+                f.dispatch["argv"] = json!(["run"]);
+            }
+            let result = f.run();
+            assert!(result.artifacts.is_empty());
+            if op == "cargo-nextest" {
+                let report = result.report_json.unwrap();
+                assert_eq!(report["executedRemote"][0]["testName"], "portable");
+                assert!(
+                    report["nextestListJson"]
+                        .as_str()
+                        .unwrap()
+                        .contains("portable")
+                );
+            }
+        }
+        assert!(!f.read("calls").contains("PUT "));
+        f.dispatch["operation"] = json!("cargo-check");
+        f.dispatch["argv"] = json!(["--bin", "missing"]);
+        assert!(f.command().status().unwrap().success());
+        let failed: TerminalResult = serde_json::from_str(&f.read("terminal")).unwrap();
+        assert_eq!(failed.state, RequestState::Failed);
+        assert_ne!(failed.exit_code, 0);
+        assert!(failed.artifacts.is_empty());
+    }
+
+    #[test]
+    fn worker_tls_fences_running_process_group_before_completion() {
+        let f = Fixture::new();
+        let root = f.dir.path();
+        fs::write(
+            root.join("nix"),
+            "#!/bin/sh\necho waiting-for-lease\nsleep 30\ntouch escaped\n",
+        )
+        .unwrap();
+        let start = Instant::now();
+        let out = f.command().output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("409"),
+            "{out:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(28));
+        assert!(f.read("calls").contains("POST events\nPOST heartbeat"));
+        assert!(!root.join("terminal").exists());
+        assert!(!root.join("workspace/demo/escaped").exists());
+    }
+
+    #[test]
+    fn worker_tls_refuses_bad_ca_token_and_corrupt_source() {
+        let f = Fixture::new();
+        let root = f.dir.path();
+        fs::rename(root.join("ca.crt"), root.join("trust")).unwrap();
+        fs::write(root.join("ca.crt"), "not a CA").unwrap();
+        assert!(!f.command().output().unwrap().status.success());
+        assert!(!root.join("calls").exists());
+        fs::rename(root.join("trust"), root.join("ca.crt")).unwrap();
+        fs::write(root.join("token"), "wrong").unwrap();
+        assert!(!f.command().output().unwrap().status.success());
+        assert!(!root.join("calls").exists());
+        fs::write(root.join("token"), "scoped-worker").unwrap();
+        fs::write(root.join(sha256_hex(b"{}")), "[]").unwrap();
+        let out = f.command().output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("sha256 mismatch"),
+            "{out:?}"
+        );
+        assert!(!root.join("workspace/demo/Cargo.toml").exists());
+        let failed: TerminalResult = serde_json::from_str(&f.read("terminal")).unwrap();
+        assert_eq!(failed.state, RequestState::Failed);
+    }
+
+    #[test]
+    fn worker_rejects_stale_identity_and_symlink_artifacts() {
+        let mut f = Fixture::new();
+        let root = f.dir.path();
+        f.dispatch["podUid"] = json!("stale");
+        let stale = f.command().output().unwrap();
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("identity mismatch"));
+        assert!(!root.join("calls").exists());
+        f.dispatch["podUid"] = json!("pod-1");
+        f.dispatch["operation"] = json!("cargo-build");
+        fs::write(root.join("nix"), r#"#!/bin/sh
+set -eu
+ln -s "$(command -v curl)" "$CARGO_TARGET_DIR/fake"
+printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s/fake"}\n' "$CARGO_TARGET_DIR"
+"#).unwrap();
+        let failed = f.command().output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("unsafe artifact path"),
+            "{failed:?}"
+        );
+        assert!(!f.read("calls").contains("PUT "));
+        let terminal: TerminalResult = serde_json::from_str(&f.read("terminal")).unwrap();
+        assert_eq!(terminal.state, RequestState::Failed);
+        assert!(terminal.artifacts.is_empty());
+    }
+
+    #[test]
+    fn worker_tls_runs_with_k8s_dispatch_env_contract() {
+        let f = Fixture::new();
+        let root = f.dir.path();
+        fs::write(root.join("request.json"), f.dispatch.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_harbor-rs"))
+            .current_dir(root)
+            .env(
+                "PATH",
+                format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("CANIX_GATEWAY_URL", &f.url)
+            .env("CANIX_TLS_CA_CERT", root.join("ca.crt"))
+            .env("CANIX_POD_UID", "pod-1")
+            .env("CANIX_WORKER_TOKEN_FILE", root.join("token"))
+            .env("CANIX_REQUEST_FILE", root.join("request.json"))
+            .args(["offload", "worker"])
+            .arg("--workspace")
+            .arg(root.join("workspace"))
+            .arg("--state-root")
+            .arg(root.join("state"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "env-contract worker failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let terminal: TerminalResult = serde_json::from_str(&f.read("terminal")).unwrap();
+        assert_eq!(terminal.state, RequestState::Succeeded);
+        assert_eq!(terminal.pod_uid, "pod-1");
+    }
+}

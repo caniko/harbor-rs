@@ -1,0 +1,2241 @@
+//! Container-side worker monotonic snapshot reconstructor, sticky volume
+//! affinity/invalidation manager, and clean credential-free dev-shell environment
+//! builder (`harbor_rs::offload::worker`, §4.2).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use filetime::{FileTime, set_file_mtime};
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+use crate::offload::snapshot::{forbidden_path_reason, validate_manifest_symlink_graph};
+use crate::offload::wire::{
+    SourceEntryKind, SourceManifestEntry, compute_manifest_digest, sha256_hex,
+};
+
+/// Minimum monotonic mtime step (1 ms in nanoseconds) applied to modified/new files
+/// so Cargo `.fingerprint` always observes modified files & `build.rs` inputs as newer
+/// than the previous build regardless of client/worker clock skew or NTP rollbacks.
+pub const MONOTONIC_MTIME_STEP_NS: u128 = 1_000_000;
+
+/// Schema version for `/state/manifest.json`.
+pub const WORKER_STATE_SCHEMA_VERSION: u32 = 1;
+
+/// Clock abstraction enabling deterministic tests of NTP backward jumps and client skew.
+pub trait WorkerClock {
+    /// Return current worker wall-clock timestamp in nanoseconds since UNIX epoch.
+    fn now_unix_nanos(&self) -> u128;
+}
+
+/// Default production worker clock backed by the worker container's own `SystemTime`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemWorkerClock;
+
+impl WorkerClock for SystemWorkerClock {
+    fn now_unix_nanos(&self) -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    }
+}
+
+/// Sticky volume affinity routing key per §4.2 (source digest is excluded so warm
+/// targets persist across incremental edits while invalidating on input/config shifts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickyVolumeKey {
+    pub trust: String,
+    pub owner: String,
+    pub canonical_repo_id: String,
+    pub worktree_id: String,
+    pub system: String,
+    pub target_triple: String,
+    pub toolchain_dev_shell_digest: String,
+    pub lock_digests: BTreeMap<String, String>,
+    pub projected_config_digest: String,
+    pub profile: String,
+    pub features: Vec<String>,
+}
+
+impl StickyVolumeKey {
+    /// Deterministic SHA-256 digest identifying this sticky volume slot.
+    #[must_use]
+    pub fn affinity_digest(&self) -> String {
+        let mut features = self.features.clone();
+        features.sort();
+        features.dedup();
+        let canonical = serde_json::json!({
+            "trust": self.trust,
+            "owner": self.owner,
+            "canonicalRepoId": self.canonical_repo_id,
+            "worktreeId": self.worktree_id,
+            "system": self.system,
+            "targetTriple": self.target_triple,
+            "toolchainDevShellDigest": self.toolchain_dev_shell_digest,
+            "lockDigests": self.lock_digests,
+            "projectedConfigDigest": self.projected_config_digest,
+            "profile": self.profile,
+            "features": features,
+        });
+        sha256_hex(canonical.to_string().as_bytes())
+    }
+}
+
+/// Fenced exclusive lease metadata governing writes to `/workspace/<repo>` and `/state/*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerLease {
+    pub claim_id: String,
+    pub generation: u64,
+    pub pod_uid: String,
+    pub branch_id: Option<String>,
+}
+
+/// Per-file tracking state persisted inside `/state/manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedWorkerFile {
+    pub kind: SourceEntryKind,
+    pub executable: bool,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+    pub mtime_ns: u128,
+}
+
+/// Persistent worker state stored atomically at `/state/manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerManifestState {
+    pub schema_version: u32,
+    /// `false` while a snapshot apply is in flight; `true` only after clean activation.
+    pub active: bool,
+    /// `true` only after the previous build cleanly completed via [`WorkerReconstructor::record_build_completed`].
+    ///
+    /// Allows normal frozen-v1 consecutive lease turnover (where `gateway.rs` derives
+    /// `sts-<slot>-g<gen>` with incrementing generation) to retain warm `/state/{target,build}`,
+    /// while detecting a lost/crashed writer that took over mid-build without clean handoff.
+    #[serde(default)]
+    pub clean_handoff: bool,
+    pub lease: WorkerLease,
+    pub affinity_digest: String,
+    pub manifest_digest: String,
+    /// High-water worker monotonic timestamp (ns) across all applied files & completed builds.
+    pub last_build_mtime_ns: u128,
+    pub files: BTreeMap<String, TrackedWorkerFile>,
+}
+
+/// Why `/state/{target,build}` was invalidated before reconstruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StateInvalidationReason {
+    MissingOrCorruptStateManifest,
+    InterruptedPreviousActivation,
+    AffinityKeyChanged,
+    BranchDiscontinuity,
+    WriterDiscontinuity,
+}
+
+/// Summary receipt returned by [`WorkerReconstructor::reconstruct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconstructionReceipt {
+    pub manifest_digest: String,
+    pub affinity_digest: String,
+    pub applied_mtime_ns: u128,
+    pub deleted_paths: Vec<String>,
+    pub written_paths: Vec<String>,
+    pub unchanged_paths: Vec<String>,
+    pub invalidated_reasons: Vec<StateInvalidationReason>,
+}
+
+/// Exclusive workspace + state directory layout inside a Cargo offload worker pod.
+#[derive(Debug, Clone)]
+pub struct WorkerPaths {
+    /// `/workspace/<repo>`
+    pub workspace_dir: PathBuf,
+    /// `/state`
+    pub state_dir: PathBuf,
+}
+
+impl WorkerPaths {
+    /// Canonical in-pod layout `/workspace/<repo>` and `/state`.
+    #[must_use]
+    pub fn canonical(repo_name: &str) -> Self {
+        Self {
+            workspace_dir: PathBuf::from("/workspace").join(repo_name),
+            state_dir: PathBuf::from("/state"),
+        }
+    }
+
+    /// `/state/target`
+    #[must_use]
+    pub fn target_dir(&self) -> PathBuf {
+        self.state_dir.join("target")
+    }
+
+    /// `/state/build`
+    #[must_use]
+    pub fn build_dir(&self) -> PathBuf {
+        self.state_dir.join("build")
+    }
+
+    /// `/state/home`
+    #[must_use]
+    pub fn home_dir(&self) -> PathBuf {
+        self.state_dir.join("home")
+    }
+
+    /// `/state/cache`
+    #[must_use]
+    pub fn cache_dir(&self) -> PathBuf {
+        self.state_dir.join("cache")
+    }
+
+    /// `/state/manifest.json`
+    #[must_use]
+    pub fn manifest_path(&self) -> PathBuf {
+        self.state_dir.join("manifest.json")
+    }
+
+    /// `/state/.worker.lock`
+    #[must_use]
+    pub fn lock_path(&self) -> PathBuf {
+        self.state_dir.join(".worker.lock")
+    }
+}
+
+/// Container-side monotonic snapshot reconstructor operating under a fenced exclusive lease.
+pub struct WorkerReconstructor {
+    paths: WorkerPaths,
+}
+
+impl WorkerReconstructor {
+    /// Create a reconstructor bound to `paths`.
+    #[must_use]
+    pub fn new(paths: WorkerPaths) -> Self {
+        Self { paths }
+    }
+
+    /// Acquire the exclusive lease lock, validate fencing & sticky volume continuity,
+    /// reconstruct `/workspace/<repo>` without following symlinks, purge any stale/untracked
+    /// files outside the new manifest before activation, preserve verified unchanged files,
+    /// and stamp modified/new files with `max(worker_now, max(last_build_mtime, target_max_mtime) + 1ms)`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Worker reconstruction validates the manifest, acquires the exclusive lease, purges stale paths, and stamps mtimes atomically."
+    )]
+    pub fn reconstruct(
+        &self,
+        lease: &WorkerLease,
+        affinity: &StickyVolumeKey,
+        entries: &[SourceManifestEntry],
+        blobs: &BTreeMap<String, Vec<u8>>,
+        clock: &dyn WorkerClock,
+    ) -> Result<ReconstructionReceipt> {
+        // 1. Pre-validate manifest entries, paths, full chained symlink graph, and every blob
+        //    hash/size BEFORE acquiring or mutating workspace files.
+        let manifest_digest = compute_manifest_digest(entries)?;
+        validate_worker_entries_and_blobs(entries, blobs)?;
+
+        fs::create_dir_all(&self.paths.state_dir).with_context(|| {
+            format!(
+                "create worker state dir `{}`",
+                self.paths.state_dir.display()
+            )
+        })?;
+        fs::create_dir_all(&self.paths.workspace_dir).with_context(|| {
+            format!(
+                "create worker workspace dir `{}`",
+                self.paths.workspace_dir.display()
+            )
+        })?;
+
+        // 2. Acquire exclusive advisory OS file lock (zero unsafe; stabilized in Rust 1.89).
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.paths.lock_path())
+            .context("open worker lease lock file")?;
+        lock_file
+            .lock()
+            .context("acquire exclusive worker lease lock")?;
+
+        // 3. Load prior `/state/manifest.json` (if any) and enforce fencing generation.
+        let prev_state = load_worker_state(&self.paths.manifest_path());
+        let affinity_digest = affinity.affinity_digest();
+        let mut invalidated_reasons = Vec::new();
+
+        if let Some(prev) = &prev_state {
+            if lease.generation < prev.lease.generation {
+                bail!(
+                    "fenced out stale writer: generation {} < persisted generation {} (owner claim `{}`)",
+                    lease.generation,
+                    prev.lease.generation,
+                    prev.lease.claim_id
+                );
+            }
+            if lease.generation == prev.lease.generation && lease.claim_id != prev.lease.claim_id {
+                bail!(
+                    "fenced out conflicting writer at generation {}: claim `{}` != active `{}`",
+                    lease.generation,
+                    lease.claim_id,
+                    prev.lease.claim_id
+                );
+            }
+            if !prev.active {
+                invalidated_reasons.push(StateInvalidationReason::InterruptedPreviousActivation);
+            }
+            if prev.affinity_digest != affinity_digest {
+                invalidated_reasons.push(StateInvalidationReason::AffinityKeyChanged);
+            }
+            if prev.lease.branch_id != lease.branch_id {
+                invalidated_reasons.push(StateInvalidationReason::BranchDiscontinuity);
+            }
+            // A different writer pod taking over WITHOUT a clean handoff from the prior build
+            // indicates a lost/crashed writer (whereas consecutive clean completions on frozen v1's
+            // generation-tagged StatefulSet pods retain warm sticky state).
+            if prev.lease.pod_uid != lease.pod_uid && (!prev.active || !prev.clean_handoff) {
+                invalidated_reasons.push(StateInvalidationReason::WriterDiscontinuity);
+            }
+        } else if self.paths.target_dir().exists() || self.paths.build_dir().exists() {
+            invalidated_reasons.push(StateInvalidationReason::MissingOrCorruptStateManifest);
+        }
+
+        // 4. Measure actual on-disk high-water mtime across `/state/{target,build}` BEFORE
+        //    computing monotonic source mtime so even a mid-build clock rollback can NEVER
+        //    leave changed inputs older than Cargo `.fingerprint` files!
+        let disk_target_max_ns = if invalidated_reasons.is_empty() {
+            max_mtime_in_dir(&self.paths.target_dir())
+                .max(max_mtime_in_dir(&self.paths.build_dir()))
+        } else {
+            0
+        };
+
+        // 5. Invalidate `/state/{target,build}` whenever continuity is broken.
+        if invalidated_reasons.is_empty() {
+            fs::create_dir_all(self.paths.target_dir())?;
+            fs::create_dir_all(self.paths.build_dir())?;
+        } else {
+            reset_state_subdir(&self.paths.target_dir())?;
+            reset_state_subdir(&self.paths.build_dir())?;
+        }
+        fs::create_dir_all(self.paths.home_dir())?;
+        fs::create_dir_all(self.paths.cache_dir())?;
+
+        // 6. Compute monotonic timestamp for any modified/new files:
+        //    `mtime >= max(worker_now, max(last_build_mtime, disk_target_max_mtime) + 1ms)`.
+        let prev_mtime_ns = prev_state
+            .as_ref()
+            .map_or(0, |s| s.last_build_mtime_ns)
+            .max(disk_target_max_ns);
+        let worker_now_ns = clock.now_unix_nanos();
+        let next_mtime_ns =
+            worker_now_ns.max(prev_mtime_ns.saturating_add(MONOTONIC_MTIME_STEP_NS));
+
+        // 7. Mark state journal `active = false, clean_handoff = false` BEFORE touching `/workspace/<repo>`
+        //    so any crash mid-reconstruction or mid-build invalidates `/state/{target,build}` next run.
+        let mut tracked_files = prev_state
+            .as_ref()
+            .filter(|s| s.active)
+            .map(|s| s.files.clone())
+            .unwrap_or_default();
+        // A previous build can write the journal. Never use its keys as removal
+        // paths until they have passed the same containment check as new entries.
+        if tracked_files
+            .keys()
+            .any(|p| forbidden_path_reason(p, false).is_some())
+        {
+            bail!("unsafe path in persisted worker manifest");
+        }
+        let mut staging_state = WorkerManifestState {
+            schema_version: WORKER_STATE_SCHEMA_VERSION,
+            active: false,
+            clean_handoff: false,
+            lease: lease.clone(),
+            affinity_digest: affinity_digest.clone(),
+            manifest_digest: manifest_digest.clone(),
+            last_build_mtime_ns: next_mtime_ns,
+            files: tracked_files.clone(),
+        };
+        write_worker_state_atomic(&self.paths.manifest_path(), &staging_state)?;
+
+        // 8. Phase 1: ALWAYS enumerate actual disk entries under `/workspace/<repo>` AND tracked
+        //    entries so untracked/injected leftovers (e.g. stray `.cargo/config.toml`) and deleted
+        //    or renamed paths are ALWAYS removed before activation (never following symlinks).
+        let new_entry_map: BTreeMap<&str, &SourceManifestEntry> =
+            entries.iter().map(|e| (e.path.as_str(), e)).collect();
+
+        let mut paths_to_delete: BTreeSet<String> = BTreeSet::new();
+        for old_path in tracked_files.keys() {
+            match new_entry_map.get(old_path.as_str()) {
+                None => {
+                    paths_to_delete.insert(old_path.clone());
+                }
+                Some(new_e) => {
+                    if tracked_files[old_path].kind != new_e.kind {
+                        paths_to_delete.insert(old_path.clone());
+                    }
+                }
+            }
+        }
+        for disk_rel in enumerate_existing_workspace_entries(&self.paths.workspace_dir)? {
+            if !new_entry_map.contains_key(disk_rel.as_str()) {
+                paths_to_delete.insert(disk_rel);
+            }
+        }
+
+        let mut deleted_paths = Vec::new();
+        for rel in &paths_to_delete {
+            remove_workspace_entry_nofollow(&self.paths.workspace_dir, rel)?;
+            tracked_files.remove(rel);
+            deleted_paths.push(rel.clone());
+        }
+
+        // 9. Phase 2: Leave verified unchanged files untouched (verifying content SHA-256 + size +
+        //    exec bit + mtime); write/update modified & new files with monotonic mtime.
+        let mut written_paths = Vec::new();
+        let mut unchanged_paths = Vec::new();
+        let mut next_files = BTreeMap::new();
+
+        for entry in entries {
+            let is_unchanged = tracked_files.get(&entry.path).is_some_and(|prev| {
+                prev.kind == entry.kind
+                    && prev.executable == entry.executable
+                    && prev.size == entry.size
+                    && prev.sha256 == entry.sha256
+                    && prev.link_target == entry.link_target
+                    && verify_on_disk_unchanged(&self.paths.workspace_dir, &entry.path, prev)
+            });
+
+            if is_unchanged {
+                let prev = tracked_files[&entry.path].clone();
+                next_files.insert(entry.path.clone(), prev);
+                unchanged_paths.push(entry.path.clone());
+                continue;
+            }
+
+            ensure_real_parent_dirs_nofollow(&self.paths.workspace_dir, &entry.path)?;
+            let dest = self.paths.workspace_dir.join(&entry.path);
+            match entry.kind {
+                SourceEntryKind::File => {
+                    let sha = entry
+                        .sha256
+                        .as_deref()
+                        .context("validated file entry missing sha256")?;
+                    let bytes = blobs
+                        .get(sha)
+                        .with_context(|| format!("missing blob `{sha}` for `{}`", entry.path))?;
+                    write_file_atomic_nofollow(&dest, bytes, entry.executable, next_mtime_ns)?;
+                }
+                SourceEntryKind::Symlink => {
+                    let target = entry
+                        .link_target
+                        .as_deref()
+                        .context("validated symlink entry missing linkTarget")?;
+                    replace_symlink_nofollow(&dest, target)?;
+                }
+            }
+
+            next_files.insert(
+                entry.path.clone(),
+                TrackedWorkerFile {
+                    kind: entry.kind,
+                    executable: entry.executable,
+                    size: entry.size,
+                    sha256: entry.sha256.clone(),
+                    link_target: entry.link_target.clone(),
+                    mtime_ns: next_mtime_ns,
+                },
+            );
+            written_paths.push(entry.path.clone());
+        }
+
+        // 10. Atomically activate `/state/manifest.json` (`active = true`, `clean_handoff = false`
+        //     until `record_build_completed` finishes).
+        staging_state.active = true;
+        staging_state.clean_handoff = false;
+        staging_state.files = next_files;
+        staging_state.last_build_mtime_ns = if written_paths.is_empty() && deleted_paths.is_empty()
+        {
+            prev_mtime_ns.max(worker_now_ns)
+        } else {
+            next_mtime_ns
+        };
+        write_worker_state_atomic(&self.paths.manifest_path(), &staging_state)?;
+
+        Ok(ReconstructionReceipt {
+            manifest_digest,
+            affinity_digest,
+            applied_mtime_ns: staging_state.last_build_mtime_ns,
+            deleted_paths,
+            written_paths,
+            unchanged_paths,
+            invalidated_reasons,
+        })
+    }
+
+    /// Record clean build completion in `/state/manifest.json`, advancing `last_build_mtime_ns`
+    /// past BOTH the worker clock AND the real maximum mtime written under `/state/{target,build}`,
+    /// and marking `clean_handoff = true` for safe sticky volume reuse.
+    pub fn record_build_completed(&self, clock: &dyn WorkerClock) -> Result<u128> {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.paths.lock_path())
+            .context("open worker lease lock file")?;
+        lock_file
+            .lock()
+            .context("acquire exclusive worker lease lock")?;
+
+        let mut state = load_worker_state(&self.paths.manifest_path())
+            .context("cannot record build completion without active worker manifest")?;
+        let now_ns = clock.now_unix_nanos();
+        let disk_max_ns = max_mtime_in_dir(&self.paths.target_dir())
+            .max(max_mtime_in_dir(&self.paths.build_dir()));
+        state.last_build_mtime_ns = state.last_build_mtime_ns.max(now_ns).max(disk_max_ns);
+        state.clean_handoff = true;
+        write_worker_state_atomic(&self.paths.manifest_path(), &state)?;
+        Ok(state.last_build_mtime_ns)
+    }
+}
+
+/// Clean worker dev-shell environment configuration built per §4.2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerShellEnvironment {
+    pub env: BTreeMap<String, String>,
+    pub stripped_keys: Vec<String>,
+    pub project_cargo_home_override: Option<String>,
+}
+
+/// Build the clean, credential-free worker dev-shell environment before entering the
+/// locked dev shell and running Harbor's `cargo-home-hook.nix`.
+///
+/// - Sets `HOME=/state/home`, `XDG_CACHE_HOME=/state/cache`,
+///   `CARGO_TARGET_DIR=/state/target`, `CARGO_BUILD_BUILD_DIR=/state/build`.
+/// - Strips inherited host `CARGO_*`, `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTC_WRAPPER`,
+///   `SCCACHE_*`, and host credential/runtime variables.
+/// - Verifies ZERO credential files exist inside `/state/home`, `/state/cache`, AND
+///   any project-owned `CARGO_HOME` override BEFORE `cargo-home-hook.nix` runs.
+/// - Detects project-owned `CARGO_HOME` overrides.
+pub fn prepare_worker_dev_shell_env(
+    paths: &WorkerPaths,
+    inherited_env: &BTreeMap<String, String>,
+    projected_worker_env: &BTreeMap<String, String>,
+    project_config_cargo_home: Option<&str>,
+    approved_worker_rustc_wrapper: Option<&str>,
+) -> Result<WorkerShellEnvironment> {
+    const SAFE_INHERIT: &[&str] = &[
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "TERM",
+        "SSL_CERT_FILE",
+        "NIX_SSL_CERT_FILE",
+    ];
+    fs::create_dir_all(paths.home_dir())?;
+    fs::create_dir_all(paths.cache_dir())?;
+    fs::create_dir_all(paths.target_dir())?;
+    fs::create_dir_all(paths.build_dir())?;
+
+    // Verify ZERO credential files exist before `cargo-home-hook.nix` runs!
+    verify_zero_credential_files(&paths.home_dir())?;
+    verify_zero_credential_files(&paths.cache_dir())?;
+
+    let project_cargo_home_override = project_config_cargo_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    // Also inspect any project-owned CARGO_HOME override (since `cargo-home-hook.nix:35`
+    // links `credentials.toml` / `credentials` from an active CARGO_HOME).
+    if let Some(custom_home) = &project_cargo_home_override {
+        let resolved = if Path::new(custom_home).is_absolute() {
+            PathBuf::from(custom_home)
+        } else {
+            paths.workspace_dir.join(custom_home)
+        };
+        verify_zero_credential_files(&resolved)?;
+    }
+
+    let mut env = BTreeMap::new();
+    let mut stripped_keys = Vec::new();
+
+    for (k, v) in inherited_env {
+        if SAFE_INHERIT.contains(&k.as_str()) {
+            env.insert(k.clone(), v.clone());
+        } else {
+            stripped_keys.push(k.clone());
+        }
+    }
+    stripped_keys.sort();
+
+    // Canonical in-pod worker paths (NEVER exported to host parent shell).
+    env.insert("HOME".to_string(), paths.home_dir().display().to_string());
+    env.insert(
+        "XDG_CACHE_HOME".to_string(),
+        paths.cache_dir().display().to_string(),
+    );
+    env.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        paths.target_dir().display().to_string(),
+    );
+    env.insert(
+        "CARGO_BUILD_BUILD_DIR".to_string(),
+        paths.build_dir().display().to_string(),
+    );
+
+    // Apply projected worker parallelism env (`CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`,
+    // `NUM_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`), explicitly refusing any global `RUSTFLAGS`.
+    for (k, v) in projected_worker_env {
+        if k == "RUSTFLAGS" || k == "CARGO_HOME" || k.starts_with("SCCACHE_") {
+            bail!("refusing disallowed projected worker environment key `{k}`");
+        }
+        env.insert(k.clone(), v.clone());
+    }
+
+    if let Some(wrapper) = approved_worker_rustc_wrapper {
+        env.insert("RUSTC_WRAPPER".to_string(), wrapper.to_string());
+        env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
+    }
+
+    Ok(WorkerShellEnvironment {
+        env,
+        stripped_keys,
+        project_cargo_home_override,
+    })
+}
+
+/// Detect whether a project dev shell overrode `CARGO_HOME` away from Harbor's generated
+/// `$XDG_CACHE_HOME/harbor-rs/cargo-config-*` home (per `cargo-home-hook.nix:14-56`).
+#[must_use]
+pub fn detect_project_cargo_home_override(
+    post_shell_env: &BTreeMap<String, String>,
+    paths: &WorkerPaths,
+) -> Option<String> {
+    let cargo_home = post_shell_env.get("CARGO_HOME")?.trim();
+    if cargo_home.is_empty() {
+        return None;
+    }
+    let expected_harbor_prefix = format!("{}/harbor-rs/cargo-config-", paths.cache_dir().display());
+    let expected_default_home = format!("{}/.cargo", paths.home_dir().display());
+    if cargo_home.starts_with(&expected_harbor_prefix) || cargo_home == expected_default_home {
+        return None;
+    }
+    Some(cargo_home.to_string())
+}
+
+/// Recursively scan `root` and fail closed if ANY credential or secret file exists
+/// before Harbor's `cargo-home-hook.nix` executes.
+pub fn verify_zero_credential_files(root: &Path) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.with_context(|| format!("walk worker state dir `{}`", root.display()))?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+
+        let is_cred = name == "credentials"
+            || name == "credentials.toml"
+            || name == ".netrc"
+            || name == ".npmrc"
+            || name == ".pypirc"
+            || name == ".git-credentials"
+            || name == "id_rsa"
+            || name == "id_ed25519"
+            || name == "id_ecdsa"
+            || name == "id_dsa"
+            || name.contains("credentials")
+            || Path::new(&name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("age")
+                    || ext.eq_ignore_ascii_case("pem")
+                    || ext.eq_ignore_ascii_case("key")
+                    || ext.eq_ignore_ascii_case("p12")
+                    || ext.eq_ignore_ascii_case("pfx")
+            })
+            || rel.ends_with("attic/config.toml")
+            || rel.ends_with(".kube/config")
+            || rel.ends_with("kube/config")
+            || rel.ends_with(".docker/config.json");
+
+        if is_cred {
+            bail!(
+                "refusing worker execution: credential file `{}` found before cargo-home-hook",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_worker_entries_and_blobs(
+    entries: &[SourceManifestEntry],
+    blobs: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_entries: BTreeSet<&str> = BTreeSet::new();
+
+    for entry in entries {
+        if let Some(reason) = forbidden_path_reason(&entry.path, false) {
+            bail!("worker refusing forbidden path `{}`: {reason}", entry.path);
+        }
+        seen_entries.insert(entry.path.as_str());
+
+        let mut prefix = String::new();
+        let parts: Vec<&str> = entry.path.split('/').collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            seen_dirs.insert(prefix.clone());
+        }
+
+        match entry.kind {
+            SourceEntryKind::File => {
+                let sha = entry
+                    .sha256
+                    .as_deref()
+                    .with_context(|| format!("file `{}` missing sha256", entry.path))?;
+                let bytes = blobs
+                    .get(sha)
+                    .with_context(|| format!("missing blob `{sha}` for `{}`", entry.path))?;
+                if bytes.len() as u64 != entry.size {
+                    bail!(
+                        "blob size mismatch for `{}`: manifest={}, actual={}",
+                        entry.path,
+                        entry.size,
+                        bytes.len()
+                    );
+                }
+                let actual = sha256_hex(bytes);
+                if actual != sha {
+                    bail!(
+                        "blob sha256 mismatch for `{}`: manifest={sha}, actual={actual}",
+                        entry.path
+                    );
+                }
+            }
+            SourceEntryKind::Symlink => {
+                let _target = entry
+                    .link_target
+                    .as_deref()
+                    .with_context(|| format!("symlink `{}` missing linkTarget", entry.path))?;
+            }
+        }
+    }
+
+    for dir in &seen_dirs {
+        if seen_entries.contains(dir.as_str()) {
+            bail!(
+                "manifest path collision: `{dir}` appears as both file/symlink and parent directory"
+            );
+        }
+    }
+
+    // Validate the complete symlink graph (catches chained dangling escapes like `jump -> .` + `link -> jump/../out`).
+    validate_manifest_symlink_graph(entries)?;
+    Ok(())
+}
+
+fn max_mtime_in_dir(dir: &Path) -> u128 {
+    if !dir.exists() {
+        return 0;
+    }
+    let mut max_ns = 0u128;
+    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if let Ok(meta) = entry.metadata() {
+            let ft = FileTime::from_last_modification_time(&meta);
+            if let Ok(secs) = u128::try_from(ft.unix_seconds()) {
+                let ns = secs
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u128::from(ft.nanoseconds()));
+                max_ns = max_ns.max(ns);
+            }
+        }
+    }
+    max_ns
+}
+
+fn reset_state_subdir(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)
+            .with_context(|| format!("invalidate state dir `{}`", dir.display()))?;
+    }
+    fs::create_dir_all(dir).with_context(|| format!("recreate state dir `{}`", dir.display()))?;
+    Ok(())
+}
+
+fn load_worker_state(path: &Path) -> Option<WorkerManifestState> {
+    if !path.exists() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let state = serde_json::from_str::<WorkerManifestState>(&raw).ok()?;
+    if state.schema_version != WORKER_STATE_SCHEMA_VERSION {
+        return None;
+    }
+    Some(state)
+}
+
+fn write_worker_state_atomic(path: &Path, state: &WorkerManifestState) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("worker manifest path has no parent directory")?;
+    let tmp = parent.join(format!(".manifest.{}.tmp", uuid::Uuid::new_v4()));
+    let json = serde_json::to_vec_pretty(state).context("serialize worker manifest state")?;
+    {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("create temp state manifest `{}`", tmp.display()))?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path).with_context(|| {
+        format!(
+            "atomically commit worker manifest `{}` -> `{}`",
+            tmp.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn ensure_real_parent_dirs_nofollow(workspace_root: &Path, rel: &str) -> Result<()> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() <= 1 {
+        return Ok(());
+    }
+    let mut cursor = workspace_root.to_path_buf();
+    for seg in &parts[..parts.len() - 1] {
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    fs::remove_file(&cursor).with_context(|| {
+                        format!("unlink symlink blocking directory `{}`", cursor.display())
+                    })?;
+                    fs::create_dir(&cursor)?;
+                } else if !meta.file_type().is_dir() {
+                    fs::remove_file(&cursor)?;
+                    fs::create_dir(&cursor)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cursor)
+                    .with_context(|| format!("create directory `{}`", cursor.display()))?;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("stat dir `{}`", cursor.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_workspace_entry_nofollow(workspace_root: &Path, rel: &str) -> Result<()> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cursor = workspace_root.to_path_buf();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) | Err(_) => return Ok(()),
+        }
+    }
+    if let Some(last) = parts.last() {
+        cursor.push(last);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    fs::remove_dir_all(&cursor)?;
+                } else {
+                    fs::remove_file(&cursor)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut parent = cursor.parent();
+    while let Some(dir) = parent {
+        if dir == workspace_root || !dir.starts_with(workspace_root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+    Ok(())
+}
+
+fn verify_on_disk_unchanged(workspace_root: &Path, rel: &str, tracked: &TrackedWorkerFile) -> bool {
+    let abs = workspace_root.join(rel);
+    let Ok(meta) = fs::symlink_metadata(&abs) else {
+        return false;
+    };
+    match tracked.kind {
+        SourceEntryKind::File => {
+            if !meta.file_type().is_file() || meta.len() != tracked.size {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let disk_exec = meta.permissions().mode() & 0o111 != 0;
+                if disk_exec != tracked.executable {
+                    return false;
+                }
+            }
+            let disk_ft = FileTime::from_last_modification_time(&meta);
+            let expected_ft = nanos_to_filetime(tracked.mtime_ns);
+            if disk_ft != expected_ft {
+                return false;
+            }
+            // Verify actual on-disk content SHA-256 so equal-length tampered bytes
+            // with restored mtime can NEVER bypass reconstruction!
+            let Some(expected_sha) = tracked.sha256.as_deref() else {
+                return false;
+            };
+            let Ok(disk_bytes) = fs::read(&abs) else {
+                return false;
+            };
+            sha256_hex(&disk_bytes) == expected_sha
+        }
+        SourceEntryKind::Symlink => {
+            if !meta.file_type().is_symlink() {
+                return false;
+            }
+            fs::read_link(&abs)
+                .ok()
+                .and_then(|t| t.to_str().map(ToString::to_string))
+                == tracked.link_target
+        }
+    }
+}
+
+fn write_file_atomic_nofollow(
+    dest: &Path,
+    bytes: &[u8],
+    executable: bool,
+    mtime_ns: u128,
+) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        fs::remove_dir_all(dest)?;
+    }
+    let parent = dest.parent().context("dest path missing parent")?;
+    let tmp = parent.join(format!(".harbor-sync.{}.tmp", uuid::Uuid::new_v4()));
+    {
+        let mut f = File::create_new(&tmp)
+            .with_context(|| format!("create staging file `{}`", tmp.display()))?;
+        f.write_all(bytes)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    let ft = nanos_to_filetime(mtime_ns);
+    set_file_mtime(&tmp, ft)
+        .with_context(|| format!("stamp monotonic mtime on `{}`", tmp.display()))?;
+    fs::rename(&tmp, dest).with_context(|| {
+        format!(
+            "atomically replace `{}` with `{}`",
+            dest.display(),
+            tmp.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn replace_symlink_nofollow(dest: &Path, target: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(dest)?;
+        } else {
+            fs::remove_file(dest)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dest)
+            .with_context(|| format!("create symlink `{}` -> `{target}`", dest.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dest, target);
+        bail!("symlinks are unsupported on this platform")
+    }
+}
+
+fn enumerate_existing_workspace_entries(workspace_root: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in WalkDir::new(workspace_root)
+        .follow_links(false)
+        .min_depth(1)
+    {
+        let entry = entry?;
+        if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(workspace_root)
+            .unwrap_or(entry.path());
+        let posix = rel
+            .components()
+            .map(|c| match c {
+                Component::Normal(s) => s.to_str().context("non-UTF-8 workspace entry"),
+                _ => bail!("invalid workspace entry"),
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("/");
+        if !posix.is_empty() {
+            out.push(posix);
+        }
+    }
+    Ok(out)
+}
+
+fn nanos_to_filetime(ns: u128) -> FileTime {
+    let secs = i64::try_from(ns / 1_000_000_000).unwrap_or(i64::MAX);
+    let subsec = u32::try_from(ns % 1_000_000_000).unwrap_or(0);
+    FileTime::from_unix_time(secs, subsec)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use pod::run;
+
+#[cfg(target_os = "linux")]
+mod pod {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::{self, File};
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, bail, ensure};
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    use super::{
+        StickyVolumeKey, SystemWorkerClock, WorkerLease, WorkerPaths, WorkerReconstructor,
+        prepare_worker_dev_shell_env, verify_zero_credential_files, write_file_atomic_nofollow,
+    };
+    use crate::offload::artifacts::inspect_elf_bytes;
+    use crate::offload::cargo_config::{
+        CargoProjectionReport, HarborToolchainCapabilities, WorkerCapacity,
+        default_native_linux_triple, project_cargo_configs, read_regular_file_bounded,
+    };
+    use crate::offload::cli::WorkerArgs;
+    use crate::offload::nextest::{
+        TestId, parse_nextest_libtest_json_executed, parse_nextest_list_json,
+    };
+    use crate::offload::policy::{current_nix_system, evaluate_remote_eligibility};
+    use crate::offload::snapshot::forbidden_path_reason;
+    use crate::offload::wire::{
+        ArtifactDescriptor, DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_STREAM_BYTES, EventStreamKind,
+        HEADER_GENERATION, OffloadOperation, RequestState, SourceManifestEntry,
+        SourceManifestRequest, TerminalResult, compute_manifest_digest, hex_lower, sha256_hex,
+    };
+
+    // Kubernetes projects this immutable dispatch alongside the scoped token.
+    // The source endpoint independently binds it to the staged claim and digest.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Dispatch {
+        request_id: String,
+        claim_id: String,
+        generation: u64,
+        repo_id: String,
+        pod_uid: Option<String>,
+        system: Option<String>,
+        cpu_millis: Option<u32>,
+        memory_mib: Option<u32>,
+        manifest_digest: String,
+        operation: OffloadOperation,
+        argv: Vec<String>,
+        cargo_projection: Option<Projection>,
+        test_filter: Option<Value>,
+        sandboxed: bool,
+        owner: Option<String>,
+        pool_id: Option<String>,
+        branch_id: Option<String>,
+        worktree_id: Option<String>,
+        #[serde(default)]
+        required_cpu_features: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Projection {
+        working_dir_rel: String,
+        original_digest: String,
+        projected_digest: String,
+        worker_jobs: u32,
+        worker_env: BTreeMap<String, String>,
+        projected_files: Vec<ProjectedFile>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProjectedFile {
+        rel_path: String,
+        original_digest: String,
+        projected_digest: String,
+        content: String,
+    }
+
+    struct ResolvedWorkerArgs {
+        gateway_url: String,
+        tls_ca_cert: PathBuf,
+        request_id: String,
+        generation: u64,
+        pod_uid: String,
+        token_file: PathBuf,
+    }
+
+    struct Gateway<'a> {
+        args: &'a ResolvedWorkerArgs,
+        revoked: AtomicBool,
+        running: Mutex<Option<Pid>>,
+    }
+
+    impl Gateway<'_> {
+        fn active(&self) -> Result<()> {
+            ensure!(
+                !self.revoked.load(Ordering::Acquire),
+                "worker lease revoked"
+            );
+            Ok(())
+        }
+
+        fn revoke(&self) {
+            self.revoked.store(true, Ordering::Release);
+            if let Some(pid) = *self
+                .running
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+        }
+
+        // curl >= 8.3 reads the projected token itself. No bearer bytes in argv,
+        // environment, stderr, or Cargo's pipes. Never follow redirects or use
+        // inherited proxy settings, user curlrc, or alternative trust anchors.
+        fn request(&self, method: &str, route: &str, body: &[u8], limit: u64) -> Result<Vec<u8>> {
+            self.active()?;
+            let a = self.args;
+            let url = format!(
+                "{}/v1/internal/requests/{}/{route}",
+                a.gateway_url.trim_end_matches('/'),
+                a.request_id
+            );
+            let mut cmd = Command::new("curl");
+            cmd.env_clear()
+                .args([
+                    "--disable",
+                    "--silent",
+                    "--globoff",
+                    "--proto",
+                    "=https",
+                    "--connect-timeout",
+                    "5",
+                    "--max-time",
+                    if method == "PUT" { "300" } else { "12" },
+                    "--cacert",
+                ])
+                .arg(&a.tls_ca_cert)
+                .arg("--variable")
+                .arg(format!("token@{}", a.token_file.display()))
+                .args(["--expand-header", "Authorization: Bearer {{token:trim}}"])
+                .arg("--header")
+                .arg(format!("{HEADER_GENERATION}: {}", a.generation))
+                .arg("--header")
+                .arg(format!("X-Canix-Pod-Uid: {}", a.pod_uid))
+                .arg("--max-filesize")
+                .arg(limit.to_string())
+                .args([
+                    "--write-out",
+                    "\n%{http_code}:%header{content-encoding}:%{content_type}",
+                    "--request",
+                    method,
+                    "--url",
+                    &url,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
+            if method == "PUT" {
+                // Stream stdin instead of making curl buffer a second ELF copy.
+                cmd.args([
+                    "--header",
+                    "Content-Type: application/octet-stream",
+                    "--header",
+                    "Transfer-Encoding:",
+                    "--header",
+                    "Expect:",
+                    "--header",
+                ])
+                .arg(format!("Content-Length: {}", body.len()))
+                .args(["--upload-file", "-"])
+                .stdin(Stdio::piped());
+            } else if method == "POST" {
+                cmd.args([
+                    "--header",
+                    "Content-Type: application/json",
+                    "--data-binary",
+                    "@-",
+                ])
+                .stdin(Stdio::piped());
+            }
+            let mut child = cmd
+                .spawn()
+                .context("start worker HTTPS transport (curl >= 8.3)")?;
+            let write = child.stdin.take().map(|mut input| input.write_all(body));
+            let out = child.wait_with_output()?;
+            let mut bytes = out.stdout;
+            let end = bytes
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .context("missing gateway HTTP status")?;
+            let trailer = std::str::from_utf8(&bytes[end + 1..])?;
+            let (code, encoding) = trailer.split_once(':').context("invalid HTTP status")?;
+            if matches!(code, "401" | "403" | "409" | "410" | "412") {
+                self.revoke();
+            }
+            ensure!(
+                out.status.success() && code.starts_with('2'),
+                "gateway {method} {route}: HTTP {code}, curl {}",
+                out.status
+            );
+            write.transpose()?;
+            self.active()?;
+            let zstd = encoding.starts_with("zstd:") || encoding.starts_with(":application/zstd");
+            bytes.truncate(end);
+            if zstd {
+                let mut payload = Vec::new();
+                let mut decoder = zstd::Decoder::new(bytes.as_slice())?;
+                decoder.window_log_max(26)?;
+                decoder.take(limit + 1).read_to_end(&mut payload)?;
+                ensure!(
+                    payload.len() as u64 <= limit,
+                    "oversized compressed gateway response"
+                );
+                return Ok(payload);
+            }
+            Ok(bytes)
+        }
+
+        fn post(&self, route: &str, value: &impl serde::Serialize) -> Result<Vec<u8>> {
+            self.request("POST", route, &serde_json::to_vec(value)?, 64 * 1024)
+        }
+
+        fn heartbeat(&self) -> Result<()> {
+            let response = self.post(
+                "heartbeat",
+                &json!({
+                    "generation": self.args.generation, "podUid": self.args.pod_uid,
+                }),
+            )?;
+            if !response.is_empty() {
+                let ack: Value = serde_json::from_slice(&response)?;
+                ensure!(
+                    ack["revoked"] != true
+                        && ack["renewed"] != false
+                        && ack
+                            .get("generation")
+                            .is_none_or(|g| g == self.args.generation)
+                        && ack.get("podUid").is_none_or(|p| p == &self.args.pod_uid)
+                        && ack.get("state").is_none_or(|s| s == "running"),
+                    "gateway fenced worker heartbeat"
+                );
+            }
+            Ok(())
+        }
+
+        fn event(&self, stream: EventStreamKind, payload: &Value) -> Result<()> {
+            self.post("events", &json!({"stream":stream, "payload":payload}))?;
+            Ok(())
+        }
+    }
+
+    fn directory(path: &Path) -> Result<()> {
+        fs::create_dir_all(path)?;
+        ensure!(
+            path.is_absolute() && path.canonicalize()? == path,
+            "worker directory must be absolute and symlink-free: {}",
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn safe_id(s: &str) -> bool {
+        !matches!(s, "" | "." | "..")
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    }
+
+    fn open_regular(path: &Path) -> Result<File> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        // Never follow a symlink installed by a previous build, even if a
+        // background child swaps the path between inspection and open.
+        let file = File::from(openat2(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?);
+        ensure!(
+            file.metadata()?.is_file(),
+            "not a regular file: {}",
+            path.display()
+        );
+        Ok(file)
+    }
+
+    fn cached_blob(root: &Path, entry: &SourceManifestEntry, digest: &str) -> Option<Vec<u8>> {
+        let path = root.join(&entry.path);
+        let file = open_regular(&path).ok()?;
+        if file.metadata().ok()?.len() != entry.size {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(entry.size + 1).read_to_end(&mut bytes).ok()?;
+        (sha256_hex(&bytes) == digest).then_some(bytes)
+    }
+
+    fn sources(
+        gateway: &Gateway<'_>,
+        job: &Dispatch,
+        paths: &WorkerPaths,
+    ) -> Result<SourceManifestRequest> {
+        let response = gateway.request("GET", "source/manifest", &[], DEFAULT_MAX_BLOB_BYTES)?;
+        let source: SourceManifestRequest = serde_json::from_slice(&response)?;
+        ensure!(
+            source.generation == job.generation
+                && source.claim_id == job.claim_id
+                && source.manifest_digest == job.manifest_digest
+                && compute_manifest_digest(&source.entries)? == job.manifest_digest,
+            "staged manifest does not match worker dispatch"
+        );
+        for name in ["flake.nix", "flake.lock"] {
+            ensure!(
+                source
+                    .entries
+                    .iter()
+                    .any(|e| e.path == name && e.sha256.is_some()),
+                "locked dev shell requires a staged {name}"
+            );
+        }
+        for name in [
+            "target",
+            "build",
+            "home",
+            "cache",
+            "cargo-projected",
+            ".worker.lock",
+            "manifest.json",
+        ] {
+            let path = paths.state_dir.join(name);
+            if let Ok(meta) = path.symlink_metadata() {
+                let expected = if matches!(name, ".worker.lock" | "manifest.json") {
+                    meta.is_file()
+                } else {
+                    meta.is_dir()
+                };
+                ensure!(expected, "unsafe worker state entry: {name}");
+            }
+        }
+        Ok(source)
+    }
+
+    fn reconstruct(
+        gateway: &Gateway<'_>,
+        job: &Dispatch,
+        paths: &WorkerPaths,
+        source: &SourceManifestRequest,
+        key: &StickyVolumeKey,
+    ) -> Result<u128> {
+        let mut blobs = BTreeMap::new();
+        let mut remaining = DEFAULT_MAX_STREAM_BYTES;
+        for entry in &source.entries {
+            gateway.active()?;
+            ensure!(
+                forbidden_path_reason(&entry.path, false).is_none(),
+                "forbidden staged path"
+            );
+            let Some(digest) = &entry.sha256 else {
+                continue;
+            };
+            ensure!(
+                entry.size <= DEFAULT_MAX_BLOB_BYTES && entry.size <= remaining,
+                "source size limit exceeded"
+            );
+            remaining -= entry.size;
+            if !blobs.contains_key(digest) {
+                let bytes = match cached_blob(&paths.workspace_dir, entry, digest) {
+                    Some(bytes) => bytes,
+                    None => gateway.request(
+                        "GET",
+                        &format!("source/blobs/{digest}"),
+                        &[],
+                        DEFAULT_MAX_BLOB_BYTES,
+                    )?,
+                };
+                ensure!(
+                    bytes.len() as u64 == entry.size,
+                    "source blob size mismatch"
+                );
+                blobs.insert(digest.clone(), bytes);
+            }
+        }
+        gateway.active()?;
+        let lease = WorkerLease {
+            claim_id: job.claim_id.clone(),
+            generation: job.generation,
+            pod_uid: gateway.args.pod_uid.clone(),
+            branch_id: job.branch_id.clone(),
+        };
+        Ok(WorkerReconstructor::new(paths.clone())
+            .reconstruct(&lease, key, &source.entries, &blobs, &SystemWorkerClock)?
+            .applied_mtime_ns)
+    }
+
+    fn affinity(job: &Dispatch, source: &SourceManifestRequest) -> StickyVolumeKey {
+        let locks: BTreeMap<_, _> = source
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.path.rsplit('/').next()?;
+                (Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+                    || matches!(name, "flake.nix" | "rust-toolchain" | "rust-toolchain.toml"))
+                .then(|| (entry.path.clone(), entry.sha256.clone().unwrap_or_default()))
+            })
+            .collect();
+        let shell = sha256_hex(
+            json!([locks.get("flake.nix"), locks.get("flake.lock")])
+                .to_string()
+                .as_bytes(),
+        );
+        let mut args = job.argv.iter().take_while(|a| a.as_str() != "--");
+        let mut target = default_native_linux_triple();
+        let mut profile = "dev".to_owned();
+        let mut features = Vec::new();
+        while let Some(arg) = args.next() {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            let mut value = || {
+                inline
+                    .or_else(|| args.next().map(String::as_str))
+                    .unwrap_or_default()
+            };
+            match flag {
+                "--target" => value().clone_into(&mut target),
+                "--profile" => value().clone_into(&mut profile),
+                "-r" | "--release" => "release".clone_into(&mut profile),
+                "-F" | "--features" => {
+                    features.extend(value().split([',', ' ']).map(str::to_owned));
+                }
+                "--all-features" | "--no-default-features" => features.push(arg.clone()),
+                _ if flag.starts_with("-F") => features.push(arg.clone()),
+                _ => {}
+            }
+        }
+        StickyVolumeKey {
+            trust: format!(
+                "{}:{}",
+                job.pool_id.as_deref().unwrap_or_default(),
+                job.sandboxed
+            ),
+            // Never share a warm slot across unknown principals.
+            owner: job.owner.clone().unwrap_or_else(|| job.claim_id.clone()),
+            canonical_repo_id: job.repo_id.clone(),
+            worktree_id: job
+                .worktree_id
+                .clone()
+                .unwrap_or_else(|| job.repo_id.clone()),
+            system: current_nix_system(),
+            target_triple: target,
+            toolchain_dev_shell_digest: shell,
+            lock_digests: locks,
+            projected_config_digest: job
+                .cargo_projection
+                .as_ref()
+                .map(|p| p.projected_digest.clone())
+                .unwrap_or_default(),
+            profile,
+            features,
+        }
+    }
+
+    struct Shell {
+        cwd: PathBuf,
+        env: BTreeMap<String, String>,
+        argv: Vec<String>,
+    }
+
+    fn verified_projection(
+        root: &Path,
+        cwd: &Path,
+        job: &Dispatch,
+    ) -> Result<CargoProjectionReport> {
+        let p = job.cargo_projection.as_ref();
+        let mut capacity = WorkerCapacity {
+            explicit_cli_jobs: p.map(|p| p.worker_jobs),
+            ..WorkerCapacity::default()
+        };
+        if let Some(cpu) = job.cpu_millis {
+            capacity.cpu_millis = cpu;
+        }
+        if let Some(memory) = job.memory_mib {
+            capacity.usable_mib = memory;
+        }
+        let mut report = project_cargo_configs(
+            root,
+            cwd,
+            &capacity,
+            &HarborToolchainCapabilities::default(),
+        )?;
+        let Some(p) = p else {
+            ensure!(report.files.is_empty(), "missing Cargo config projection");
+            return Ok(report);
+        };
+        // A digest supplied alongside arbitrary replacement TOML is not authorization.
+        // Reproduce the two legal client projections, then use only locally derived bytes.
+        if report.projected_digest != p.projected_digest {
+            let caps = HarborToolchainCapabilities {
+                supplies_verified_clang_mold: true,
+                generated_mold_flags: vec!["-Clink-arg=-fuse-ld=mold".into()],
+                ..HarborToolchainCapabilities::default()
+            };
+            report = project_cargo_configs(root, cwd, &capacity, &caps)?;
+        }
+        ensure!(
+            report.original_digest == p.original_digest
+                && report.projected_digest == p.projected_digest
+                && report.files.len() == p.projected_files.len()
+                && report
+                    .files
+                    .iter()
+                    .zip(&p.projected_files)
+                    .all(|(local, remote)| local.rel_path == remote.rel_path
+                        && local.original_digest == remote.original_digest
+                        && local.projected_digest == remote.projected_digest
+                        && local.projected_content == remote.content),
+            "projection does not match staged Cargo config hierarchy"
+        );
+        ensure!(
+            p.worker_jobs > 0
+                && p.worker_env.len() == report.worker_env.len()
+                && p.worker_env
+                    .iter()
+                    .all(|(k, v)| report.worker_env.contains_key(k)
+                        && v.parse::<u32>() == Ok(p.worker_jobs)),
+            "invalid worker environment projection"
+        );
+        Ok(report)
+    }
+
+    fn prepare(paths: &WorkerPaths, job: &Dispatch, stamp: u128) -> Result<Shell> {
+        let root = &paths.workspace_dir;
+        let projection = job.cargo_projection.as_ref();
+        let rel = projection.map_or(".", |p| p.working_dir_rel.as_str());
+        ensure!(
+            rel == "." || forbidden_path_reason(rel, false).is_none(),
+            "invalid working directory"
+        );
+        let cwd = root.join(rel).canonicalize()?;
+        ensure!(
+            cwd.starts_with(root) && cwd.is_dir(),
+            "working directory escapes workspace"
+        );
+        let report = verified_projection(root, &cwd, job)?;
+        let mut argv = job.argv.clone();
+        let mut options = argv.iter_mut();
+        while let Some(arg) = options.next() {
+            if arg == "--" {
+                break;
+            }
+            if arg == "--manifest-path" {
+                let path = options.next().context("missing manifest path")?;
+                ensure!(
+                    forbidden_path_reason(path, false).is_none(),
+                    "invalid manifest path"
+                );
+                *path = root.join(&*path).display().to_string();
+            }
+        }
+        let subcommand = job.operation.as_str().trim_start_matches("cargo-");
+        evaluate_remote_eligibility(root, &cwd, subcommand, &argv, &BTreeMap::new(), &report)?;
+        let projected = paths.state_dir.join("cargo-projected");
+        directory(&projected)?;
+        verify_zero_credential_files(&projected)?;
+        argv = crate::offload::policy::clamp_remote_argv_parallelism(
+            &argv,
+            job.operation,
+            report.worker_jobs,
+        );
+        // Preserve Cargo's config discovery, includes and relative paths.
+        // Passing a second --config would append array flags twice.
+        for file in &report.files {
+            if file.changed {
+                let dest = root.join(&file.rel_path);
+                ensure!(dest.canonicalize()? == dest, "symlink in Cargo projection");
+                write_file_atomic_nofollow(&dest, file.projected_content.as_bytes(), false, stamp)?;
+            }
+        }
+        let config = report
+            .files
+            .first()
+            .map_or("", |f| f.projected_content.as_str());
+        write_file_atomic_nofollow(
+            &projected.join("config.toml"),
+            config.as_bytes(),
+            false,
+            stamp,
+        )?;
+        let shell = prepare_worker_dev_shell_env(
+            paths,
+            &std::env::vars().collect(),
+            &report.worker_env,
+            report.project_cargo_home_override.as_deref(),
+            None,
+        )?;
+        Ok(Shell {
+            cwd,
+            env: shell.env,
+            argv,
+        })
+    }
+
+    #[derive(Default)]
+    struct Output {
+        executables: BTreeSet<PathBuf>,
+        executed: BTreeSet<TestId>,
+        inventory: String,
+    }
+
+    impl Output {
+        fn line(
+            &mut self,
+            gateway: &Gateway<'_>,
+            stream: EventStreamKind,
+            line: String,
+            listing: bool,
+        ) -> Result<()> {
+            if stream == EventStreamKind::Stdout {
+                if listing {
+                    ensure!(
+                        self.inventory.len() + line.len() < 32 * 1024 * 1024,
+                        "nextest inventory too large"
+                    );
+                    self.inventory.push_str(&line);
+                    self.inventory.push('\n');
+                    return Ok(());
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if value["reason"] == "compiler-message" {
+                        return gateway.event(EventStreamKind::Diagnostic, &value);
+                    }
+                    if value["reason"] == "compiler-artifact"
+                        && let Some(path) = value["executable"].as_str()
+                        && value["target"]["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|k| k == "bin" || k == "example"))
+                        && value["profile"]["test"] != true
+                    {
+                        self.executables.insert(PathBuf::from(path));
+                    }
+                    if value["type"] == "test" {
+                        self.executed
+                            .extend(parse_nextest_libtest_json_executed(&line));
+                    }
+                }
+            }
+            gateway.event(stream, &Value::String(line))
+        }
+    }
+
+    // Both pipes must drain concurrently, but a single sender determines gateway
+    // event ordering. Bounded lines and backpressure avoid buffering a whole build.
+    fn pump(
+        input: impl Read,
+        stream: EventStreamKind,
+        tx: &mpsc::SyncSender<Result<(EventStreamKind, String)>>,
+    ) {
+        let mut reader = BufReader::new(input);
+        loop {
+            let mut line = Vec::new();
+            match reader
+                .by_ref()
+                .take(8 * 1024 * 1024)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(0) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e.into()));
+                    break;
+                }
+                Ok(_) => {}
+            }
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            let line = String::from_utf8(line)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            if tx.send(Ok((stream, line))).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn execute(
+        gateway: &Gateway<'_>,
+        mut cmd: Command,
+        output: &mut Output,
+        listing: bool,
+    ) -> Result<i32> {
+        let mut running = gateway
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gateway.active()?;
+        let mut child = cmd
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn locked Nix dev shell")?;
+        let pid = Pid::from_child(&child);
+        *running = Some(pid);
+        drop(running);
+        let stdout = child.stdout.take().context("missing stdout pipe")?;
+        let stderr = child.stderr.take().context("missing stderr pipe")?;
+        let streamed = thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel(8);
+            let err = tx.clone();
+            scope.spawn(move || pump(stdout, EventStreamKind::Stdout, &tx));
+            scope.spawn(move || pump(stderr, EventStreamKind::Stderr, &err));
+            let result = rx.iter().try_for_each(|item| {
+                let (stream, line) = item?;
+                output.line(gateway, stream, line, listing)
+            });
+            if result.is_err() {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+            result
+        });
+        let status = child.wait();
+        *gateway
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        streamed?;
+        gateway.active()?;
+        Ok(status?.code().unwrap_or(1))
+    }
+
+    fn cargo_command(
+        paths: &WorkerPaths,
+        shell: &Shell,
+        job: &Dispatch,
+        listing: bool,
+    ) -> Result<Command> {
+        let mut cmd = Command::new("nix");
+        cmd.current_dir(&shell.cwd)
+            .env_clear()
+            .envs(&shell.env)
+            .args(["develop", "--no-update-lock-file", "--no-write-lock-file"])
+            .arg(format!("path:{}", paths.workspace_dir.display()))
+            .args(["--command", "env"])
+            .arg(format!("CARGO_TARGET_DIR={}", paths.target_dir().display()))
+            .arg(format!(
+                "CARGO_BUILD_BUILD_DIR={}",
+                paths.build_dir().display()
+            ));
+        let nextest = job.operation == OffloadOperation::CargoNextest;
+        if nextest {
+            cmd.arg("NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1");
+        }
+        cmd.arg("cargo");
+        let mut args = shell.argv.iter();
+        match job.operation {
+            OffloadOperation::CargoBuild | OffloadOperation::CargoRun => {
+                cmd.arg("build");
+            }
+            OffloadOperation::CargoCheck => {
+                cmd.arg("check");
+            }
+            OffloadOperation::CargoClippy => {
+                cmd.arg("clippy");
+            }
+            OffloadOperation::CargoNextest => {
+                ensure!(
+                    args.next().is_some_and(|s| s == "run"),
+                    "expected nextest run"
+                );
+                cmd.args(["nextest", if listing { "list" } else { "run" }]);
+            }
+        }
+        cmd.arg("--locked");
+        if nextest && !listing {
+            cmd.args(["--message-format=libtest-json-plus", "--no-tests=fail"]);
+        } else {
+            cmd.arg("--message-format=json");
+        }
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                if job.operation != OffloadOperation::CargoRun {
+                    cmd.arg(arg).args(args);
+                }
+                break;
+            }
+            let flag = arg.split('=').next().unwrap_or_default();
+            if flag == "--locked" {
+                continue;
+            }
+            if matches!(flag, "--message-format" | "--no-tests")
+                || (listing
+                    && matches!(
+                        flag,
+                        "--test-threads"
+                            | "--retries"
+                            | "--run-ignored"
+                            | "--status-level"
+                            | "--final-status-level"
+                    ))
+            {
+                if !arg.contains('=') {
+                    args.next().context("missing Cargo option value")?;
+                }
+                continue;
+            }
+            if listing && matches!(flag, "--fail-fast" | "--no-fail-fast" | "--no-capture") {
+                continue;
+            }
+            if listing
+                && arg == "-E"
+                && let Some(expr) = args.as_slice().first()
+                && job
+                    .test_filter
+                    .as_ref()
+                    .is_some_and(|f| f["excludeExpr"] == *expr || f["filterExpr"] == *expr)
+            {
+                args.next();
+                continue;
+            }
+            cmd.arg(arg);
+        }
+        Ok(cmd)
+    }
+
+    // GNU_PROPERTY_X86_ISA_1_NEEDED encodes cumulative psABI levels, not
+    // individual instructions. Use the same Linux flag names as HostRuntimeSpec.
+    fn cpu_features(bytes: &[u8], requested: &[String]) -> Result<Vec<String>> {
+        use goblin::elf::{Elf, header, note};
+        let elf = Elf::parse(bytes)?;
+        ensure!(
+            matches!(elf.header.e_type, header::ET_EXEC | header::ET_DYN) && elf.entry != 0,
+            "not an executable ELF"
+        );
+        let mut features: BTreeSet<_> = requested.iter().cloned().collect();
+        if elf.header.e_machine == header::EM_X86_64 {
+            for item in elf.iter_note_headers(bytes).into_iter().flatten() {
+                let note = item?;
+                if note.name != "GNU" || note.n_type != note::NT_GNU_PROPERTY_TYPE_0 {
+                    continue;
+                }
+                let mut desc = note.desc;
+                while !desc.is_empty() {
+                    let (head, data) = desc.split_at_checked(8).context("short GNU property")?;
+                    let kind = u32::from_le_bytes(head[..4].try_into()?);
+                    let len = u32::from_le_bytes(head[4..].try_into()?) as usize;
+                    desc = data
+                        .get(len.next_multiple_of(8)..)
+                        .context("short GNU property data")?;
+                    if kind != 0xc000_8002 {
+                        continue;
+                    }
+                    ensure!(len == 4, "invalid x86 ISA property");
+                    let levels = u32::from_le_bytes(data[..4].try_into()?);
+                    ensure!(levels & !15 == 0, "unknown x86 ISA requirement");
+                    if levels >= 2 {
+                        features.extend(
+                            [
+                                "cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2",
+                            ]
+                            .map(String::from),
+                        );
+                    }
+                    if levels >= 4 {
+                        features.extend(
+                            [
+                                "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe",
+                                "xsave",
+                            ]
+                            .map(String::from),
+                        );
+                    }
+                    if levels >= 8 {
+                        features.extend(
+                            ["avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"]
+                                .map(String::from),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(features.into_iter().collect())
+    }
+
+    fn upload(
+        gateway: &Gateway<'_>,
+        paths: &WorkerPaths,
+        job: &Dispatch,
+        path: &Path,
+    ) -> Result<ArtifactDescriptor> {
+        let target = paths.target_dir();
+        let rel = path
+            .strip_prefix(&target)
+            .context("Cargo executable outside worker target")?;
+        ensure!(
+            path.canonicalize()? == path
+                && rel
+                    .components()
+                    .all(|c| c.as_os_str().to_str().is_some_and(|s| !matches!(
+                        s,
+                        "deps" | ".fingerprint" | "incremental" | "build" | "out" | ".."
+                    ))),
+            "unsafe artifact path: {}",
+            path.display()
+        );
+        let file = open_regular(path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.permissions().mode() & 0o111 != 0 && meta.len() <= DEFAULT_MAX_STREAM_BYTES,
+            "invalid executable artifact"
+        );
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len())?);
+        file.take(meta.len() + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == meta.len(),
+            "artifact changed during inspection"
+        );
+        let elf = inspect_elf_bytes(&bytes)?;
+        ensure!(elf.is_64 && elf.little_endian, "unsupported ELF ABI");
+        let arch = match elf.machine {
+            goblin::elf::header::EM_X86_64 => "x86_64",
+            goblin::elf::header::EM_AARCH64 => "aarch64",
+            _ => bail!("unsupported ELF architecture"),
+        };
+        let descriptor = ArtifactDescriptor {
+            name: rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid artifact name")?
+                .to_owned(),
+            rel_path: rel.to_str().context("invalid artifact path")?.to_owned(),
+            sha256: sha256_hex(&bytes),
+            size: bytes.len() as u64,
+            elf_interp: elf.interpreter,
+            nix_store_requisites: elf.nix_store_roots.into_iter().collect(),
+            system: Some(format!("{arch}-linux")),
+            arch: Some(arch.to_owned()),
+            required_cpu_features: cpu_features(&bytes, &job.required_cpu_features)?,
+            // Only the gateway can attest the request principal.
+            owner: None,
+            signature: None,
+        };
+        gateway.request(
+            "PUT",
+            &format!("artifacts/{}", descriptor.sha256),
+            &bytes,
+            64 * 1024,
+        )?;
+        Ok(descriptor)
+    }
+
+    fn build(
+        gateway: &Gateway<'_>,
+        paths: &WorkerPaths,
+        job: &Dispatch,
+        terminal: &mut TerminalResult,
+    ) -> Result<()> {
+        let source = sources(gateway, job, paths)?;
+        let key = affinity(job, &source);
+        terminal
+            .toolchain_digest
+            .clone_from(&key.toolchain_dev_shell_digest);
+        let stamp = reconstruct(gateway, job, paths, &source, &key)?;
+        let shell = prepare(paths, job, stamp)?;
+        let mut output = Output::default();
+        if job.operation == OffloadOperation::CargoNextest {
+            let list = cargo_command(paths, &shell, job, true)?;
+            let exit = execute(gateway, list, &mut output, true)?;
+            ensure!(exit == 0, "nextest list failed with exit {exit}");
+            parse_nextest_list_json(&output.inventory)?;
+        }
+        let cmd = cargo_command(paths, &shell, job, false)?;
+        let exit = execute(gateway, cmd, &mut output, false)?;
+        if job.operation == OffloadOperation::CargoNextest {
+            terminal.report_json = Some(json!({
+                "nextestListJson":output.inventory, "executedRemote":output.executed,
+            }));
+        }
+        if exit == 0 && !job.operation.forbids_artifacts() {
+            ensure!(
+                job.operation != OffloadOperation::CargoRun || !output.executables.is_empty(),
+                "cargo run produced no executable"
+            );
+            let artifacts = output
+                .executables
+                .iter()
+                .map(|p| upload(gateway, paths, job, p))
+                .collect::<Result<Vec<_>>>()?;
+            terminal.artifacts = artifacts;
+        }
+        terminal.exit_code = exit;
+        if exit == 0 {
+            terminal.state = RequestState::Succeeded;
+        }
+        Ok(())
+    }
+
+    fn supervise(gateway: &Gateway<'_>, paths: &WorkerPaths, job: &Dispatch) -> Result<()> {
+        gateway.heartbeat()?;
+        let mut hash = Sha256::new();
+        io::copy(&mut File::open("/proc/self/exe")?, &mut hash)?;
+        let mut terminal = TerminalResult {
+            manifest_digest: job.manifest_digest.clone(),
+            pod_uid: gateway.args.pod_uid.clone(),
+            exit_code: 1,
+            state: RequestState::Failed,
+            toolchain_digest: String::new(),
+            worker_digest: hex_lower(&hash.finalize()),
+            sandboxed: job.sandboxed,
+            advisory: !job.sandboxed,
+            peak_rss_bytes: 0,
+            artifacts: Vec::new(),
+            realized_paths: Vec::new(),
+            report_json: None,
+        };
+        let result = thread::scope(|scope| -> Result<_> {
+            let (stop, rx) = mpsc::channel::<()>();
+            let heartbeat = scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_secs(15))
+                {
+                    if let Err(error) = gateway.heartbeat() {
+                        gateway.revoke();
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            });
+            let result = build(gateway, paths, job, &mut terminal);
+            drop(stop);
+            heartbeat
+                .join()
+                .map_err(|_| anyhow::anyhow!("heartbeat thread panicked"))??;
+            gateway.active()?;
+            Ok(result)
+        })?;
+        gateway.heartbeat()?;
+        if let Err(error) = &result {
+            gateway.event(
+                EventStreamKind::Stderr,
+                &Value::String(format!("{error:#}")),
+            )?;
+        } else {
+            let state =
+                super::load_worker_state(&paths.manifest_path()).context("lost worker state")?;
+            ensure!(
+                state.lease.generation == job.generation
+                    && state.lease.pod_uid == gateway.args.pod_uid
+                    && state.lease.claim_id == job.claim_id
+                    && state.manifest_digest == job.manifest_digest,
+                "lost worker lease before completion"
+            );
+            WorkerReconstructor::new(paths.clone()).record_build_completed(&SystemWorkerClock)?;
+        }
+        terminal.peak_rss_bytes = fs::read_to_string("/sys/fs/cgroup/memory.peak")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or_default();
+        gateway.post("complete", &terminal)?;
+        result
+    }
+
+    fn resolve_env_string(cli: Option<&String>, env_key: &str) -> Result<String> {
+        if let Some(value) = cli {
+            return Ok(value.clone());
+        }
+        std::env::var(env_key).with_context(|| format!("missing required CLI flag or {env_key}"))
+    }
+
+    fn resolve_env_path(cli: Option<&PathBuf>, env_key: &str) -> Result<PathBuf> {
+        if let Some(value) = cli {
+            return Ok(value.clone());
+        }
+        let raw = std::env::var_os(env_key)
+            .with_context(|| format!("missing required CLI flag or {env_key}"))?;
+        ensure!(!raw.is_empty(), "{env_key} must not be empty");
+        Ok(PathBuf::from(raw))
+    }
+
+    fn resolve_worker_dispatch(args: &WorkerArgs) -> Result<(ResolvedWorkerArgs, Dispatch)> {
+        let gateway_url = resolve_env_string(args.gateway_url.as_ref(), "CANIX_GATEWAY_URL")?;
+        let tls_ca_cert = resolve_env_path(args.tls_ca_cert.as_ref(), "CANIX_TLS_CA_CERT")?;
+        let pod_uid = resolve_env_string(args.pod_uid.as_ref(), "CANIX_POD_UID")?;
+        let token_file = resolve_env_path(args.token_file.as_ref(), "CANIX_WORKER_TOKEN_FILE")?;
+        let request_file = match args.request_file.as_ref() {
+            Some(path) => path.clone(),
+            None => match std::env::var_os("CANIX_REQUEST_FILE") {
+                Some(raw) if !raw.is_empty() => PathBuf::from(raw),
+                _ => token_file.with_file_name("request.json"),
+            },
+        };
+        let authority = gateway_url
+            .trim_end_matches('/')
+            .strip_prefix("https://")
+            .context("gateway requires HTTPS")?;
+        ensure!(
+            !authority.is_empty()
+                && !authority.contains(['/', '@', '?', '#', '\\'])
+                && !authority.contains(char::is_whitespace),
+            "expected HTTPS gateway origin"
+        );
+        let token = read_regular_file_bounded(&token_file, 64 * 1024)?;
+        ensure!(
+            !token.trim().is_empty()
+                && token
+                    .trim()
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-._~+/=".contains(&c)),
+            "invalid worker token"
+        );
+        drop(token);
+        let job: Dispatch = serde_json::from_str(&read_regular_file_bounded(
+            &request_file,
+            DEFAULT_MAX_BLOB_BYTES,
+        )?)
+        .context("read projected worker request.json")?;
+        let request_id = match args.request_id.as_ref() {
+            Some(id) => id.clone(),
+            None => match std::env::var("CANIX_REQUEST_ID") {
+                Ok(id) if !id.is_empty() => id,
+                _ => job.request_id.clone(),
+            },
+        };
+        let generation = match args.generation {
+            Some(gen_id) => gen_id,
+            None => match std::env::var("CANIX_GENERATION") {
+                Ok(raw) if !raw.is_empty() => raw
+                    .parse::<u64>()
+                    .context("invalid CANIX_GENERATION value")?,
+                _ => job.generation,
+            },
+        };
+        ensure!(
+            safe_id(&request_id) && safe_id(&pod_uid) && generation > 0,
+            "invalid worker identity"
+        );
+        ensure!(
+            job.request_id == request_id
+                && job.generation == generation
+                && job.pod_uid.as_ref().is_none_or(|uid| uid == &pod_uid)
+                && job
+                    .system
+                    .as_ref()
+                    .is_none_or(|s| s == &current_nix_system())
+                && !job.claim_id.is_empty(),
+            "worker dispatch identity mismatch"
+        );
+        Ok((
+            ResolvedWorkerArgs {
+                gateway_url,
+                tls_ca_cert,
+                request_id,
+                generation,
+                pod_uid,
+                token_file,
+            },
+            job,
+        ))
+    }
+
+    pub(crate) fn run(args: &WorkerArgs) -> Result<()> {
+        let (resolved, job) = resolve_worker_dispatch(args)?;
+        let repo = job
+            .repo_id
+            .rsplit('/')
+            .next()
+            .context("missing repo name")?;
+        ensure!(safe_id(repo), "invalid worker repo name");
+        let paths = WorkerPaths {
+            workspace_dir: args.workspace.join(repo),
+            state_dir: args.state_root.clone(),
+        };
+        ensure!(
+            !paths.workspace_dir.starts_with(&paths.state_dir)
+                && !paths.state_dir.starts_with(&paths.workspace_dir),
+            "workspace and state must be disjoint"
+        );
+        directory(&paths.state_dir)?;
+        // Hold the volume through command execution and publication, not just
+        // while the reconstructor updates its per-activation journal.
+        let volume = File::open(&paths.state_dir)?;
+        volume
+            .try_lock()
+            .context("another worker owns this volume")?;
+        directory(&paths.workspace_dir)?;
+        let gateway = Gateway {
+            args: &resolved,
+            revoked: AtomicBool::new(false),
+            running: Mutex::new(None),
+        };
+        supervise(&gateway, &paths, &job)
+    }
+}
