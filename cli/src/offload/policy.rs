@@ -303,10 +303,16 @@ pub fn evaluate_remote_eligibility(
                     .to_string(),
             });
         }
-
-        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--manifest-path")
-            .or_else(|| take_flag_value(cargo_args_slice, &mut idx, "-m"))
+        if operation == OffloadOperation::CargoClippy
+            && (arg == "--fix" || arg.starts_with("--fix="))
         {
+            return Err(RemoteDenial::ForbiddenFlag {
+                flag: "--fix".to_string(),
+                reason: "source-mutating `cargo clippy --fix` must execute locally".to_string(),
+            });
+        }
+
+        if let Some(val) = take_manifest_path_flag(cargo_args_slice, &mut idx) {
             let rel = validate_manifest_inside_root(&canonical_root, &canonical_cwd, &val)?;
             // Rewrite absolute/relative workstation manifest path to clean workspace-relative POSIX path!
             rewritten_cargo_args.push("--manifest-path".to_string());
@@ -1378,6 +1384,23 @@ fn take_flag_value(args: &[String], idx: &mut usize, long_flag: &str) -> Option<
     if let Some(val) = cur.strip_prefix(&prefix) {
         *idx += 1;
         return Some(val.to_string());
+    }
+    None
+}
+
+fn take_manifest_path_flag(args: &[String], idx: &mut usize) -> Option<String> {
+    if let Some(val) =
+        take_flag_value(args, idx, "--manifest-path").or_else(|| take_flag_value(args, idx, "-m"))
+    {
+        return Some(val);
+    }
+    let cur = args.get(*idx)?;
+    if let Some(rest) = cur.strip_prefix("-m")
+        && !rest.is_empty()
+        && !rest.starts_with('=')
+    {
+        *idx += 1;
+        return Some(rest.to_string());
     }
     None
 }

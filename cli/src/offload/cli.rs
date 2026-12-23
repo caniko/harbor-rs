@@ -1378,10 +1378,11 @@ fn consume_remote_execution_events(
         let prev_seq = after_seq;
         let stream_res = client.stream_events_cancellable(
             request_id,
-            after_seq,
+            prev_seq,
             remaining,
             Some(cancel_flag),
             |ev| {
+                let seq = ev.seq;
                 dispatch_event_record(
                     ev,
                     operation,
@@ -1390,14 +1391,21 @@ fn consume_remote_execution_events(
                     remote_prefix,
                     local_root,
                     &mut terminal,
-                )
+                )?;
+                if seq > after_seq {
+                    after_seq = seq;
+                    last_activity = Instant::now();
+                    backoff_ms = 25;
+                    consecutive_transport_errors = 0;
+                }
+                Ok(())
             },
         );
 
         match stream_res {
             Ok(last_seq) => {
                 consecutive_transport_errors = 0;
-                if last_seq > prev_seq {
+                if last_seq > after_seq {
                     after_seq = last_seq;
                     last_activity = Instant::now();
                     backoff_ms = 25;
@@ -1431,6 +1439,9 @@ fn consume_remote_execution_events(
                 if cancel_flag.load(Ordering::SeqCst) {
                     let _ = client.cancel(request_id, CANCEL_TIMEOUT);
                     bail!("offload request `{request_id}` cancelled by signal");
+                }
+                if let Some(term) = terminal {
+                    return Ok(term);
                 }
                 consecutive_transport_errors += 1;
                 if consecutive_transport_errors > 5 {

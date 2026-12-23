@@ -608,6 +608,33 @@ impl WorkerReconstructor {
         Ok(handoff.last_build_mtime_ns)
     }
 
+    /// Wipe sticky subdirectories and persist an unclean journal bound to trusted
+    /// activation state and freshly rederived affinity.
+    pub fn invalidate_and_mark_unclean(
+        &self,
+        expected: &WorkerManifestState,
+        affinity: &StickyVolumeKey,
+    ) -> Result<()> {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .context("open worker lease lock file")?;
+        lock_file
+            .lock()
+            .context("acquire exclusive worker lease lock")?;
+
+        self.invalidate_state_subdirs()?;
+        let mut invalidated = expected.clone();
+        invalidated.active = false;
+        invalidated.clean_handoff = false;
+        invalidated.affinity_digest = affinity.affinity_digest();
+        write_worker_state_atomic(&self.manifest_path(), &invalidated)?;
+        Ok(())
+    }
+
     /// Verify the journal was not forged during a failed or aborted build; if tampered,
     /// wipe sticky subdirectories and force an unclean journal bound to trusted affinity.
     pub fn verify_journal_or_invalidate_on_error(
@@ -1178,13 +1205,16 @@ mod pod {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail, ensure};
-    use rustix::process::{Pid, Signal, kill_process_group};
+    use rustix::process::{
+        Pid, Signal, WaitOptions, getpid, kill_process, kill_process_group, set_child_subreaper,
+        wait, waitpid,
+    };
     use serde::Deserialize;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -1272,10 +1302,41 @@ mod pod {
         token_file: PathBuf,
     }
 
+    #[derive(Clone)]
+    struct RunningJob {
+        pid: Pid,
+        cgroup: Option<PathBuf>,
+    }
+
+    struct GatewayChildGuard<'a> {
+        children: &'a Mutex<BTreeSet<u32>>,
+        pid: u32,
+    }
+
+    impl Drop for GatewayChildGuard<'_> {
+        fn drop(&mut self) {
+            self.children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.pid);
+        }
+    }
+
+    struct SignalGuards(Vec<signal_hook::SigId>);
+
+    impl Drop for SignalGuards {
+        fn drop(&mut self) {
+            for id in self.0.drain(..) {
+                signal_hook::low_level::unregister(id);
+            }
+        }
+    }
+
     struct Gateway<'a> {
         args: &'a ResolvedWorkerArgs,
-        revoked: AtomicBool,
-        running: Mutex<Option<Pid>>,
+        revoked: Arc<AtomicBool>,
+        running: Mutex<Option<RunningJob>>,
+        transport_children: Mutex<BTreeSet<u32>>,
     }
 
     impl Gateway<'_> {
@@ -1289,15 +1350,19 @@ mod pod {
 
         fn revoke(&self) {
             self.revoked.store(true, Ordering::Release);
-            if let Some(pid) = *self
+            let active_job = self
                 .running
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-            {
-                let _ = kill_process_group(pid, Signal::KILL);
+                .clone();
+            if let Some(job) = active_job {
+                if let Some(cg) = job.cgroup.as_deref() {
+                    let _ = fs::write(cg.join("cgroup.kill"), b"1");
+                }
+                let _ = kill_process_group(job.pid, Signal::KILL);
+                kill_live_descendants_once(job.cgroup.as_deref(), Some(&self.transport_children));
             }
         }
-
         // curl >= 8.3 reads the projected token itself. No bearer bytes in argv,
         // environment, stderr, or Cargo's pipes. Never follow redirects or use
         // inherited proxy settings, user curlrc, or alternative trust anchors.
@@ -1367,11 +1432,24 @@ mod pod {
                 ])
                 .stdin(Stdio::piped());
             }
-            let mut child = cmd
-                .spawn()
-                .context("start worker HTTPS transport (curl >= 8.3)")?;
+            let mut child = {
+                let mut active = self
+                    .transport_children
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let child = cmd
+                    .spawn()
+                    .context("start worker HTTPS transport (curl >= 8.3)")?;
+                active.insert(child.id());
+                child
+            };
+            let child_guard = GatewayChildGuard {
+                children: &self.transport_children,
+                pid: child.id(),
+            };
             let write = child.stdin.take().map(|mut input| input.write_all(body));
             let out = child.wait_with_output()?;
+            drop(child_guard);
             let mut bytes = out.stdout;
             let end = bytes
                 .iter()
@@ -1721,6 +1799,48 @@ mod pod {
         Ok(report)
     }
 
+    fn resolve_wire_manifest_paths(root: &Path, argv: &[String]) -> Result<Vec<String>> {
+        let mut resolved = Vec::with_capacity(argv.len());
+        let mut idx = 0usize;
+        while idx < argv.len() {
+            let arg = &argv[idx];
+            if arg == "--" {
+                resolved.extend_from_slice(&argv[idx..]);
+                break;
+            }
+            let manifest_val = if arg == "--manifest-path" || arg == "-m" {
+                let val = argv.get(idx + 1).context("missing manifest path")?;
+                idx += 2;
+                Some(val.as_str())
+            } else if let Some(val) = arg
+                .strip_prefix("--manifest-path=")
+                .or_else(|| arg.strip_prefix("-m="))
+            {
+                idx += 1;
+                Some(val)
+            } else if let Some(val) = arg.strip_prefix("-m")
+                && !val.is_empty()
+            {
+                idx += 1;
+                Some(val)
+            } else {
+                None
+            };
+            if let Some(val) = manifest_val {
+                ensure!(
+                    forbidden_path_reason(val, false).is_none(),
+                    "invalid manifest path"
+                );
+                resolved.push("--manifest-path".to_owned());
+                resolved.push(root.join(val).display().to_string());
+                continue;
+            }
+            resolved.push(arg.clone());
+            idx += 1;
+        }
+        Ok(resolved)
+    }
+
     fn prepare(paths: &WorkerPaths, job: &Dispatch, stamp: u128) -> Result<Shell> {
         let root = &paths.workspace_dir;
         let projection = job.cargo_projection.as_ref();
@@ -1735,12 +1855,13 @@ mod pod {
             "working directory escapes workspace"
         );
         let report = verified_projection(root, &cwd, job)?;
+        let wire_argv = resolve_wire_manifest_paths(root, &job.argv)?;
         let subcommand = job.operation.as_str().trim_start_matches("cargo-");
         let authorized = evaluate_remote_eligibility(
             root,
             &cwd,
             subcommand,
-            &job.argv,
+            &wire_argv,
             &BTreeMap::new(),
             &report,
         )?;
@@ -1953,6 +2074,368 @@ mod pod {
         }
     }
 
+    static JOB_CGROUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Debug, Clone, Copy)]
+    struct ProcEntry {
+        ppid: u32,
+        pgrp: u32,
+        state: char,
+    }
+
+    fn parse_proc_stat(content: &str) -> Option<ProcEntry> {
+        let after_comm = content.rsplit_once(") ")?.1;
+        let mut fields = after_comm.split_ascii_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let ppid = fields.next()?.parse::<u32>().ok()?;
+        let pgrp = fields.next()?.parse::<u32>().ok()?;
+        Some(ProcEntry { ppid, pgrp, state })
+    }
+
+    fn scan_proc_entries() -> Result<BTreeMap<u32, ProcEntry>> {
+        let mut entries = BTreeMap::new();
+        for item in fs::read_dir("/proc").context("read /proc for descendant verification")? {
+            let Ok(entry) = item else {
+                continue;
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            if let Some(parsed) = parse_proc_stat(&stat) {
+                entries.insert(pid, parsed);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn read_cgroup_pids(cg_dir: &Path) -> BTreeSet<u32> {
+        let Ok(raw) = fs::read_to_string(cg_dir.join("cgroup.procs")) else {
+            return BTreeSet::new();
+        };
+        raw.lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .collect()
+    }
+
+    fn detect_writable_cgroup_parent() -> Option<PathBuf> {
+        if let Some(raw) = std::env::var_os("CANIX_WORKER_CGROUP_DIR")
+            && !raw.is_empty()
+        {
+            let dir = PathBuf::from(raw);
+            if dir.join("cgroup.procs").exists() {
+                return Some(dir);
+            }
+        }
+        let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+        for line in raw.lines() {
+            if let Some(rel) = line.strip_prefix("0::") {
+                let trimmed = rel.trim().trim_start_matches('/');
+                let dir = if trimmed.is_empty() {
+                    PathBuf::from("/sys/fs/cgroup")
+                } else {
+                    PathBuf::from("/sys/fs/cgroup").join(trimmed)
+                };
+                if dir.join("cgroup.procs").exists() {
+                    return Some(dir);
+                }
+            }
+        }
+        None
+    }
+
+    fn create_job_cgroup(child_pid: u32) -> Option<PathBuf> {
+        let parent = detect_writable_cgroup_parent()?;
+        let seq = JOB_CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("harbor-job-{}-{seq}", std::process::id()));
+        fs::create_dir(&candidate).ok()?;
+        if !candidate.join("cgroup.procs").exists() {
+            let _ = fs::remove_dir(&candidate);
+            return None;
+        }
+        if fs::write(candidate.join("cgroup.procs"), format!("{child_pid}\n")).is_err() {
+            let _ = fs::remove_dir(&candidate);
+            return None;
+        }
+        Some(candidate)
+    }
+
+    fn pid_from_u32(raw: u32) -> Option<Pid> {
+        i32::try_from(raw).ok().and_then(Pid::from_raw)
+    }
+
+    fn collect_descendants_and_excluded(
+        entries: &BTreeMap<u32, ProcEntry>,
+        self_pid: u32,
+        excluded_roots: &BTreeSet<u32>,
+        job_cgroup: Option<&Path>,
+        check_container_cgroup: bool,
+    ) -> (BTreeSet<u32>, BTreeSet<u32>) {
+        let mut children_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&pid, info) in entries {
+            children_of.entry(info.ppid).or_default().push(pid);
+        }
+
+        let mut excluded = BTreeSet::new();
+        excluded.insert(self_pid);
+        let mut queue: Vec<u32> = excluded_roots.iter().copied().collect();
+        while let Some(pid) = queue.pop() {
+            if excluded.insert(pid)
+                && let Some(kids) = children_of.get(&pid)
+            {
+                queue.extend(kids.iter().copied());
+            }
+        }
+
+        let mut excluded_pgrps = BTreeSet::new();
+        for pid in &excluded {
+            if let Some(info) = entries.get(pid) {
+                excluded_pgrps.insert(info.pgrp);
+            }
+        }
+
+        let mut targets = BTreeSet::new();
+        let mut walk = vec![self_pid];
+        while let Some(parent) = walk.pop() {
+            if let Some(kids) = children_of.get(&parent) {
+                for &kid in kids {
+                    if !excluded.contains(&kid) && targets.insert(kid) {
+                        walk.push(kid);
+                    }
+                }
+            }
+        }
+        if self_pid == 1 {
+            for &pid in entries.keys() {
+                if !excluded.contains(&pid) {
+                    targets.insert(pid);
+                }
+            }
+            if check_container_cgroup {
+                for pid in read_cgroup_pids(Path::new("/sys/fs/cgroup")) {
+                    if !excluded.contains(&pid) {
+                        targets.insert(pid);
+                    }
+                }
+            }
+        }
+        if let Some(cg) = job_cgroup {
+            for pid in read_cgroup_pids(cg) {
+                if !excluded.contains(&pid) {
+                    targets.insert(pid);
+                }
+            }
+        }
+        (targets, excluded_pgrps)
+    }
+
+    /// Send `SIGSTOP` then `SIGKILL` to all live build descendants without reaping
+    /// `std::process::Child` handles that the caller still owns and is about to `wait()`.
+    fn kill_live_descendants_once(
+        job_cgroup: Option<&Path>,
+        gateway_children: Option<&Mutex<BTreeSet<u32>>>,
+    ) {
+        let self_pid = std::process::id();
+        if let Some(cg) = job_cgroup {
+            let _ = fs::write(cg.join("cgroup.kill"), b"1");
+        }
+        let (entries, excluded_roots) = if let Some(lock) = gateway_children {
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Ok(snapshot) = scan_proc_entries() else {
+                return;
+            };
+            (snapshot, guard.clone())
+        } else {
+            let Ok(snapshot) = scan_proc_entries() else {
+                return;
+            };
+            (snapshot, BTreeSet::new())
+        };
+        let (mut targets, excluded_pgrps) = collect_descendants_and_excluded(
+            &entries,
+            self_pid,
+            &excluded_roots,
+            job_cgroup,
+            false,
+        );
+        for &pid in &targets {
+            if entries.get(&pid).is_none_or(|e| e.state != 'Z')
+                && let Some(raw_pid) = pid_from_u32(pid)
+            {
+                let _ = kill_process(raw_pid, Signal::STOP);
+            }
+        }
+        let rescan_entries = scan_proc_entries().unwrap_or(entries);
+        let (rescan_targets, rescan_excluded_pgrps) = collect_descendants_and_excluded(
+            &rescan_entries,
+            self_pid,
+            &excluded_roots,
+            job_cgroup,
+            false,
+        );
+        targets.extend(rescan_targets);
+        let mut pgrps_to_kill = BTreeSet::new();
+        for &pid in &targets {
+            if rescan_entries.get(&pid).is_some_and(|e| e.state == 'Z') {
+                continue;
+            }
+            if let Some(info) = rescan_entries.get(&pid)
+                && info.pgrp > 0
+                && !excluded_pgrps.contains(&info.pgrp)
+                && !rescan_excluded_pgrps.contains(&info.pgrp)
+            {
+                pgrps_to_kill.insert(info.pgrp);
+            }
+            if let Some(raw_pid) = pid_from_u32(pid) {
+                let _ = kill_process(raw_pid, Signal::KILL);
+            }
+        }
+        for pgrp in pgrps_to_kill {
+            if let Some(raw_pgrp) = pid_from_u32(pgrp) {
+                let _ = kill_process_group(raw_pgrp, Signal::KILL);
+            }
+        }
+    }
+
+    /// Terminate and reap every surviving build descendant (including `setsid()` /
+    /// double-forked orphans reparented via `PR_SET_CHILD_SUBREAPER` or container PID 1)
+    /// and empty any delegated job cgroup before handoff or artifact publication.
+    fn terminate_build_descendants(
+        job_cgroup: Option<&Path>,
+        gateway_children: Option<&Mutex<BTreeSet<u32>>>,
+    ) -> Result<()> {
+        let self_pid = std::process::id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(cg) = job_cgroup {
+                let _ = fs::write(cg.join("cgroup.kill"), b"1");
+            }
+            let mut no_kernel_children = false;
+            if gateway_children.is_none() {
+                no_kernel_children = loop {
+                    match wait(WaitOptions::NOHANG) {
+                        Ok(Some(_)) => {}
+                        Err(rustix::io::Errno::CHILD) => break true,
+                        Ok(None) | Err(_) => break false,
+                    }
+                };
+            }
+
+            let (entries, excluded_roots) = if let Some(lock) = gateway_children {
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let snapshot = scan_proc_entries()?;
+                (snapshot, guard.clone())
+            } else {
+                (scan_proc_entries()?, BTreeSet::new())
+            };
+
+            let (mut targets, excluded_pgrps) = collect_descendants_and_excluded(
+                &entries,
+                self_pid,
+                &excluded_roots,
+                job_cgroup,
+                gateway_children.is_none(),
+            );
+
+            if gateway_children.is_some() {
+                for &pid in &targets {
+                    if entries.get(&pid).is_some_and(|e| e.ppid == self_pid)
+                        && let Some(raw_pid) = pid_from_u32(pid)
+                    {
+                        let _ = waitpid(Some(raw_pid), WaitOptions::NOHANG);
+                    }
+                }
+            }
+
+            let cg_empty = job_cgroup.is_none_or(|cg| {
+                read_cgroup_pids(cg)
+                    .into_iter()
+                    .all(|pid| pid == self_pid || excluded_roots.contains(&pid))
+            });
+            if targets.is_empty() && cg_empty && (gateway_children.is_some() || no_kernel_children)
+            {
+                if let Some(cg) = job_cgroup {
+                    let _ = fs::remove_dir(cg);
+                }
+                return Ok(());
+            }
+
+            // Freeze live targets before killing so fast-forking descendants cannot outrun
+            // signal delivery, then rescan once before delivering SIGKILL.
+            for &pid in &targets {
+                if entries.get(&pid).is_none_or(|e| e.state != 'Z')
+                    && let Some(raw_pid) = pid_from_u32(pid)
+                {
+                    let _ = kill_process(raw_pid, Signal::STOP);
+                }
+            }
+
+            let rescan_entries = scan_proc_entries().unwrap_or(entries);
+            let (rescan_targets, rescan_excluded_pgrps) = collect_descendants_and_excluded(
+                &rescan_entries,
+                self_pid,
+                &excluded_roots,
+                job_cgroup,
+                gateway_children.is_none(),
+            );
+            for &pid in &rescan_targets {
+                if targets.insert(pid)
+                    && rescan_entries.get(&pid).is_none_or(|e| e.state != 'Z')
+                    && let Some(raw_pid) = pid_from_u32(pid)
+                {
+                    let _ = kill_process(raw_pid, Signal::STOP);
+                }
+            }
+
+            let mut pgrps_to_kill = BTreeSet::new();
+            for &pid in &targets {
+                if let Some(info) = rescan_entries.get(&pid)
+                    && info.pgrp > 0
+                    && !excluded_pgrps.contains(&info.pgrp)
+                    && !rescan_excluded_pgrps.contains(&info.pgrp)
+                {
+                    pgrps_to_kill.insert(info.pgrp);
+                }
+                if let Some(raw_pid) = pid_from_u32(pid) {
+                    let _ = kill_process(raw_pid, Signal::KILL);
+                }
+            }
+            for pgrp in pgrps_to_kill {
+                if let Some(raw_pgrp) = pid_from_u32(pgrp) {
+                    let _ = kill_process_group(raw_pgrp, Signal::KILL);
+                }
+            }
+
+            if gateway_children.is_none() {
+                while let Ok(Some(_)) = wait(WaitOptions::NOHANG) {}
+            } else {
+                for &pid in &targets {
+                    if rescan_entries.get(&pid).is_some_and(|e| e.ppid == self_pid)
+                        && let Some(raw_pid) = pid_from_u32(pid)
+                    {
+                        let _ = waitpid(Some(raw_pid), WaitOptions::NOHANG);
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                bail!(
+                    "worker build left surviving descendant process(es) before handoff: {targets:?}"
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn execute(
         gateway: &Gateway<'_>,
         mut cmd: Command,
@@ -1972,7 +2455,11 @@ mod pod {
             .spawn()
             .context("spawn locked Nix dev shell")?;
         let pid = Pid::from_child(&child);
-        *running = Some(pid);
+        let job_cgroup = create_job_cgroup(child.id());
+        *running = Some(RunningJob {
+            pid,
+            cgroup: job_cgroup.clone(),
+        });
         drop(running);
         let stdout = child.stdout.take().context("missing stdout pipe")?;
         let stderr = child.stderr.take().context("missing stderr pipe")?;
@@ -1986,7 +2473,14 @@ mod pod {
                 output.line(gateway, stream, line, listing)
             });
             if result.is_err() {
+                if let Some(cg) = job_cgroup.as_deref() {
+                    let _ = fs::write(cg.join("cgroup.kill"), b"1");
+                }
                 let _ = kill_process_group(pid, Signal::KILL);
+                kill_live_descendants_once(
+                    job_cgroup.as_deref(),
+                    Some(&gateway.transport_children),
+                );
             }
             result
         });
@@ -1995,8 +2489,15 @@ mod pod {
             .running
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if let Some(cg) = job_cgroup.as_deref() {
+            let _ = fs::write(cg.join("cgroup.kill"), b"1");
+        }
+        let _ = kill_process_group(pid, Signal::KILL);
+        let cleanup =
+            terminate_build_descendants(job_cgroup.as_deref(), Some(&gateway.transport_children));
         streamed?;
         gateway.active()?;
+        cleanup?;
         Ok(status?.code().unwrap_or(1))
     }
 
@@ -2659,18 +3160,28 @@ mod pod {
             report_json: None,
         };
         let mut handoff: Option<TrustedHandoff> = None;
-        let mut result = thread::scope(|scope| -> Result<_> {
+        let scope_result = thread::scope(|scope| -> Result<_> {
             let (stop, rx) = mpsc::channel::<()>();
             let heartbeat = scope.spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(15))
-                {
-                    if let Err(error) = gateway.heartbeat() {
+                let mut last_hb = Instant::now();
+                loop {
+                    if gateway.revoked.load(Ordering::Acquire) {
                         gateway.revoke();
-                        return Err(error);
+                        bail!("worker lease revoked or interrupted");
+                    }
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if last_hb.elapsed() >= Duration::from_secs(15) {
+                                if let Err(error) = gateway.heartbeat() {
+                                    gateway.revoke();
+                                    return Err(error);
+                                }
+                                last_hb = Instant::now();
+                            }
+                        }
                     }
                 }
-                Ok(())
             });
             let result = build(
                 gateway,
@@ -2686,12 +3197,43 @@ mod pod {
                 .map_err(|_| anyhow::anyhow!("heartbeat thread panicked"))??;
             gateway.active()?;
             Ok(result)
-        })?;
-        gateway.heartbeat()?;
+        });
         let reconstructor =
             WorkerReconstructor::with_journal_dir(paths.clone(), journal_dir.to_path_buf());
+        // Heartbeat thread has joined; terminate and verify every build descendant
+        // is gone before checking or updating the handoff journal.
+        let descendants_res = terminate_build_descendants(None, None);
+        let mut result = match scope_result {
+            Ok(build_res) => build_res,
+            Err(err) => {
+                if let Some(trusted) = handoff.as_ref() {
+                    if descendants_res.is_err() {
+                        let _ = reconstructor
+                            .invalidate_and_mark_unclean(&trusted.state, &trusted.affinity);
+                    } else {
+                        let _ = reconstructor.verify_journal_or_invalidate_on_error(
+                            &trusted.state,
+                            &trusted.affinity,
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if let Err(err) = descendants_res {
+            if let Some(trusted) = handoff.as_ref() {
+                let _ =
+                    reconstructor.invalidate_and_mark_unclean(&trusted.state, &trusted.affinity);
+            }
+            terminal.state = RequestState::Failed;
+            terminal.exit_code = 1;
+            terminal.artifacts.clear();
+            result = Err(err);
+        }
         if result.is_ok() {
             let completion = (|| -> Result<()> {
+                gateway.heartbeat()?;
+                terminate_build_descendants(None, None)?;
                 let trusted = handoff
                     .as_ref()
                     .context("missing trusted worker activation handoff")?;
@@ -2710,6 +3252,10 @@ mod pod {
                 Ok(())
             })();
             if let Err(error) = completion {
+                if let Some(trusted) = handoff.as_ref() {
+                    let _ = reconstructor
+                        .invalidate_and_mark_unclean(&trusted.state, &trusted.affinity);
+                }
                 terminal.state = RequestState::Failed;
                 terminal.exit_code = 1;
                 terminal.artifacts.clear();
@@ -2855,6 +3401,9 @@ mod pod {
     }
 
     pub(crate) fn run(args: &WorkerArgs) -> Result<()> {
+        // Become child subreaper so double-forked / `setsid()` build descendants are
+        // always reparented to this worker rather than escaping to an outer init.
+        set_child_subreaper(Some(getpid())).context("enable worker child subreaper")?;
         let (resolved, job) = resolve_worker_dispatch(args)?;
         let repo = job
             .repo_id
@@ -2880,10 +3429,19 @@ mod pod {
             .try_lock()
             .context("another worker owns this volume")?;
         directory(&paths.workspace_dir)?;
+        let revoked = Arc::new(AtomicBool::new(false));
+        let mut sig_ids = Vec::new();
+        for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(&revoked)) {
+                sig_ids.push(id);
+            }
+        }
+        let _sig_guards = SignalGuards(sig_ids);
         let gateway = Gateway {
             args: &resolved,
-            revoked: AtomicBool::new(false),
+            revoked,
             running: Mutex::new(None),
+            transport_children: Mutex::new(BTreeSet::new()),
         };
         supervise(&gateway, &paths, &journal_dir, &job)
     }

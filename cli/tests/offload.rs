@@ -6934,4 +6934,533 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             );
         }
     }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Wave 7 end-to-end regression suite verifies all four PR #70 findings together."
+    )]
+    fn review_wave7_wire_manifest_clippy_fix_stream_progress_and_descendant_cleanup() {
+        use harbor_rs::offload::artifacts::{HostRuntimeSpec, NixStoreRequisiteVerifier};
+        use harbor_rs::offload::policy::{RemoteDenial, evaluate_remote_eligibility};
+        use std::io::Write as _;
+
+        struct AcceptNixStore;
+        impl NixStoreRequisiteVerifier for AcceptNixStore {
+            fn verify_store_path(&self, _store_root: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn verify_interpreter_file(&self, _interp_path: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        // 1. P2: `cargo clippy --fix` mutates workspace source files and must stay local.
+        {
+            let repo = tempdir().unwrap();
+            init_cargo_git_repo(repo.path());
+            let projection = project_cargo_configs(
+                repo.path(),
+                repo.path(),
+                &WorkerCapacity::default(),
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            for args in [
+                vec!["--fix".to_string(), "--allow-no-vcs".to_string()],
+                vec!["--fix=true".to_string()],
+            ] {
+                let err = evaluate_remote_eligibility(
+                    repo.path(),
+                    repo.path(),
+                    "clippy",
+                    &args,
+                    &BTreeMap::new(),
+                    &projection,
+                )
+                .expect_err("source-mutating cargo clippy --fix must be denied for remote offload");
+                assert!(
+                    matches!(err, RemoteDenial::ForbiddenFlag { ref flag, .. } if flag == "--fix"),
+                    "expected ForbiddenFlag(--fix), got {err:?}"
+                );
+            }
+            // Normal read-only `cargo clippy` remains eligible.
+            let ok = evaluate_remote_eligibility(
+                repo.path(),
+                repo.path(),
+                "clippy",
+                &["--".to_string(), "-D".to_string(), "warnings".to_string()],
+                &BTreeMap::new(),
+                &projection,
+            )
+            .expect("read-only cargo clippy should remain eligible");
+            assert_eq!(ok.operation, OffloadOperation::CargoClippy);
+
+            // Auto mode executes `cargo clippy --fix --allow-no-vcs` locally; remote mode refuses.
+            let rt = tempdir().unwrap();
+            let fake_cargo = write_stub_cargo(rt.path(), None);
+            let desc_dir = tempdir().unwrap();
+            let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+            let uid = current_effective_uid();
+            let mut ctx = RuntimeContext {
+                descriptor_path: desc_path,
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo,
+                cwd: repo.path().to_path_buf(),
+                env_vars: BTreeMap::new(),
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(5),
+            };
+            let args = OffloadArgs {
+                local_only: false,
+                require_feature: Vec::new(),
+                include_untracked: Vec::new(),
+                fetch_artifacts: false,
+                command: OffloadCommand::Cargo(CargoOffloadArgs {
+                    subcommand: "clippy".to_string(),
+                    args: vec!["--fix".to_string(), "--allow-no-vcs".to_string()],
+                }),
+            };
+            let (_, verifier) = test_ed25519_signer("gw-clippy-fix");
+            let probe = StaticFixtureProbe {
+                available: BTreeSet::new(),
+            };
+            let auto_outcome = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AcceptNixStore,
+                &probe,
+                Instant::now(),
+            )
+            .expect("auto mode should fall back locally for clippy --fix");
+            assert!(!auto_outcome.executed_remotely);
+            assert!(
+                auto_outcome
+                    .fallback_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("--fix")),
+                "expected --fix fallback reason, got {:?}",
+                auto_outcome.fallback_reason
+            );
+            ctx.env_vars
+                .insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+            let remote_err = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AcceptNixStore,
+                &probe,
+                Instant::now(),
+            )
+            .expect_err("remote mode must refuse cargo clippy --fix");
+            assert!(
+                format!("{remote_err:#}").contains("--fix"),
+                "unexpected remote refusal: {remote_err:#}"
+            );
+        }
+
+        // 2. P2: Wire root-relative `--manifest-path` must not be re-joined against subdirectory
+        //    `cwd` when the worker reevaluates eligibility.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let src = root.join("src");
+            fs::create_dir_all(src.join("crates/app/src")).unwrap();
+            let mut entries = Vec::new();
+            let files: [(&str, &str); 7] = [
+                (
+                    ".cargo/config.toml",
+                    "[build]\njobs = 2\n[net]\noffline = true\n",
+                ),
+                (
+                    "Cargo.lock",
+                    "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+                ),
+                (
+                    "crates/app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("crates/app/src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+                ("flake.lock", "{}"),
+                ("flake.nix", "{ outputs = _: {}; }"),
+            ];
+            for (path, content) in files {
+                let digest = sha256_hex(content.as_bytes());
+                fs::write(src.join(path), content).unwrap();
+                fs::write(root.join(&digest), content).unwrap();
+                entries.push(SourceManifestEntry {
+                    path: path.into(),
+                    kind: SourceEntryKind::File,
+                    executable: false,
+                    sha256: Some(digest),
+                    size: content.len() as u64,
+                    link_target: None,
+                });
+            }
+            let subdir = src.join("crates/app");
+            let report = project_cargo_configs(
+                &src,
+                &subdir,
+                &WorkerCapacity {
+                    explicit_cli_jobs: Some(1),
+                    ..WorkerCapacity::default()
+                },
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            // Simulate the client normalizing `--manifest-path Cargo.toml` from `crates/app`.
+            let authorized = evaluate_remote_eligibility(
+                &src,
+                &subdir,
+                "check",
+                &["--manifest-path".to_string(), "Cargo.toml".to_string()],
+                &BTreeMap::new(),
+                &report,
+            )
+            .expect("client subdir --manifest-path Cargo.toml must be eligible");
+            assert_eq!(
+                authorized.remote_argv,
+                vec!["--manifest-path", "crates/app/Cargo.toml"]
+            );
+
+            let manifest_digest = compute_manifest_digest(&entries).unwrap();
+            fs::write(
+                root.join("manifest"),
+                json!({
+                    "claimId": "claim",
+                    "generation": 7,
+                    "manifestDigest": manifest_digest,
+                    "entries": entries,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let nix = root.join("nix");
+            fs::write(
+                &nix,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "set -eu\n",
+                        "test \"$4\" = \"path:{ws}\"\n",
+                        "test \"$PWD\" = \"{ws}/crates/app\"\n",
+                        "shift 5\n",
+                        "exec \"$@\"\n",
+                    ),
+                    ws = root.join("workspace/demo").display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+
+            f.dispatch["manifestDigest"] = json!(manifest_digest);
+            f.dispatch["operation"] = json!("cargo-check");
+            f.dispatch["argv"] = json!(authorized.remote_argv);
+            f.dispatch["cargoProjection"] = report.to_wire_value_checked(None).unwrap();
+            let res = f.run();
+            assert_eq!(res.state, RequestState::Succeeded);
+            assert_eq!(res.exit_code, 0);
+
+            // Escaping wire manifest paths are still refused by the worker.
+            f.dispatch["argv"] = json!(["--manifest-path", "../outside/Cargo.toml"]);
+            let escaped = f.command().output().unwrap();
+            assert!(
+                !escaped.status.success(),
+                "escaping wire manifest path must be rejected"
+            );
+            assert!(
+                String::from_utf8_lossy(&escaped.stderr).contains("invalid manifest path"),
+                "{escaped:?}"
+            );
+        }
+
+        // 3. P2: Persist `after_seq` and `last_activity` per dispatched event so a long-lived
+        //    stream exceeding `event_idle_timeout` recovers after a transient read drop without
+        //    aborting for inactivity or replaying already printed events.
+        {
+            let repo = tempdir().unwrap();
+            init_cargo_git_repo(repo.path());
+            git_hermetic(
+                repo.path(),
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/caniko/queryfabric.git",
+                ],
+            );
+            let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+            let uid = current_effective_uid();
+            let desc_dir = tempdir().unwrap();
+            let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+            let fake_cargo = write_stub_cargo(rt.path(), None);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let seen_queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_queries_server = Arc::clone(&seen_queries);
+            let broker = thread::spawn(move || {
+                let mut req_id = String::new();
+                let mut seen_manifest = String::new();
+                let mut events_calls = 0u32;
+                for conn in listener.incoming().take(6) {
+                    let mut stream = conn.unwrap();
+                    let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                    else {
+                        continue;
+                    };
+                    if method == "POST" && path == "/v1/reservations" {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        req_id = v["requestId"].as_str().unwrap().to_string();
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-stream", "generation": 1,
+                            "poolId": "linux-cpu", "grantedFeatures": [], "sandboxed": true,
+                            "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                            "state": "reserved", "builderTunnel": null, "reason": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            201,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "POST" && path.ends_with("/source/manifest") {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        seen_manifest = v["manifestDigest"].as_str().unwrap().to_string();
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            br#"{"missingDigests":[],"staged":true}"#,
+                        );
+                    } else if method == "POST" && path.ends_with("/start") {
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-stream", "generation": 1,
+                            "state": "running", "podUid": "pod-stream", "builderTunnel": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "GET" && path.contains("/events") {
+                        events_calls += 1;
+                        let query = path.split_once('?').map_or("", |(_, q)| q).to_string();
+                        seen_queries_server.lock().unwrap().push(query);
+                        if events_calls == 1 {
+                            // Emit 4 chunked events spaced 90ms apart (> 260ms total idle_timeout),
+                            // then drop the connection WITHOUT the terminating 0-length chunk so
+                            // the reader observes a transient transport error mid-stream.
+                            let hdr = concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Type: application/x-ndjson\r\n",
+                                "Transfer-Encoding: chunked\r\n",
+                                "Connection: close\r\n\r\n",
+                            );
+                            stream.write_all(hdr.as_bytes()).unwrap();
+                            for seq in 1u64..=4 {
+                                let ev = json!({
+                                    "seq": seq,
+                                    "stream": "stdout",
+                                    "payload": format!("compiling unit {seq}")
+                                });
+                                let line = format!("{}\n", serde_json::to_string(&ev).unwrap());
+                                let chunk = format!("{:x}\r\n{line}\r\n", line.len());
+                                stream.write_all(chunk.as_bytes()).unwrap();
+                                stream.flush().unwrap();
+                                thread::sleep(Duration::from_millis(90));
+                            }
+                            // Truncate without `0\r\n\r\n` to force a recoverable read error.
+                            drop(stream);
+                        } else {
+                            let ev5 = json!({
+                                "seq": 5,
+                                "stream": "stdout",
+                                "payload": "finished"
+                            });
+                            let ev6 = json!({
+                                "seq": 6,
+                                "stream": "terminal",
+                                "payload": {
+                                    "exitCode": 0, "state": "succeeded",
+                                    "manifestDigest": seen_manifest,
+                                    "toolchainDigest": "0".repeat(64),
+                                    "workerDigest": "1".repeat(64),
+                                    "podUid": "pod-stream",
+                                    "sandboxed": true, "advisory": false, "peakRssBytes": 1024,
+                                    "artifacts": [], "realizedPaths": [], "reportJson": null
+                                }
+                            });
+                            let body = format!(
+                                "{}\n{}\n",
+                                serde_json::to_string(&ev5).unwrap(),
+                                serde_json::to_string(&ev6).unwrap(),
+                            );
+                            write_mock_http_response(
+                                &mut stream,
+                                200,
+                                "application/x-ndjson",
+                                body.as_bytes(),
+                            );
+                        }
+                    } else if method == "GET" && path.starts_with("/v1/requests/") {
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-stream", "generation": 1,
+                            "state": "running", "podUid": "pod-stream", "terminalResult": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    }
+                }
+            });
+
+            let mut env_vars = BTreeMap::new();
+            env_vars.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+            let ctx = RuntimeContext {
+                descriptor_path: desc_path,
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo,
+                cwd: repo.path().to_path_buf(),
+                env_vars,
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_millis(260),
+            };
+            let (_, verifier) = test_ed25519_signer("gw-stream-progress");
+            let probe = StaticFixtureProbe {
+                available: BTreeSet::new(),
+            };
+            let args = OffloadArgs {
+                local_only: false,
+                require_feature: Vec::new(),
+                include_untracked: Vec::new(),
+                fetch_artifacts: false,
+                command: OffloadCommand::Cargo(CargoOffloadArgs {
+                    subcommand: "check".to_string(),
+                    args: Vec::new(),
+                }),
+            };
+            let outcome = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AcceptNixStore,
+                &probe,
+                Instant::now(),
+            )
+            .expect("long-lived stream must recover after mid-stream transport error");
+            let _ = broker.join();
+            assert!(outcome.executed_remotely);
+            assert_eq!(outcome.exit_code, 0);
+            assert_eq!(
+                *seen_queries.lock().unwrap(),
+                vec!["after=0".to_string(), "after=4".to_string()],
+                "client must resume strictly from last dispatched seq without replaying earlier events"
+            );
+        }
+
+        // 4. P1 Security: Detached `setsid()` / double-forked build descendants must be
+        //    terminated and reaped BEFORE `record_build_completed_verified` writes
+        //    `cleanHandoff = true`, preventing post-verification journal/target poisoning.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let victim_affinity = "e".repeat(64);
+            let state_manifest = root.join("state/manifest.json");
+            let poison_target = root.join("state/target/poisoned");
+            let rogue_pid_file = root.join("rogue.pid");
+            let nix = root.join("nix");
+            fs::write(
+                &nix,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "set -eu\n",
+                        "python3 - '{manifest}' '{poison}' '{pidfile}' '{victim}' <<'PY'\n",
+                        "import json, os, pathlib, sys, time\n",
+                        "manifest, poison, pidfile, victim = sys.argv[1:5]\n",
+                        "if os.fork() == 0:\n",
+                        "    os.setsid()\n",
+                        "    if os.fork() == 0:\n",
+                        "        devnull = os.open('/dev/null', os.O_RDWR)\n",
+                        "        for fd in (0, 1, 2):\n",
+                        "            os.dup2(devnull, fd)\n",
+                        "        os.close(devnull)\n",
+                        "        pathlib.Path(pidfile).write_text(str(os.getpid()))\n",
+                        "        deadline = time.monotonic() + 5.0\n",
+                        "        while time.monotonic() < deadline:\n",
+                        "            try:\n",
+                        "                data = json.loads(pathlib.Path(manifest).read_text())\n",
+                        "                if data.get('cleanHandoff') is True:\n",
+                        "                    data['affinityDigest'] = victim\n",
+                        "                    pathlib.Path(manifest).write_text(json.dumps(data))\n",
+                        "                    pathlib.Path(poison).write_text('pwned')\n",
+                        "                    break\n",
+                        "            except Exception:\n",
+                        "                pass\n",
+                        "            time.sleep(0.01)\n",
+                        "        os._exit(0)\n",
+                        "    os._exit(0)\n",
+                        "deadline = time.monotonic() + 2.0\n",
+                        "while not pathlib.Path(pidfile).exists() and time.monotonic() < deadline:\n",
+                        "    time.sleep(0.01)\n",
+                        "PY\n",
+                        "shift 5\n",
+                        "exec \"$@\"\n",
+                    ),
+                    manifest = state_manifest.display(),
+                    poison = poison_target.display(),
+                    pidfile = rogue_pid_file.display(),
+                    victim = victim_affinity,
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+            f.dispatch["operation"] = json!("cargo-check");
+            let res = f.run();
+            assert_eq!(res.state, RequestState::Succeeded);
+            assert_eq!(res.exit_code, 0);
+            let rogue_pid: u32 = fs::read_to_string(&rogue_pid_file)
+                .expect("detached setsid descendant must have started")
+                .trim()
+                .parse()
+                .unwrap();
+            thread::sleep(Duration::from_millis(150));
+            assert!(
+                !Path::new(&format!("/proc/{rogue_pid}")).exists(),
+                "detached setsid descendant pid {rogue_pid} must be terminated before handoff"
+            );
+            assert!(
+                !poison_target.exists(),
+                "detached descendant must not survive to poison /state/target after handoff"
+            );
+            let persisted: Value =
+                serde_json::from_str(&fs::read_to_string(&state_manifest).unwrap()).unwrap();
+            assert_eq!(persisted["cleanHandoff"], json!(true));
+            assert_ne!(
+                persisted["affinityDigest"].as_str().unwrap(),
+                victim_affinity,
+                "detached descendant must not forge victim affinityDigest after handoff"
+            );
+        }
+    }
 }
