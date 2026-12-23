@@ -5179,10 +5179,15 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
                 pod_uid: "pod-1".to_string(),
                 branch_id: Some("main".to_string()),
             };
-            rec.reconstruct(&lease1, &key, &entries, &blobs, &clock1)
+            let rec1 = rec
+                .reconstruct(&lease1, &key, &entries, &blobs, &clock1)
                 .unwrap();
-            rec.record_build_completed(&FixedClock(1_700_000_000_005_000_000))
-                .unwrap();
+            rec.record_build_completed_verified(
+                &rec1.state,
+                &key,
+                &FixedClock(1_700_000_000_005_000_000),
+            )
+            .unwrap();
 
             // Tenant A leaves a malicious Nix config + cache file inside HOME and XDG_CACHE_HOME.
             let nix_conf_dir = paths.home_dir().join(".config/nix");
@@ -7654,8 +7659,9 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
         //    matching `previousHandoff` attestation from the surviving supervisor.
         {
             use harbor_rs::offload::worker::{
-                AuthenticatedHandoff, StateInvalidationReason, StickyVolumeKey, WorkerLease,
-                WorkerManifestState, WorkerPaths, WorkerReconstructor,
+                AuthenticatedHandoff, StateInvalidationReason, StickyVolumeKey,
+                WorkerHandoffReport, WorkerLease, WorkerManifestState, WorkerPaths,
+                WorkerReconstructor,
             };
 
             // (a) Direct reconstructor test: forged clean journal without control-plane
@@ -7799,18 +7805,35 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             f.dispatch["operation"] = json!("cargo-check");
             let initial_run = f.run();
             assert_eq!(initial_run.state, RequestState::Succeeded);
-            let emitted: AuthenticatedHandoff = serde_json::from_value(
-                initial_run
-                    .report_json
-                    .as_ref()
-                    .and_then(|v| v.get("cleanHandoff"))
-                    .cloned()
-                    .expect("surviving supervisor must emit cleanHandoff in reportJson"),
-            )
-            .unwrap();
-            assert_eq!(emitted.generation, 7);
-            assert_eq!(emitted.pod_uid, "pod-1");
-
+            let emitted_raw = initial_run
+                .report_json
+                .as_ref()
+                .and_then(|v| v.get("cleanHandoff"))
+                .cloned()
+                .expect("surviving supervisor must emit cleanHandoff in reportJson");
+            let emitted_obj = emitted_raw
+                .as_object()
+                .expect("cleanHandoff must be a JSON object");
+            for forbidden_identity_field in [
+                "owner",
+                "trust",
+                "claimId",
+                "generation",
+                "podUid",
+                "canonicalRepoId",
+                "worktreeId",
+                "branchId",
+                "manifestDigest",
+            ] {
+                assert!(
+                    !emitted_obj.contains_key(forbidden_identity_field),
+                    "worker reportJson.cleanHandoff must not self-assert `{forbidden_identity_field}`"
+                );
+            }
+            let emitted: WorkerHandoffReport = serde_json::from_value(emitted_raw).unwrap();
+            assert_eq!(emitted.handoff_digest.len(), 64);
+            assert_eq!(emitted.affinity_digest.len(), 64);
+            assert!(emitted.last_build_mtime_ns > 0);
             // Simulate an attacker-forged gen 6 journal on `/state` with the victim's affinity,
             // poisoned `/state/target/forged-poison`, and NO `previousHandoff` in dispatch ->
             // worker MUST wipe `forged-poison` before executing `nix`/Cargo!
@@ -7851,6 +7874,11 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 claim_id: forged_disk.lease.claim_id,
                 generation: forged_disk.lease.generation,
                 pod_uid: forged_disk.lease.pod_uid,
+                trust: "linux:true".to_string(),
+                owner: "user".to_string(),
+                canonical_repo_id: "host/org/demo".to_string(),
+                worktree_id: "host/org/demo".to_string(),
+                branch_id: None,
                 affinity_digest: forged_disk.affinity_digest,
                 manifest_digest: forged_disk.manifest_digest,
                 handoff_digest: forged_digest,
@@ -7868,5 +7896,830 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             assert_eq!(res_warm.state, RequestState::Succeeded);
             assert!(warm_marker.exists());
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Wave 9 environment-flag eligibility and auto/remote routing regression test."
+    )]
+    fn review_wave9_env_compilation_flags_stay_local() {
+        use harbor_rs::offload::artifacts::{HostRuntimeSpec, NixStoreRequisiteVerifier};
+        use harbor_rs::offload::cargo_config::{
+            HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs,
+        };
+        use harbor_rs::offload::cli::{
+            CargoOffloadArgs, OffloadArgs, OffloadCommand, RuntimeContext, run_with_context,
+        };
+        use harbor_rs::offload::descriptor::TrustPolicy;
+        use harbor_rs::offload::nextest::HostAffinityPolicy;
+        use harbor_rs::offload::policy::{RemoteDenial, evaluate_remote_eligibility};
+
+        struct AcceptNixStore;
+        impl NixStoreRequisiteVerifier for AcceptNixStore {
+            fn verify_store_path(&self, _store_root: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn verify_interpreter_file(&self, _interp_path: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let repo = tempdir().unwrap();
+        init_cargo_git_repo(repo.path());
+        git_hermetic(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/caniko/queryfabric.git",
+            ],
+        );
+        let projection = project_cargo_configs(
+            repo.path(),
+            repo.path(),
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+
+        // Non-empty compilation/profile/unstable/workspace-wrapper env overrides must be rejected.
+        for (env_key, env_val) in [
+            ("RUSTFLAGS", "--cfg offload_review"),
+            ("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1foffload_review"),
+            ("CARGO_ENCODED_RUSTFLAGS", " "),
+            ("CARGO_BUILD_RUSTFLAGS", "-C opt-level=3"),
+            ("RUSTDOCFLAGS", "--cfg docsrs"),
+            ("CARGO_ENCODED_RUSTDOCFLAGS", "--cfg\x1fdocsrs"),
+            ("CARGO_BUILD_RUSTDOCFLAGS", "--cfg docsrs"),
+            ("RUSTC_WORKSPACE_WRAPPER", "/usr/bin/custom-wrapper"),
+            (
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+                "/usr/bin/custom-wrapper",
+            ),
+            ("CARGO_BUILD_RUSTC", "/usr/bin/custom-rustc"),
+            ("CARGO_BUILD_RUSTDOC", "/usr/bin/custom-rustdoc"),
+            ("CARGO_PROFILE_DEV_OPT_LEVEL", "2"),
+            ("CARGO_UNSTABLE_BUILD_STD", "core"),
+        ] {
+            let env = BTreeMap::from([(env_key.to_string(), env_val.to_string())]);
+            let err = evaluate_remote_eligibility(
+                repo.path(),
+                repo.path(),
+                "check",
+                &[],
+                &env,
+                &projection,
+            )
+            .expect_err(&format!("{env_key} must be rejected for remote offload"));
+            assert!(
+                matches!(
+                    err,
+                    RemoteDenial::UnsupportedEnvironmentOverride { ref key, .. } if key == env_key
+                ),
+                "unexpected denial for {env_key}: {err:?}"
+            );
+        }
+
+        // Empty overrides, host sccache wrapper, and Nix devShell target vars remain admissible.
+        let allowed_env = BTreeMap::from([
+            ("RUSTFLAGS".to_string(), String::new()),
+            ("CARGO_ENCODED_RUSTFLAGS".to_string(), String::new()),
+            (
+                "RUSTC_WRAPPER".to_string(),
+                "/nix/store/demo-sccache/bin/sccache-rustc-wrapper".to_string(),
+            ),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER".to_string(),
+                "cc".to_string(),
+            ),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_string(),
+                "-C linker-flavor=ld.lld".to_string(),
+            ),
+        ]);
+        evaluate_remote_eligibility(
+            repo.path(),
+            repo.path(),
+            "check",
+            &[],
+            &allowed_env,
+            &projection,
+        )
+        .expect("empty overrides and Harbor devShell env vars must stay eligible");
+
+        // End-to-end: `auto` mode falls back locally (without contacting a broker) and
+        // `remote` mode refuses before reservation when `RUSTFLAGS` is set.
+        let (rt, _canix_dir, _sock_path) = prepare_runtime_dir();
+        let uid = current_effective_uid();
+        let desc_dir = tempdir().unwrap();
+        let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+        let log_file = rt.path().join("local-cargo-env.log");
+        let fake_cargo = rt.path().join("fake-cargo");
+        fs::write(
+            &fake_cargo,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf 'local' > '{}'\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (_, verifier) = test_ed25519_signer("gw-rustflags");
+        let probe = StaticFixtureProbe {
+            available: BTreeSet::new(),
+        };
+        let args = OffloadArgs {
+            local_only: false,
+            require_feature: Vec::new(),
+            include_untracked: Vec::new(),
+            fetch_artifacts: false,
+            command: OffloadCommand::Cargo(CargoOffloadArgs {
+                subcommand: "check".to_string(),
+                args: Vec::new(),
+            }),
+        };
+        let mut auto_env = BTreeMap::new();
+        auto_env.insert("HARBOR_OFFLOAD".to_string(), "auto".to_string());
+        auto_env.insert("RUSTFLAGS".to_string(), "--cfg offload_review".to_string());
+        let auto_ctx = RuntimeContext {
+            descriptor_path: desc_path,
+            runtime_dir: Some(rt.path().to_path_buf()),
+            policy: TrustPolicy::for_uid(uid),
+            cargo_bin: fake_cargo,
+            cwd: repo.path().to_path_buf(),
+            env_vars: auto_env,
+            artifact_cache_root: None,
+            host_runtime: HostRuntimeSpec::detect_production(),
+            capacity: WorkerCapacity::default(),
+            toolchain_caps: HarborToolchainCapabilities::default(),
+            affinity_policy: HostAffinityPolicy::embedded_v1(),
+            prelisted_nextest_json: None,
+            event_idle_timeout: Duration::from_secs(5),
+        };
+        let auto_outcome = run_with_context(
+            &args,
+            &auto_ctx,
+            &verifier,
+            &AcceptNixStore,
+            &probe,
+            Instant::now(),
+        )
+        .expect("auto mode must run locally when RUSTFLAGS is set");
+        assert!(!auto_outcome.executed_remotely);
+        assert_eq!(auto_outcome.exit_code, 0);
+        assert!(
+            auto_outcome
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("RUSTFLAGS")),
+            "expected RUSTFLAGS fallback reason, got {:?}",
+            auto_outcome.fallback_reason
+        );
+        assert_eq!(fs::read_to_string(&log_file).unwrap(), "local");
+
+        let mut remote_env = BTreeMap::new();
+        remote_env.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+        remote_env.insert("RUSTFLAGS".to_string(), "--cfg offload_review".to_string());
+        let remote_ctx = RuntimeContext {
+            env_vars: remote_env,
+            ..auto_ctx
+        };
+        let remote_err = run_with_context(
+            &args,
+            &remote_ctx,
+            &verifier,
+            &AcceptNixStore,
+            &probe,
+            Instant::now(),
+        )
+        .expect_err("remote mode must refuse RUSTFLAGS before reservation");
+        assert!(
+            format!("{remote_err:#}").contains("RUSTFLAGS"),
+            "expected RUSTFLAGS denial, got: {remote_err:#}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Wave 9 snapshot-poll retry, bounded failure, and immediate-denial regression test."
+    )]
+    fn review_wave9_finite_event_page_snapshot_poll_retries_transient_errors() {
+        use harbor_rs::offload::artifacts::{HostRuntimeSpec, NixStoreRequisiteVerifier};
+        use harbor_rs::offload::cargo_config::{HarborToolchainCapabilities, WorkerCapacity};
+        use harbor_rs::offload::cli::{
+            CargoOffloadArgs, OffloadArgs, OffloadCommand, RuntimeContext, run_with_context,
+        };
+        use harbor_rs::offload::descriptor::TrustPolicy;
+        use harbor_rs::offload::nextest::HostAffinityPolicy;
+
+        struct AcceptNixStore;
+        impl NixStoreRequisiteVerifier for AcceptNixStore {
+            fn verify_store_path(&self, _store_root: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn verify_interpreter_file(&self, _interp_path: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let repo = tempdir().unwrap();
+        init_cargo_git_repo(repo.path());
+        git_hermetic(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/caniko/queryfabric.git",
+            ],
+        );
+        let (_, verifier) = test_ed25519_signer("gw-snap-retry");
+        let probe = StaticFixtureProbe {
+            available: BTreeSet::new(),
+        };
+        let args = OffloadArgs {
+            local_only: false,
+            require_feature: Vec::new(),
+            include_untracked: Vec::new(),
+            fetch_artifacts: false,
+            command: OffloadCommand::Cargo(CargoOffloadArgs {
+                subcommand: "check".to_string(),
+                args: Vec::new(),
+            }),
+        };
+
+        // (a) Recover from HTTP 503 and abrupt socket close on `GET /v1/requests/{id}`
+        //     after finite non-terminal event pages, then finish cleanly on page 3.
+        {
+            let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+            let uid = current_effective_uid();
+            let desc_dir = tempdir().unwrap();
+            let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+            let fake_cargo = write_stub_cargo(rt.path(), None);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let poll_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let poll_count_srv = Arc::clone(&poll_count);
+            let broker = thread::spawn(move || {
+                let mut req_id = String::new();
+                let mut seen_manifest = String::new();
+                let mut events_calls = 0u32;
+                for conn in listener.incoming().take(8) {
+                    let mut stream = conn.unwrap();
+                    let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                    else {
+                        continue;
+                    };
+                    if method == "POST" && path == "/v1/reservations" {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        req_id = v["requestId"].as_str().unwrap().to_string();
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-snap", "generation": 1,
+                            "poolId": "linux-cpu", "grantedFeatures": [], "sandboxed": true,
+                            "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                            "state": "reserved", "builderTunnel": null, "reason": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            201,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "POST" && path.ends_with("/source/manifest") {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        seen_manifest = v["manifestDigest"].as_str().unwrap().to_string();
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            br#"{"missingDigests":[],"staged":true}"#,
+                        );
+                    } else if method == "POST" && path.ends_with("/start") {
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-snap", "generation": 1,
+                            "state": "running", "podUid": "pod-snap", "builderTunnel": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "GET" && path.contains("/events") {
+                        events_calls += 1;
+                        let line = match events_calls {
+                            1 => json!({"seq": 1, "stream": "stdout", "payload": "step 1"}),
+                            2 => json!({"seq": 2, "stream": "stdout", "payload": "step 2"}),
+                            _ => json!({
+                                "seq": 3,
+                                "stream": "terminal",
+                                "payload": {
+                                    "exitCode": 0, "state": "succeeded",
+                                    "manifestDigest": seen_manifest,
+                                    "toolchainDigest": "0".repeat(64),
+                                    "workerDigest": "1".repeat(64),
+                                    "podUid": "pod-snap",
+                                    "sandboxed": true, "advisory": false, "peakRssBytes": 1024,
+                                    "artifacts": [], "realizedPaths": [], "reportJson": null
+                                }
+                            }),
+                        };
+                        let payload = format!("{}\n", serde_json::to_string(&line).unwrap());
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/x-ndjson",
+                            payload.as_bytes(),
+                        );
+                    } else if method == "GET" && path.starts_with("/v1/requests/") {
+                        let attempt = poll_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            write_mock_http_response(
+                                &mut stream,
+                                503,
+                                "application/json",
+                                br#"{"reason":"transient gateway blip"}"#,
+                            );
+                        } else {
+                            // Abrupt EOF / connection reset on second poll.
+                            drop(stream);
+                        }
+                    }
+                }
+            });
+
+            let mut env_vars = BTreeMap::new();
+            env_vars.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+            let ctx = RuntimeContext {
+                descriptor_path: desc_path,
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo,
+                cwd: repo.path().to_path_buf(),
+                env_vars,
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(5),
+            };
+            let outcome = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AcceptNixStore,
+                &probe,
+                Instant::now(),
+            )
+            .expect("transient snapshot-poll failures must retry cleanly");
+            let _ = broker.join();
+            assert!(outcome.executed_remotely);
+            assert_eq!(outcome.exit_code, 0);
+            assert_eq!(poll_count.load(Ordering::SeqCst), 2);
+        }
+
+        // (b) Bounded retry limit: >5 consecutive HTTP 503 snapshot-poll failures without
+        //     forward event progress fail closed.
+        {
+            let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+            let uid = current_effective_uid();
+            let desc_dir = tempdir().unwrap();
+            let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+            let fake_cargo = write_stub_cargo(rt.path(), None);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let poll_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let poll_count_srv = Arc::clone(&poll_count);
+            let broker = thread::spawn(move || {
+                let mut req_id = String::new();
+                for conn in listener.incoming().take(15) {
+                    let mut stream = conn.unwrap();
+                    let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                    else {
+                        continue;
+                    };
+                    if method == "POST" && path == "/v1/reservations" {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        req_id = v["requestId"].as_str().unwrap().to_string();
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-snap-fail", "generation": 1,
+                            "poolId": "linux-cpu", "grantedFeatures": [], "sandboxed": true,
+                            "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                            "state": "reserved", "builderTunnel": null, "reason": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            201,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "POST" && path.ends_with("/source/manifest") {
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            br#"{"missingDigests":[],"staged":true}"#,
+                        );
+                    } else if method == "POST" && path.ends_with("/start") {
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-snap-fail", "generation": 1,
+                            "state": "running", "podUid": "pod-snap-fail", "builderTunnel": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "GET" && path.contains("/events") {
+                        write_mock_http_response(&mut stream, 200, "application/x-ndjson", b"");
+                    } else if method == "GET" && path.starts_with("/v1/requests/") {
+                        poll_count_srv.fetch_add(1, Ordering::SeqCst);
+                        write_mock_http_response(
+                            &mut stream,
+                            503,
+                            "application/json",
+                            br#"{"reason":"broker down"}"#,
+                        );
+                    }
+                }
+            });
+
+            let mut env_vars = BTreeMap::new();
+            env_vars.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+            let ctx = RuntimeContext {
+                descriptor_path: desc_path,
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo,
+                cwd: repo.path().to_path_buf(),
+                env_vars,
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(10),
+            };
+            let err = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AcceptNixStore,
+                &probe,
+                Instant::now(),
+            )
+            .expect_err("persistent snapshot-poll 503s must fail after retry budget");
+            let _ = broker.join();
+            assert!(
+                format!("{err:#}").contains("lost broker connectivity while polling status"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(poll_count.load(Ordering::SeqCst), 6);
+        }
+
+        // (c) Non-recoverable 403 Denied on snapshot poll aborts immediately without retrying.
+        {
+            let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
+            let uid = current_effective_uid();
+            let desc_dir = tempdir().unwrap();
+            let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+            let fake_cargo = write_stub_cargo(rt.path(), None);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let poll_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let poll_count_srv = Arc::clone(&poll_count);
+            let broker = thread::spawn(move || {
+                let mut req_id = String::new();
+                for conn in listener.incoming().take(5) {
+                    let mut stream = conn.unwrap();
+                    let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                    else {
+                        continue;
+                    };
+                    if method == "POST" && path == "/v1/reservations" {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        req_id = v["requestId"].as_str().unwrap().to_string();
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-snap-deny", "generation": 1,
+                            "poolId": "linux-cpu", "grantedFeatures": [], "sandboxed": true,
+                            "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                            "state": "reserved", "builderTunnel": null, "reason": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            201,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "POST" && path.ends_with("/source/manifest") {
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            br#"{"missingDigests":[],"staged":true}"#,
+                        );
+                    } else if method == "POST" && path.ends_with("/start") {
+                        let resp = json!({
+                            "requestId": req_id, "claimId": "c-snap-deny", "generation": 1,
+                            "state": "running", "podUid": "pod-snap-deny", "builderTunnel": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if method == "GET" && path.contains("/events") {
+                        write_mock_http_response(&mut stream, 200, "application/x-ndjson", b"");
+                    } else if method == "GET" && path.starts_with("/v1/requests/") {
+                        poll_count_srv.fetch_add(1, Ordering::SeqCst);
+                        write_mock_http_response(
+                            &mut stream,
+                            403,
+                            "application/json",
+                            br#"{"reason":"revoked principal"}"#,
+                        );
+                    }
+                }
+            });
+
+            let mut env_vars = BTreeMap::new();
+            env_vars.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+            let ctx = RuntimeContext {
+                descriptor_path: desc_path,
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo,
+                cwd: repo.path().to_path_buf(),
+                env_vars,
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(5),
+            };
+            let err = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AcceptNixStore,
+                &probe,
+                Instant::now(),
+            )
+            .expect_err("403 Denied on snapshot poll must fail immediately");
+            let _ = broker.join();
+            assert!(
+                format!("{err:#}").contains("denied (403)"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Wave 9 security handoff identity binding, generation continuity, and dumpable regression test."
+    )]
+    fn review_wave9_security_handoff_identity_binding_generation_continuity_and_dumpable() {
+        use harbor_rs::offload::worker::{
+            AuthenticatedHandoff, StateInvalidationReason, StickyVolumeKey, WorkerLease,
+            WorkerManifestState, WorkerPaths, WorkerReconstructor,
+        };
+        type HandoffMutator = fn(&mut AuthenticatedHandoff);
+
+        // (a) Direct reconstructor checks:
+        //     - Generation gap (gen 1 replayed at gen 3 after gen 2 crashed) fails closed.
+        //     - Cross-owner / cross-trust / cross-repo / cross-worktree / cross-branch
+        //       `AuthenticatedHandoff` fails closed even when `affinityDigest` and
+        //       `handoffDigest` match the forged on-disk journal!
+        //     - `/state/cargo-projected` is wiped alongside target/build/home/cache.
+        let root = tempdir().unwrap();
+        let paths = WorkerPaths {
+            workspace_dir: root.path().join("workspace/demo"),
+            state_dir: root.path().join("state"),
+        };
+        let rec = WorkerReconstructor::new(paths.clone());
+        let victim_key = StickyVolumeKey {
+            trust: "linux:true".to_string(),
+            owner: "victim".to_string(),
+            canonical_repo_id: "host/org/demo".to_string(),
+            worktree_id: "wt-1".to_string(),
+            system: "x86_64-linux".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            toolchain_dev_shell_digest: "d".repeat(64),
+            lock_digests: BTreeMap::new(),
+            projected_config_digest: "c".repeat(64),
+            profile: "dev".to_string(),
+            features: Vec::new(),
+        };
+        let bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_vec();
+        let digest = sha256_hex(&bytes);
+        let entries = vec![SourceManifestEntry {
+            path: "Cargo.toml".to_string(),
+            kind: SourceEntryKind::File,
+            executable: false,
+            size: bytes.len() as u64,
+            sha256: Some(digest.clone()),
+            link_target: None,
+        }];
+        let blobs = BTreeMap::from([(digest, bytes)]);
+
+        let lease1 = WorkerLease {
+            claim_id: "claim-1".to_string(),
+            generation: 1,
+            pod_uid: "pod-1".to_string(),
+            branch_id: Some("main".to_string()),
+        };
+        let rec1 = rec
+            .reconstruct(
+                &lease1,
+                &victim_key,
+                &entries,
+                &blobs,
+                &FixedClock(1_700_000_000_000_000_000),
+            )
+            .unwrap();
+        let receipt1 = rec
+            .record_build_completed_verified(
+                &rec1.state,
+                &victim_key,
+                &FixedClock(1_700_000_000_500_000_000),
+            )
+            .unwrap();
+        let saved_gen1_manifest = fs::read(rec.manifest_path()).unwrap();
+
+        // Generation-gap replay: gen 1 handoff replayed at gen 3 must fail closed and wipe state.
+        fs::create_dir_all(paths.cargo_projected_dir()).unwrap();
+        let target_poison = paths.target_dir().join("poison-gap");
+        let projected_poison = paths.cargo_projected_dir().join("poison.toml");
+        fs::write(&target_poison, "evil").unwrap();
+        fs::write(&projected_poison, "evil").unwrap();
+        let lease3 = WorkerLease {
+            claim_id: "claim-3".to_string(),
+            generation: 3,
+            pod_uid: "pod-3".to_string(),
+            branch_id: Some("main".to_string()),
+        };
+        let gap_rec = rec
+            .reconstruct_with_handoff(
+                &lease3,
+                &victim_key,
+                Some(&receipt1.handoff),
+                &entries,
+                &blobs,
+                &FixedClock(1_700_000_002_000_000_000),
+            )
+            .unwrap();
+        assert!(
+            gap_rec
+                .invalidated_reasons
+                .contains(&StateInvalidationReason::WriterDiscontinuity)
+        );
+        assert!(!target_poison.exists());
+        assert!(!projected_poison.exists());
+
+        // Forged identity mismatches on `AuthenticatedHandoff` (simulating an attacker who
+        // forged `affinityDigest` and `handoffDigest` via `POST /complete` while the control
+        // plane supplies the true prior owner/trust/repo/worktree/branch) must all fail closed.
+        let cases: [(&str, HandoffMutator); 6] = [
+            ("owner", |h| h.owner = "attacker".to_string()),
+            ("trust", |h| h.trust = "linux:false".to_string()),
+            ("repo", |h| {
+                h.canonical_repo_id = "host/org/other".to_string();
+            }),
+            ("worktree", |h| h.worktree_id = "wt-2".to_string()),
+            ("branch", |h| h.branch_id = Some("feature".to_string())),
+            ("empty_owner", |h| h.owner.clear()),
+        ];
+        for (label, mutate) in cases {
+            fs::write(rec.manifest_path(), &saved_gen1_manifest).unwrap();
+            let marker = paths.target_dir().join(format!("poison-{label}"));
+            fs::write(&marker, "evil").unwrap();
+            let mut forged = receipt1.handoff.clone();
+            mutate(&mut forged);
+            let lease2 = WorkerLease {
+                claim_id: format!("claim-2-{label}"),
+                generation: 2,
+                pod_uid: "pod-2".to_string(),
+                branch_id: Some("main".to_string()),
+            };
+            let out = rec
+                .reconstruct_with_handoff(
+                    &lease2,
+                    &victim_key,
+                    Some(&forged),
+                    &entries,
+                    &blobs,
+                    &FixedClock(1_700_000_001_000_000_000),
+                )
+                .unwrap();
+            assert!(
+                out.invalidated_reasons
+                    .contains(&StateInvalidationReason::WriterDiscontinuity),
+                "mismatch `{label}` must trigger WriterDiscontinuity"
+            );
+            assert!(
+                !marker.exists(),
+                "mismatch `{label}` must wipe poisoned target state"
+            );
+        }
+
+        // (b) End-to-end worker subprocess checks:
+        //     1. Cross-owner `previousHandoff` (even with matching victim `affinityDigest` &
+        //        `handoffDigest`) wipes `/state/target` and `/state/cargo-projected`.
+        //     2. Anonymous dispatch (`owner: null`) refuses warm reuse.
+        //     3. `PR_SET_DUMPABLE=0` blocks same-UID build child from reading `/proc/$PPID/environ`.
+        let mut f = Fixture::new();
+        let froot = f.dir.path();
+        f.dispatch["operation"] = json!("cargo-check");
+        let baseline = f.run();
+        assert_eq!(baseline.state, RequestState::Succeeded);
+
+        let manifest_file = froot.join("state/manifest.json");
+        let mut forged_disk: WorkerManifestState =
+            serde_json::from_str(&fs::read_to_string(&manifest_file).unwrap()).unwrap();
+        forged_disk.lease.generation = 6;
+        forged_disk.lease.pod_uid = "pod-prev-6".to_string();
+        forged_disk.lease.claim_id = "claim-prev-6".to_string();
+        forged_disk.active = true;
+        forged_disk.clean_handoff = true;
+        forged_disk.handoff_digest = None;
+        let forged_digest = forged_disk.canonical_handoff_digest();
+        forged_disk.handoff_digest = Some(forged_digest.clone());
+        fs::write(&manifest_file, serde_json::to_vec(&forged_disk).unwrap()).unwrap();
+
+        let cross_owner_poison = froot.join("state/target/cross-owner-poison");
+        let projected_poison = froot.join("state/cargo-projected/stale-poison");
+        fs::write(&cross_owner_poison, "evil").unwrap();
+        fs::write(&projected_poison, "evil").unwrap();
+        f.dispatch["previousHandoff"] = json!(AuthenticatedHandoff {
+            claim_id: forged_disk.lease.claim_id.clone(),
+            generation: forged_disk.lease.generation,
+            pod_uid: forged_disk.lease.pod_uid.clone(),
+            trust: "linux:true".to_string(),
+            owner: "attacker".to_string(),
+            canonical_repo_id: "host/org/demo".to_string(),
+            worktree_id: "host/org/demo".to_string(),
+            branch_id: None,
+            affinity_digest: forged_disk.affinity_digest.clone(),
+            manifest_digest: forged_disk.manifest_digest.clone(),
+            handoff_digest: forged_digest.clone(),
+        });
+        let nix = froot.join("nix");
+        fs::write(
+            &nix,
+            format!(
+                "#!/bin/sh\nset -eu\ntest ! -e '{}'\ntest ! -e '{}'\n# Verify worker set PR_SET_DUMPABLE=0 so child cannot read parent /proc/$PPID/environ\nif cat /proc/$PPID/environ >/dev/null 2>&1; then exit 42; fi\nshift 5\nexec \"$@\"\n",
+                cross_owner_poison.display(),
+                projected_poison.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+        let cross_owner_res = f.run();
+        assert_eq!(cross_owner_res.state, RequestState::Succeeded);
+        assert!(!cross_owner_poison.exists());
+        assert!(!projected_poison.exists());
+
+        // Anonymous dispatch (`owner: null`) must NEVER reuse sticky state even if
+        // `previousHandoff` matches the anonymous claim fallback.
+        fs::write(&manifest_file, serde_json::to_vec(&forged_disk).unwrap()).unwrap();
+        let anon_poison = froot.join("state/target/anon-poison");
+        fs::write(&anon_poison, "evil").unwrap();
+        f.dispatch["owner"] = Value::Null;
+        f.dispatch["previousHandoff"] = json!(AuthenticatedHandoff {
+            claim_id: forged_disk.lease.claim_id,
+            generation: forged_disk.lease.generation,
+            pod_uid: forged_disk.lease.pod_uid,
+            trust: "linux:true".to_string(),
+            owner: "claim".to_string(),
+            canonical_repo_id: "host/org/demo".to_string(),
+            worktree_id: "host/org/demo".to_string(),
+            branch_id: None,
+            affinity_digest: forged_disk.affinity_digest,
+            manifest_digest: forged_disk.manifest_digest,
+            handoff_digest: forged_digest,
+        });
+        fs::write(
+            &nix,
+            format!(
+                "#!/bin/sh\nset -eu\ntest ! -e '{}'\nshift 5\nexec \"$@\"\n",
+                anon_poison.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+        let anon_res = f.run();
+        assert_eq!(anon_res.state, RequestState::Succeeded);
+        assert!(!anon_poison.exists());
     }
 }

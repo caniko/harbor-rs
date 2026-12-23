@@ -134,8 +134,11 @@ pub enum RemoteDenial {
         path: String,
         reason: String,
     },
+    UnsupportedEnvironmentOverride {
+        key: String,
+        reason: String,
+    },
 }
-
 impl std::fmt::Display for RemoteDenial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -186,6 +189,12 @@ impl std::fmt::Display for RemoteDenial {
                 write!(
                     f,
                     "non-regular workspace metadata file `{path}` refused: {reason}"
+                )
+            }
+            Self::UnsupportedEnvironmentOverride { key, reason } => {
+                write!(
+                    f,
+                    "environment override `{key}` is refused for remote offload: {reason}"
                 )
             }
         }
@@ -417,10 +426,37 @@ pub fn evaluate_remote_eligibility(
     }
 
     for (k, v) in env_vars {
-        if k.starts_with("CARGO_TARGET_") && k.ends_with("_RUNNER") && !v.trim().is_empty() {
+        let is_encoded_flags = matches!(
+            k.as_str(),
+            "CARGO_ENCODED_RUSTFLAGS" | "CARGO_ENCODED_RUSTDOCFLAGS"
+        );
+        if (is_encoded_flags && v.is_empty()) || (!is_encoded_flags && v.trim().is_empty()) {
+            continue;
+        }
+        if k.starts_with("CARGO_TARGET_") && k.ends_with("_RUNNER") {
             return Err(RemoteDenial::CustomTargetRunner {
                 source: format!("env {k}"),
                 runner: v.clone(),
+            });
+        }
+        if is_encoded_flags
+            || matches!(
+                k.as_str(),
+                "RUSTFLAGS"
+                    | "CARGO_BUILD_RUSTFLAGS"
+                    | "RUSTDOCFLAGS"
+                    | "CARGO_BUILD_RUSTDOCFLAGS"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                    | "CARGO_BUILD_RUSTC"
+                    | "CARGO_BUILD_RUSTDOC"
+            )
+            || k.starts_with("CARGO_PROFILE_")
+            || k.starts_with("CARGO_UNSTABLE_")
+        {
+            return Err(RemoteDenial::UnsupportedEnvironmentOverride {
+                key: k.clone(),
+                reason: "environment-selected compilation settings are not forwarded to remote workers; run locally or configure them in workspace Cargo config".to_string(),
             });
         }
     }

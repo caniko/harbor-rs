@@ -1404,11 +1404,11 @@ fn consume_remote_execution_events(
 
         match stream_res {
             Ok(last_seq) => {
-                consecutive_transport_errors = 0;
                 if last_seq > after_seq {
                     after_seq = last_seq;
                     last_activity = Instant::now();
                     backoff_ms = 25;
+                    consecutive_transport_errors = 0;
                 }
                 if cancel_flag.load(Ordering::SeqCst) {
                     let _ = client.cancel(request_id, CANCEL_TIMEOUT);
@@ -1417,17 +1417,41 @@ fn consume_remote_execution_events(
                 if let Some(term) = terminal {
                     return Ok(term);
                 }
-                let snap = client
-                    .get_request(request_id, RECOVERY_TIMEOUT)
-                    .map_err(|e| anyhow::anyhow!("poll request after event page: {e}"))?;
-                if let Some(term) = extract_terminal_from_snapshot(
-                    request_id,
-                    snap,
-                    operation,
-                    expected_manifest_digest,
-                    expected_pod_uid,
-                )? {
-                    return Ok(term);
+                match client.get_request(request_id, RECOVERY_TIMEOUT) {
+                    Ok(snap) => {
+                        consecutive_transport_errors = 0;
+                        if let Some(term) = extract_terminal_from_snapshot(
+                            request_id,
+                            snap,
+                            operation,
+                            expected_manifest_digest,
+                            expected_pod_uid,
+                        )? {
+                            return Ok(term);
+                        }
+                    }
+                    Err(BrokerError::Cancelled) => {
+                        let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+                        bail!("offload request `{request_id}` cancelled by signal");
+                    }
+                    Err(BrokerError::Protocol(msg)) => {
+                        bail!("poll request after event page: {msg}");
+                    }
+                    Err(BrokerError::Denied { status, reason }) => {
+                        bail!("poll request after event page denied ({status}): {reason}");
+                    }
+                    Err(err) => {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+                            bail!("offload request `{request_id}` cancelled by signal");
+                        }
+                        consecutive_transport_errors += 1;
+                        if consecutive_transport_errors > 5 {
+                            bail!(
+                                "remote request `{request_id}` lost broker connectivity while polling status: {err}"
+                            );
+                        }
+                    }
                 }
             }
             Err(BrokerError::Cancelled) => {
@@ -1435,6 +1459,9 @@ fn consume_remote_execution_events(
                 bail!("offload request `{request_id}` cancelled by signal");
             }
             Err(BrokerError::Protocol(msg)) => bail!("{msg}"),
+            Err(BrokerError::Denied { status, reason }) => {
+                bail!("broker denied ({status}): {reason}");
+            }
             Err(err) => {
                 if cancel_flag.load(Ordering::SeqCst) {
                     let _ = client.cancel(request_id, CANCEL_TIMEOUT);
@@ -1447,17 +1474,28 @@ fn consume_remote_execution_events(
                 if consecutive_transport_errors > 5 {
                     bail!("remote request `{request_id}` lost broker connectivity: {err}");
                 }
-                if let Ok(snap) = client.get_request(request_id, RECOVERY_TIMEOUT) {
-                    consecutive_transport_errors = 0;
-                    if let Some(term) = extract_terminal_from_snapshot(
-                        request_id,
-                        snap,
-                        operation,
-                        expected_manifest_digest,
-                        expected_pod_uid,
-                    )? {
-                        return Ok(term);
+                match client.get_request(request_id, RECOVERY_TIMEOUT) {
+                    Ok(snap) => {
+                        consecutive_transport_errors = 0;
+                        if let Some(term) = extract_terminal_from_snapshot(
+                            request_id,
+                            snap,
+                            operation,
+                            expected_manifest_digest,
+                            expected_pod_uid,
+                        )? {
+                            return Ok(term);
+                        }
                     }
+                    Err(BrokerError::Cancelled) => {
+                        let _ = client.cancel(request_id, CANCEL_TIMEOUT);
+                        bail!("offload request `{request_id}` cancelled by signal");
+                    }
+                    Err(BrokerError::Protocol(msg)) => bail!("{msg}"),
+                    Err(BrokerError::Denied { status, reason }) => {
+                        bail!("broker denied ({status}): {reason}");
+                    }
+                    Err(_) => {}
                 }
             }
         }
