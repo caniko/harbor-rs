@@ -26,6 +26,7 @@ in
     doCheck = true;
     nativeBuildInputs = [pkgs.clang] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.mold];
     nativeCheckInputs = [
+      pkgs.cargo-nextest
       pkgs.curl
       pkgs.git
       pkgs.openssl
