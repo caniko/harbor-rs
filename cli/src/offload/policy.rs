@@ -316,6 +316,13 @@ pub fn evaluate_remote_eligibility(
                     .to_string(),
             });
         }
+        if arg == "--lockfile-path" || arg.starts_with("--lockfile-path=") {
+            return Err(RemoteDenial::ForbiddenFlag {
+                flag: "--lockfile-path".to_string(),
+                reason: "custom Cargo --lockfile-path overrides are refused for remote offload"
+                    .to_string(),
+            });
+        }
         if operation == OffloadOperation::CargoClippy
             && (arg == "--fix" || arg.starts_with("--fix="))
         {
@@ -455,6 +462,7 @@ pub fn evaluate_remote_eligibility(
                     | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
                     | "CARGO_BUILD_RUSTC"
                     | "CARGO_BUILD_RUSTDOC"
+                    | "CARGO_RESOLVER_LOCKFILE_PATH"
             )
             || k.starts_with("CARGO_PROFILE_")
             || k.starts_with("CARGO_UNSTABLE_")
@@ -1055,6 +1063,236 @@ fn resolve_default_run_bin(
         }
     }
     None
+}
+
+/// Resolve the workspace-relative POSIX path of the `Cargo.lock` file required by
+/// the remote worker's `cargo ... --locked` invocation for `working_dir` (or explicit
+/// `manifest_rel_path` inside `workspace_root`).
+///
+/// Follows Cargo's workspace discovery rules strictly within `workspace_root`:
+/// - If the target `Cargo.toml` declares `[workspace]`, its directory owns `Cargo.lock`.
+/// - If the target `Cargo.toml` declares `[package].workspace`, that target directory
+///   (validated inside `workspace_root`) owns `Cargo.lock`.
+/// - Otherwise, the nearest enclosing ancestor `Cargo.toml` with `[workspace]` inside
+///   `workspace_root` owns `Cargo.lock` unless `workspace.exclude` excludes the target
+///   package directory; if none encloses it, the target package directory itself owns
+///   `Cargo.lock`.
+pub fn resolve_required_cargo_lockfile(
+    workspace_root: &Path,
+    working_dir: &Path,
+    manifest_rel_path: Option<&str>,
+) -> std::result::Result<String, String> {
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("unable to canonicalize workspace root: {e}"))?;
+    let canonical_cwd = fs::canonicalize(working_dir)
+        .map_err(|e| format!("unable to canonicalize working directory: {e}"))?;
+    if !canonical_cwd.starts_with(&canonical_root) {
+        return Err("working directory escapes workspace root".to_string());
+    }
+
+    let target_manifest = if let Some(rel) = manifest_rel_path {
+        let candidate = canonical_root.join(rel);
+        let canon = fs::canonicalize(&candidate)
+            .map_err(|e| format!("unable to resolve manifest `{rel}`: {e}"))?;
+        if !canon.starts_with(&canonical_root) {
+            return Err(format!("manifest `{rel}` escapes workspace root"));
+        }
+        canon
+    } else {
+        let mut cur = Some(canonical_cwd.as_path());
+        let mut found = None;
+        while let Some(dir) = cur {
+            let candidate = dir.join("Cargo.toml");
+            if fs::symlink_metadata(&candidate).is_ok() {
+                let canon = fs::canonicalize(&candidate).map_err(|e| {
+                    format!(
+                        "unable to resolve Cargo.toml `{}`: {e}",
+                        candidate.display()
+                    )
+                })?;
+                if !canon.starts_with(&canonical_root) {
+                    return Err("discovered Cargo.toml escapes workspace root".to_string());
+                }
+                found = Some(canon);
+                break;
+            }
+            if dir == canonical_root {
+                break;
+            }
+            cur = dir.parent();
+        }
+        found.ok_or_else(|| {
+            "unable to locate Cargo.toml within workspace root for locked remote Cargo build"
+                .to_string()
+        })?
+    };
+
+    let target_text = read_regular_file_bounded(&target_manifest, MAX_POLICY_FILE_BYTES)
+        .map_err(|e| format!("unable to safely read Cargo.toml: {e}"))?;
+    let target_doc = target_text
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("invalid Cargo.toml syntax: {e}"))?;
+    let target_dir = target_manifest
+        .parent()
+        .ok_or_else(|| "Cargo.toml missing parent directory".to_string())?;
+
+    let cargo_workspace_dir = if target_doc
+        .get("workspace")
+        .and_then(Item::as_table_like)
+        .is_some()
+    {
+        target_dir.to_path_buf()
+    } else if let Some(ws_raw) = target_doc
+        .get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|pkg| pkg.get("workspace"))
+        .and_then(Item::as_str)
+    {
+        let ws_candidate = if Path::new(ws_raw).is_absolute() {
+            PathBuf::from(ws_raw)
+        } else {
+            target_dir.join(ws_raw)
+        };
+        let ws_canon = fs::canonicalize(&ws_candidate)
+            .map_err(|e| format!("unable to resolve package.workspace `{ws_raw}`: {e}"))?;
+        if !ws_canon.starts_with(&canonical_root) {
+            return Err(format!(
+                "package.workspace `{ws_raw}` points outside snapshot root"
+            ));
+        }
+        let ws_manifest = ws_canon.join("Cargo.toml");
+        read_regular_file_bounded(&ws_manifest, MAX_POLICY_FILE_BYTES).map_err(|e| {
+            format!("package.workspace `{ws_raw}` missing readable Cargo.toml: {e}")
+        })?;
+        ws_canon
+    } else {
+        let mut resolved = target_dir.to_path_buf();
+        let mut anc = target_dir.parent();
+        while let Some(dir) = anc {
+            if !dir.starts_with(&canonical_root) {
+                break;
+            }
+            let anc_manifest = dir.join("Cargo.toml");
+            if fs::symlink_metadata(&anc_manifest).is_ok() {
+                let anc_canon = fs::canonicalize(&anc_manifest).map_err(|e| {
+                    format!(
+                        "unable to resolve ancestor Cargo.toml `{}`: {e}",
+                        anc_manifest.display()
+                    )
+                })?;
+                if !anc_canon.starts_with(&canonical_root) {
+                    return Err("ancestor Cargo.toml escapes workspace root".to_string());
+                }
+                let anc_text = read_regular_file_bounded(&anc_canon, MAX_POLICY_FILE_BYTES)
+                    .map_err(|e| format!("unable to safely read ancestor Cargo.toml: {e}"))?;
+                let anc_doc = anc_text
+                    .parse::<DocumentMut>()
+                    .map_err(|e| format!("invalid ancestor Cargo.toml syntax: {e}"))?;
+                if let Some(ws_tbl) = anc_doc.get("workspace").and_then(Item::as_table_like) {
+                    let rel_target = posix_rel_path(dir, target_dir)?;
+                    let is_excluded =
+                        ws_tbl
+                            .get("exclude")
+                            .and_then(Item::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter()
+                                    .filter_map(toml_edit::Value::as_str)
+                                    .any(|pat| workspace_exclude_matches(pat, &rel_target))
+                            });
+                    if !is_excluded {
+                        resolved = dir.to_path_buf();
+                    }
+                    break;
+                }
+            }
+            if dir == canonical_root {
+                break;
+            }
+            anc = dir.parent();
+        }
+        resolved
+    };
+
+    let rel_dir = posix_rel_path(&canonical_root, &cargo_workspace_dir)?;
+    Ok(if rel_dir.is_empty() {
+        "Cargo.lock".to_string()
+    } else {
+        format!("{rel_dir}/Cargo.lock")
+    })
+}
+
+fn posix_rel_path(root: &Path, path: &Path) -> std::result::Result<String, String> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| format!("path `{}` escapes `{}`", path.display(), root.display()))?;
+    Ok(rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+fn workspace_exclude_matches(pattern: &str, rel_target: &str) -> bool {
+    let mut pat = pattern.trim();
+    while let Some(stripped) = pat.strip_prefix("./") {
+        pat = stripped;
+    }
+    pat = pat.trim_end_matches('/');
+    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let target_segs: Vec<&str> = rel_target.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() || target_segs.is_empty() {
+        return false;
+    }
+    (1..=target_segs.len())
+        .any(|prefix_len| glob_segments_match(&pat_segs, &target_segs[..prefix_len]))
+}
+
+fn glob_segments_match(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        return glob_segments_match(&pat[1..], path)
+            || (!path.is_empty() && glob_segments_match(pat, &path[1..]));
+    }
+    if path.is_empty() {
+        return false;
+    }
+    glob_part_match(pat[0], path[0]) && glob_segments_match(&pat[1..], &path[1..])
+}
+
+fn glob_part_match(pat: &str, text: &str) -> bool {
+    let pat_chars: Vec<char> = pat.chars().collect();
+    let text_chars: Vec<char> = text.chars().collect();
+    let mut pat_idx = 0usize;
+    let mut text_idx = 0usize;
+    let mut star_pat: Option<usize> = None;
+    let mut backtrack_text = 0usize;
+    while text_idx < text_chars.len() {
+        if pat_idx < pat_chars.len()
+            && (pat_chars[pat_idx] == '?' || pat_chars[pat_idx] == text_chars[text_idx])
+        {
+            pat_idx += 1;
+            text_idx += 1;
+        } else if pat_idx < pat_chars.len() && pat_chars[pat_idx] == '*' {
+            star_pat = Some(pat_idx);
+            pat_idx += 1;
+            backtrack_text = text_idx;
+        } else if let Some(saved_pat) = star_pat {
+            pat_idx = saved_pat + 1;
+            backtrack_text += 1;
+            text_idx = backtrack_text;
+        } else {
+            return false;
+        }
+    }
+    while pat_idx < pat_chars.len() && pat_chars[pat_idx] == '*' {
+        pat_idx += 1;
+    }
+    pat_idx == pat_chars.len()
 }
 
 /// Reconstruct Cargo's runtime `[env]` configuration and `CARGO*` package

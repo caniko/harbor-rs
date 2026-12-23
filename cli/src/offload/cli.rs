@@ -42,7 +42,8 @@ use crate::offload::nextest::{
 use crate::offload::policy::{
     EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
     evaluate_remote_eligibility, infer_repo_id, nextest_is_compile_only,
-    resolve_cargo_run_env_with_parent, resolve_offload_mode, select_capable_pool,
+    resolve_cargo_run_env_with_parent, resolve_offload_mode, resolve_required_cargo_lockfile,
+    select_capable_pool,
 };
 use crate::offload::snapshot::{
     DEFAULT_ZSTD_LEVEL, find_git_workspace_root, pack_missing_blobs_zstd, report_omitted_untracked,
@@ -573,15 +574,48 @@ fn run_cargo_offload(
             });
         }
     };
-    // 3b. Verify root `flake.nix` and `flake.lock` exist locally BEFORE contacting the broker so
-    //     ordinary non-flake Cargo checkouts fall back locally in Auto mode cleanly.
-    for required in ["flake.nix", "flake.lock"] {
+    // 3b. Verify root `flake.nix`, `flake.lock`, and the resolved Cargo workspace
+    //     `Cargo.lock` exist locally as regular files BEFORE contacting the broker so
+    //     ordinary non-flake or unlocked Cargo checkouts fall back locally in Auto mode cleanly.
+    let cargo_lock_rel = match resolve_required_cargo_lockfile(
+        &workspace_root,
+        &ctx.cwd,
+        authorized.manifest_rel_path.as_deref(),
+    ) {
+        Ok(rel) => rel,
+        Err(reason) => {
+            if mode == EffectiveOffloadMode::Remote {
+                bail!("remote offload refused: {reason}");
+            }
+            eprintln!("harbor-rs offload: running locally ({reason})");
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &LocalDispatchMode::Standard,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                fallback_reason: Some(reason),
+                installed_artifacts: Vec::new(),
+            });
+        }
+    };
+    for required in ["flake.nix", "flake.lock", cargo_lock_rel.as_str()] {
         let candidate = workspace_root.join(required);
         let ok = std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_file());
         if !ok {
-            let reason = format!(
-                "locked remote dev shell requires root `{required}` as a regular tracked file"
-            );
+            let reason = if required == cargo_lock_rel {
+                format!("locked remote Cargo build requires `{required}` as a regular tracked file")
+            } else {
+                format!(
+                    "locked remote dev shell requires root `{required}` as a regular tracked file"
+                )
+            };
             if mode == EffectiveOffloadMode::Remote {
                 bail!("remote offload refused: {reason}");
             }
@@ -820,18 +854,25 @@ fn run_cargo_offload(
         }
     };
     let _ = report_omitted_untracked(&snapshot, io::stderr());
-    // Verify both locked-shell prerequisites are actually included in the approved snapshot
-    // BEFORE uploading or starting remote execution (catches untracked/omitted flake files).
-    for required in ["flake.nix", "flake.lock"] {
+    // Verify locked-shell (`flake.nix`, `flake.lock`) and locked-Cargo (`Cargo.lock`)
+    // prerequisites are actually included in the approved snapshot BEFORE uploading or
+    // starting remote execution (catches gitignored library lockfiles and omitted untracked files).
+    for required in ["flake.nix", "flake.lock", cargo_lock_rel.as_str()] {
         let staged_regular = snapshot
             .entries
             .iter()
             .any(|e| e.path == required && e.sha256.is_some());
         if !staged_regular {
             client.spawn_async_cancel(request_id);
-            let reason = format!(
-                "locked remote dev shell requires tracked or included root `{required}` in snapshot"
-            );
+            let reason = if required == cargo_lock_rel {
+                format!(
+                    "locked remote Cargo build requires tracked or included `{required}` in snapshot"
+                )
+            } else {
+                format!(
+                    "locked remote dev shell requires tracked or included root `{required}` in snapshot"
+                )
+            };
             if mode == EffectiveOffloadMode::Remote {
                 bail!("remote offload refused: {reason}");
             }

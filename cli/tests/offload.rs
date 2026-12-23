@@ -177,6 +177,11 @@ fn init_cargo_git_repo(dir: &Path) {
     fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
     fs::write(dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
     fs::write(dir.join("flake.lock"), "{}\n").unwrap();
+    fs::write(
+        dir.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
     git_hermetic(dir, &["add", "."]);
     git_hermetic(dir, &["commit", "-q", "-m", "init"]);
 }
@@ -5996,6 +6001,11 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             )
             .unwrap();
             fs::write(repo_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            fs::write(
+                repo_dir.path().join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
             git_hermetic(repo_dir.path(), &["add", "."]);
             git_hermetic(repo_dir.path(), &["commit", "-q", "-m", "no flake"]);
 
@@ -9158,6 +9168,345 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
         assert!(matches!(
             evaluate_remote_eligibility(&repo, &repo, "check", &[], &harbor_env, &base_proj),
             Err(RemoteDenial::CargoConfigConflict { ref key, .. }) if key == "build.rustflags"
+        ));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Wave 11 Cargo.lock pre-start prerequisite, gitignored library repo, and workspace layout regression test."
+    )]
+    fn review_wave11_cargo_lockfile_prerequisites_and_workspace_resolution() {
+        use harbor_rs::offload::artifacts::HostRuntimeSpec;
+        use harbor_rs::offload::cargo_config::{
+            HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs,
+        };
+        use harbor_rs::offload::cli::{
+            CargoOffloadArgs, OffloadArgs, OffloadCommand, RuntimeContext, run_with_context,
+        };
+        use harbor_rs::offload::descriptor::TrustPolicy;
+        use harbor_rs::offload::nextest::HostAffinityPolicy;
+        use harbor_rs::offload::policy::{
+            RemoteDenial, evaluate_remote_eligibility, resolve_required_cargo_lockfile,
+        };
+        use std::os::unix::fs::symlink;
+
+        // 1. Missing `Cargo.lock` in an otherwise eligible flake-backed checkout must fall back
+        //    locally in Auto mode BEFORE contacting the broker and fail explicitly in Remote mode.
+        let repo_dir = tempdir().unwrap();
+        git_hermetic(repo_dir.path(), &["init", "-q"]);
+        fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+        fs::write(
+            repo_dir.path().join("Cargo.toml"),
+            "[package]\nname = \"libdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.path().join("src/lib.rs"),
+            "pub fn ok() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(repo_dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(repo_dir.path().join("flake.lock"), "{}\n").unwrap();
+        git_hermetic(repo_dir.path(), &["add", "."]);
+        git_hermetic(
+            repo_dir.path(),
+            &["commit", "-q", "-m", "flake without lockfile"],
+        );
+
+        let stub_dir = tempdir().unwrap();
+        let marker = stub_dir.path().join("local-build.log");
+        let fake_cargo = write_stub_cargo(stub_dir.path(), Some(&marker));
+        let (rt, _canix, sock) = prepare_runtime_dir();
+        let desc_dir = tempdir().unwrap();
+        let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let uid = current_effective_uid();
+        let args = OffloadArgs {
+            local_only: false,
+            fetch_artifacts: false,
+            include_untracked: Vec::new(),
+            require_feature: Vec::new(),
+            command: OffloadCommand::Cargo(CargoOffloadArgs {
+                subcommand: "build".to_string(),
+                args: Vec::new(),
+            }),
+        };
+        let (_, verifier) = test_ed25519_signer("gw-lockfile");
+        let auto_ctx = RuntimeContext {
+            descriptor_path: desc_path,
+            runtime_dir: Some(rt.path().to_path_buf()),
+            policy: TrustPolicy::for_uid(uid),
+            cargo_bin: fake_cargo.clone(),
+            cwd: repo_dir.path().to_path_buf(),
+            env_vars: BTreeMap::new(),
+            artifact_cache_root: None,
+            host_runtime: HostRuntimeSpec::detect_production(),
+            capacity: WorkerCapacity::default(),
+            toolchain_caps: HarborToolchainCapabilities::default(),
+            affinity_policy: HostAffinityPolicy::embedded_v1(),
+            prelisted_nextest_json: None,
+            event_idle_timeout: Duration::from_secs(5),
+        };
+        let out = run_with_context(
+            &args,
+            &auto_ctx,
+            &verifier,
+            &AllowAllNixVerifier,
+            &StaticFixtureProbe::default(),
+            Instant::now(),
+        )
+        .expect("auto mode must run locally when Cargo.lock is absent");
+        assert!(!out.executed_remotely);
+        assert_eq!(out.exit_code, 0);
+        assert!(
+            out.fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Cargo.lock")),
+            "expected Cargo.lock fallback reason, got {:?}",
+            out.fallback_reason
+        );
+        assert!(marker.is_file());
+
+        let remote_ctx = RuntimeContext {
+            env_vars: BTreeMap::from([("HARBOR_OFFLOAD".to_string(), "remote".to_string())]),
+            ..auto_ctx
+        };
+        let remote_err = run_with_context(
+            &args,
+            &remote_ctx,
+            &verifier,
+            &AllowAllNixVerifier,
+            &StaticFixtureProbe::default(),
+            Instant::now(),
+        )
+        .expect_err("remote mode must refuse absent Cargo.lock before reservation");
+        assert!(
+            format!("{remote_err:#}").contains("Cargo.lock"),
+            "expected Cargo.lock denial, got {remote_err:#}"
+        );
+
+        // Symlinked `Cargo.lock` is also refused before contacting the broker.
+        let ext_lock = stub_dir.path().join("external.lock");
+        fs::write(&ext_lock, "version = 4\n").unwrap();
+        symlink(&ext_lock, repo_dir.path().join("Cargo.lock")).unwrap();
+        let _ = fs::remove_file(&marker);
+        let sym_err = run_with_context(
+            &args,
+            &remote_ctx,
+            &verifier,
+            &AllowAllNixVerifier,
+            &StaticFixtureProbe::default(),
+            Instant::now(),
+        )
+        .expect_err("remote mode must refuse non-regular symlinked Cargo.lock");
+        assert!(format!("{sym_err:#}").contains("Cargo.lock"));
+        fs::remove_file(repo_dir.path().join("Cargo.lock")).unwrap();
+
+        // 2. Library repository with `.gitignore` ignoring locally generated `Cargo.lock`:
+        //    `Cargo.lock` exists on disk, so snapshot scan omits it; client MUST cancel
+        //    reservation BEFORE `/start` and run locally in Auto mode (or refuse in Remote mode).
+        fs::write(repo_dir.path().join(".gitignore"), "Cargo.lock\n").unwrap();
+        git_hermetic(repo_dir.path(), &["add", ".gitignore"]);
+        git_hermetic(repo_dir.path(), &["commit", "-q", "-m", "ignore lockfile"]);
+        fs::write(
+            repo_dir.path().join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"libdemo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        for mode_str in ["auto", "remote"] {
+            let _ = fs::remove_file(&marker);
+            let (rt2, _canix2, sock2) = prepare_runtime_dir();
+            let desc_dir2 = tempdir().unwrap();
+            let desc_path2 =
+                write_descriptor_file(desc_dir2.path(), "canix/offload.sock", None, 180);
+            let listener2 = UnixListener::bind(&sock2).unwrap();
+            fs::set_permissions(&sock2, fs::Permissions::from_mode(0o600)).unwrap();
+            let saw_start = Arc::new(AtomicUsize::new(0));
+            let saw_start_srv = Arc::clone(&saw_start);
+            let srv = thread::spawn(move || {
+                for conn in listener2.incoming().take(2) {
+                    let mut stream = conn.unwrap();
+                    let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                    else {
+                        continue;
+                    };
+                    if method == "POST" && path == "/v1/reservations" {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let req_id = v["requestId"].as_str().unwrap().to_string();
+                        let resp = serde_json::json!({
+                            "requestId": req_id, "claimId": "c-lock", "generation": 1,
+                            "poolId": "p1", "grantedFeatures": [], "sandboxed": false,
+                            "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                            "state": "reserved", "builderTunnel": null, "reason": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            201,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if path.ends_with("/start") {
+                        saw_start_srv.fetch_add(1, Ordering::SeqCst);
+                        write_mock_http_response(&mut stream, 500, "application/json", b"{}");
+                        break;
+                    } else {
+                        write_mock_http_response(&mut stream, 200, "application/json", b"{}");
+                        break;
+                    }
+                }
+            });
+            let ctx2 = RuntimeContext {
+                descriptor_path: desc_path2,
+                runtime_dir: Some(rt2.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo.clone(),
+                cwd: repo_dir.path().to_path_buf(),
+                env_vars: BTreeMap::from([("HARBOR_OFFLOAD".to_string(), mode_str.to_string())]),
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(5),
+            };
+            let res = run_with_context(
+                &args,
+                &ctx2,
+                &verifier,
+                &AllowAllNixVerifier,
+                &StaticFixtureProbe::default(),
+                Instant::now(),
+            );
+            srv.join().unwrap();
+            assert_eq!(
+                saw_start.load(Ordering::SeqCst),
+                0,
+                "gitignored Cargo.lock must never reach /start in {mode_str} mode"
+            );
+            if mode_str == "auto" {
+                let out2 = res.expect("auto mode must fall back locally for gitignored Cargo.lock");
+                assert!(!out2.executed_remotely);
+                assert_eq!(out2.exit_code, 0);
+                assert!(
+                    out2.fallback_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("Cargo.lock")),
+                    "expected Cargo.lock fallback reason, got {:?}",
+                    out2.fallback_reason
+                );
+                assert!(marker.is_file());
+            } else {
+                let err2 = res.expect_err("remote mode must refuse gitignored Cargo.lock");
+                assert!(format!("{err2:#}").contains("Cargo.lock"));
+            }
+        }
+
+        // 3. Multi-layout `resolve_required_cargo_lockfile` checks: subdirectory workspace,
+        //    workspace member, excluded sub-crate, explicit `package.workspace`, nested workspace.
+        let ws = tempdir().unwrap();
+        // 3a. Subdirectory workspace (`cli/Cargo.toml` with `[workspace]`, no root `Cargo.toml`).
+        fs::create_dir_all(ws.path().join("cli/crates/app/src")).unwrap();
+        fs::write(
+            ws.path().join("cli/Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"tools/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("cli/crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_required_cargo_lockfile(ws.path(), &ws.path().join("cli/crates/app"), None)
+                .unwrap(),
+            "cli/Cargo.lock"
+        );
+        assert_eq!(
+            resolve_required_cargo_lockfile(ws.path(), ws.path(), Some("cli/Cargo.toml")).unwrap(),
+            "cli/Cargo.lock"
+        );
+        // 3b. Excluded sub-crate owns its own `Cargo.lock`.
+        fs::create_dir_all(ws.path().join("cli/tools/helper")).unwrap();
+        fs::write(
+            ws.path().join("cli/tools/helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_required_cargo_lockfile(ws.path(), &ws.path().join("cli/tools/helper"), None)
+                .unwrap(),
+            "cli/tools/helper/Cargo.lock"
+        );
+        // 3c. Explicit `package.workspace = "../.."` points back to `cli/Cargo.lock`.
+        fs::create_dir_all(ws.path().join("cli/tools/linked")).unwrap();
+        fs::write(
+            ws.path().join("cli/tools/linked/Cargo.toml"),
+            "[package]\nname = \"linked\"\nversion = \"0.1.0\"\nedition = \"2021\"\nworkspace = \"../..\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_required_cargo_lockfile(ws.path(), &ws.path().join("cli/tools/linked"), None)
+                .unwrap(),
+            "cli/Cargo.lock"
+        );
+        // 3d. Nested standalone `[workspace]` inside `cli` owns its own `Cargo.lock`.
+        fs::create_dir_all(ws.path().join("cli/standalone/pkg")).unwrap();
+        fs::write(
+            ws.path().join("cli/standalone/Cargo.toml"),
+            "[workspace]\nmembers = [\"pkg\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("cli/standalone/pkg/Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_required_cargo_lockfile(
+                ws.path(),
+                &ws.path().join("cli/standalone/pkg"),
+                None,
+            )
+            .unwrap(),
+            "cli/standalone/Cargo.lock"
+        );
+
+        // 4. Custom `--lockfile-path` flag and `CARGO_RESOLVER_LOCKFILE_PATH` env are refused.
+        let proj = project_cargo_configs(
+            repo_dir.path(),
+            repo_dir.path(),
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(
+                repo_dir.path(),
+                repo_dir.path(),
+                "build",
+                &["--lockfile-path".to_string(), "alt.lock".to_string()],
+                &BTreeMap::new(),
+                &proj,
+            ),
+            Err(RemoteDenial::ForbiddenFlag { ref flag, .. }) if flag == "--lockfile-path"
+        ));
+        assert!(matches!(
+            evaluate_remote_eligibility(
+                repo_dir.path(),
+                repo_dir.path(),
+                "build",
+                &[],
+                &BTreeMap::from([(
+                    "CARGO_RESOLVER_LOCKFILE_PATH".to_string(),
+                    "/tmp/alt.lock".to_string(),
+                )]),
+                &proj,
+            ),
+            Err(RemoteDenial::UnsupportedEnvironmentOverride { ref key, .. })
+                if key == "CARGO_RESOLVER_LOCKFILE_PATH"
         ));
     }
 }
