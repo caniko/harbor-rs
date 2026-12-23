@@ -2002,6 +2002,46 @@ mod pod {
         Ok(resolved)
     }
 
+    /// Recreate validated missing working directories (e.g. an empty repository subdirectory
+    /// omitted from the source snapshot) without ever following or deleting snapshot entries.
+    fn ensure_working_directory_nofollow(root: &Path, rel: &str) -> Result<PathBuf> {
+        let mut cwd = root.to_path_buf();
+        if rel != "." {
+            for segment in rel.split('/') {
+                ensure!(
+                    !matches!(segment, "" | "." | ".."),
+                    "invalid working directory component"
+                );
+                cwd.push(segment);
+                match fs::symlink_metadata(&cwd) {
+                    Ok(meta) => ensure!(
+                        meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+                        "working directory component `{}` is not a real directory",
+                        cwd.display()
+                    ),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&cwd).with_context(|| {
+                            format!("create working directory `{}`", cwd.display())
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("stat working directory `{}`", cwd.display())
+                        });
+                    }
+                }
+            }
+        }
+        let canonical = cwd
+            .canonicalize()
+            .with_context(|| format!("canonicalize working directory `{}`", cwd.display()))?;
+        ensure!(
+            canonical == cwd && canonical.starts_with(root) && canonical.is_dir(),
+            "working directory escapes workspace"
+        );
+        Ok(canonical)
+    }
+
     fn prepare(paths: &WorkerPaths, job: &Dispatch, stamp: u128) -> Result<Shell> {
         let root = &paths.workspace_dir;
         let projection = job.cargo_projection.as_ref();
@@ -2010,11 +2050,7 @@ mod pod {
             rel == "." || forbidden_path_reason(rel, false).is_none(),
             "invalid working directory"
         );
-        let cwd = root.join(rel).canonicalize()?;
-        ensure!(
-            cwd.starts_with(root) && cwd.is_dir(),
-            "working directory escapes workspace"
-        );
+        let cwd = ensure_working_directory_nofollow(root, rel)?;
         let report = verified_projection(root, &cwd, job)?;
         let wire_argv = resolve_wire_manifest_paths(root, &job.argv)?;
         let subcommand = job.operation.as_str().trim_start_matches("cargo-");

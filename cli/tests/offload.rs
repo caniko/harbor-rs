@@ -9752,4 +9752,70 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
         assert_eq!(auth_glob.requested_bin.as_deref(), Some("keep_one"));
         assert_eq!(auth_glob.remote_argv, vec!["--bin", "keep_one"]);
     }
+
+    #[test]
+    fn review_wave13_worker_recreates_validated_empty_working_directory_absent_from_snapshot() {
+        let mut f = Fixture::new();
+        let root = f.dir.path();
+        // Mirror Cargo from an empty subdirectory: the client transmits workingDirRel
+        // `crates/empty-app`, but the source snapshot contains only files/symlinks.
+        fs::write(
+            root.join("nix"),
+            r#"#!/bin/sh
+set -eu
+test "$1" = develop
+test "$2" = --no-update-lock-file
+test "$3" = --no-write-lock-file
+case "$4" in
+  path:*) ;;
+  *) exit 1 ;;
+esac
+test "$5" = --command
+test -z "${CARGO_REGISTRY_TOKEN-}${RUSTFLAGS-}${SCCACHE_DIR-}"
+test "$CARGO_BUILD_JOBS" = 1
+shift 5
+exec "$@"
+"#,
+        )
+        .unwrap();
+        let src = root.join("src");
+        let empty_subdir = src.join("crates/empty-app");
+        fs::create_dir_all(&empty_subdir).unwrap();
+        let report = project_cargo_configs(
+            &src,
+            &empty_subdir,
+            &WorkerCapacity {
+                explicit_cli_jobs: Some(1),
+                ..WorkerCapacity::default()
+            },
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        assert_eq!(report.working_dir_rel, "crates/empty-app");
+        f.dispatch["cargoProjection"] = report.to_wire_value_checked(None).unwrap();
+
+        let terminal = f.run();
+        assert_eq!(terminal.exit_code, 0);
+        assert!(
+            root.join("workspace/demo/crates/empty-app").is_dir(),
+            "worker must recreate a validated empty working directory absent from the snapshot"
+        );
+
+        // A working-directory component occupied by a tracked snapshot file must fail
+        // closed without deleting that source file.
+        let mut bad = Fixture::new();
+        let bad_root = bad.dir.path();
+        bad.dispatch["cargoProjection"]["workingDirRel"] = json!("Cargo.toml");
+        let out = bad.command().output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not a real directory"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            bad_root.join("workspace/demo/Cargo.toml").is_file(),
+            "worker must never delete a snapshot entry to satisfy workingDirRel"
+        );
+    }
 }

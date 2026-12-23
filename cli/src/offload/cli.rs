@@ -1604,6 +1604,26 @@ fn execute_local_nextest_partition(
     orig_nextest_args: &[String],
     cwd: &Path,
 ) -> Result<(BTreeSet<TestId>, i32)> {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    execute_local_nextest_partition_with(
+        plan,
+        cargo_bin,
+        orig_nextest_args,
+        cwd,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+fn execute_local_nextest_partition_with(
+    plan: &TestPartitionPlan,
+    cargo_bin: &Path,
+    orig_nextest_args: &[String],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(BTreeSet<TestId>, i32)> {
     if plan.local_tests.is_empty() {
         return Ok((BTreeSet::new(), 0));
     }
@@ -1662,7 +1682,9 @@ fn execute_local_nextest_partition(
         })?;
 
     let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let _ = io::stderr().write_all(&out.stderr);
+    let _ = stderr.write_all(&out.stderr);
+    let _ = stdout.write_all(&out.stdout);
+    let _ = stdout.flush();
     let observed =
         parse_nextest_libtest_json_executed_with_inventory(&stdout_str, &plan.listed_cases);
     Ok((observed, out.status.code().unwrap_or(1)))
@@ -1681,4 +1703,85 @@ fn install_cancel_signal_handlers(flag: &Arc<AtomicBool>) -> Vec<signal_hook::Si
 
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::offload::nextest::ListedNextestCase;
+
+    #[test]
+    fn local_nextest_partition_relays_stdout_and_stderr_while_parsing_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cargo = dir.path().join("fake-cargo");
+        let args_log = dir.path().join("args.log");
+        let stdout_suite = r#"{"type":"suite","event":"started","test_count":1}"#;
+        let stdout_test = r#"{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}"#;
+        let stderr_line = "local nextest diagnostics";
+        fs::write(
+            &cargo,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" > '{}'\nprintf '%s\\n' '{stdout_suite}' '{stdout_test}'\nprintf '%s\\n' '{stderr_line}' >&2\n",
+                args_log.display()
+            ),
+        )
+        .expect("write fake cargo");
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod fake cargo");
+
+        let target = TestId {
+            binary_id: "queryfabric::unit".to_string(),
+            test_name: "dbus_session".to_string(),
+        };
+        let local_tests = BTreeSet::from([target.clone()]);
+        let listed = vec![ListedNextestCase {
+            id: target.clone(),
+            package_name: "queryfabric".to_string(),
+            binary_name: "unit".to_string(),
+            ignored: false,
+            filter_matches: true,
+        }];
+        let plan = TestPartitionPlan {
+            policy_version: 1,
+            repo_id: "caniko/queryfabric".to_string(),
+            requested_inventory: local_tests.clone(),
+            remote_tests: BTreeSet::new(),
+            local_tests,
+            blocked_tests: Vec::new(),
+            classifications: BTreeMap::new(),
+            listed_cases: listed,
+        };
+
+        let orig_args = vec!["run".to_string(), "--message-format=human".to_string()];
+        let mut relayed_stdout = Vec::new();
+        let mut relayed_stderr = Vec::new();
+        let (executed, exit_code) = execute_local_nextest_partition_with(
+            &plan,
+            &cargo,
+            &orig_args,
+            dir.path(),
+            &mut relayed_stdout,
+            &mut relayed_stderr,
+        )
+        .expect("local nextest partition must execute");
+
+        assert_eq!(exit_code, 0);
+        assert!(executed.contains(&target));
+        assert_eq!(
+            String::from_utf8(relayed_stdout).expect("utf8 stdout"),
+            format!("{stdout_suite}\n{stdout_test}\n"),
+            "captured local partition stdout must be relayed unchanged for callers"
+        );
+        assert_eq!(
+            String::from_utf8(relayed_stderr).expect("utf8 stderr"),
+            format!("{stderr_line}\n")
+        );
+        let passed_args = fs::read_to_string(args_log).expect("read args log");
+        assert!(passed_args.contains("--no-tests=fail"));
+        assert!(passed_args.contains("--message-format libtest-json-plus"));
+        assert!(passed_args.contains("binary_id(=queryfabric::unit)"));
+        assert!(passed_args.contains("test(=dbus_session)"));
+    }
 }
