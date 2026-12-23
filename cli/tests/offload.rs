@@ -8722,4 +8722,439 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
         assert_eq!(anon_res.state, RequestState::Succeeded);
         assert!(!anon_poison.exists());
     }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Wave 10 external Cargo config discovery, Harbor CARGO_HOME verification, and auto/remote routing regression test."
+    )]
+    fn review_wave10_external_cargo_config_keeps_invocation_local() {
+        use harbor_rs::offload::artifacts::{HostRuntimeSpec, NixStoreRequisiteVerifier};
+        use harbor_rs::offload::cargo_config::{
+            HarborToolchainCapabilities, WorkerCapacity, default_native_linux_triple,
+            project_cargo_configs, project_cargo_configs_with_env,
+        };
+        use harbor_rs::offload::cli::{
+            CargoOffloadArgs, OffloadArgs, OffloadCommand, RuntimeContext, run_with_context,
+        };
+        use harbor_rs::offload::descriptor::TrustPolicy;
+        use harbor_rs::offload::nextest::HostAffinityPolicy;
+        use harbor_rs::offload::policy::{RemoteDenial, evaluate_remote_eligibility};
+        use harbor_rs::offload::wire::sha256_hex;
+        use std::os::unix::fs::symlink;
+
+        struct AcceptNixStore;
+        impl NixStoreRequisiteVerifier for AcceptNixStore {
+            fn verify_store_path(&self, _store_root: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn verify_interpreter_file(&self, _interp_path: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let outer = tempdir().unwrap();
+        let parent = outer.path().join("parent");
+        let repo = parent.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_cargo_git_repo(&repo);
+        git_hermetic(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/caniko/queryfabric.git",
+            ],
+        );
+
+        let base_proj = project_cargo_configs(
+            &repo,
+            &repo,
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        assert!(base_proj.eligible_for_remote);
+        assert!(base_proj.files.is_empty());
+
+        // 1. `$CARGO_HOME/config.toml` setting `[build] rustflags` must make projection &
+        //    eligibility fail closed (never leaking external config into `projectedFiles`).
+        let ch = outer.path().join("cargo-home-global");
+        fs::create_dir_all(&ch).unwrap();
+        fs::write(
+            ch.join("config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"offload_review_global\"]\n",
+        )
+        .unwrap();
+        let mut ch_env = BTreeMap::new();
+        ch_env.insert("CARGO_HOME".to_string(), ch.display().to_string());
+        let ch_proj = project_cargo_configs_with_env(
+            &repo,
+            &repo,
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+            &ch_env,
+        )
+        .unwrap();
+        assert!(!ch_proj.eligible_for_remote);
+        assert!(ch_proj.files.is_empty());
+        assert!(
+            ch_proj.conflicts.iter().any(|c| c.key == "build.rustflags"),
+            "expected build.rustflags conflict, got {:?}",
+            ch_proj.conflicts
+        );
+        // Even if caller passes a snapshot-only projection built without env_vars,
+        // `evaluate_remote_eligibility` still catches external `$CARGO_HOME/config.toml`.
+        let err = evaluate_remote_eligibility(&repo, &repo, "check", &[], &ch_env, &base_proj)
+            .expect_err("CARGO_HOME [build] rustflags must deny remote eligibility");
+        assert!(
+            matches!(err, RemoteDenial::CargoConfigConflict { ref key, .. } if key == "build.rustflags"),
+            "expected CargoConfigConflict(build.rustflags), got {err:?}"
+        );
+
+        // End-to-end `run_with_context`: auto mode stays local and remote mode refuses
+        // BEFORE contacting any broker/reservation endpoint.
+        let (rt, _canix_dir, _sock_path) = prepare_runtime_dir();
+        let uid = current_effective_uid();
+        let desc_dir = tempdir().unwrap();
+        let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+        let fake_cargo = outer.path().join("fake-cargo");
+        let log_file = outer.path().join("cargo.log");
+        fs::write(
+            &fake_cargo,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf 'local' > '{}'\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, verifier) = test_ed25519_signer("gw-ext-cfg");
+        let probe = StaticFixtureProbe {
+            available: BTreeSet::new(),
+        };
+        let args = OffloadArgs {
+            local_only: false,
+            require_feature: Vec::new(),
+            include_untracked: Vec::new(),
+            fetch_artifacts: false,
+            command: OffloadCommand::Cargo(CargoOffloadArgs {
+                subcommand: "check".to_string(),
+                args: Vec::new(),
+            }),
+        };
+        let mut auto_env = ch_env.clone();
+        auto_env.insert("HARBOR_OFFLOAD".to_string(), "auto".to_string());
+        let auto_ctx = RuntimeContext {
+            descriptor_path: desc_path,
+            runtime_dir: Some(rt.path().to_path_buf()),
+            policy: TrustPolicy::for_uid(uid),
+            cargo_bin: fake_cargo,
+            cwd: repo.clone(),
+            env_vars: auto_env,
+            artifact_cache_root: None,
+            host_runtime: HostRuntimeSpec::detect_production(),
+            capacity: WorkerCapacity::default(),
+            toolchain_caps: HarborToolchainCapabilities::default(),
+            affinity_policy: HostAffinityPolicy::embedded_v1(),
+            prelisted_nextest_json: None,
+            event_idle_timeout: Duration::from_secs(5),
+        };
+        let auto_outcome = run_with_context(
+            &args,
+            &auto_ctx,
+            &verifier,
+            &AcceptNixStore,
+            &probe,
+            Instant::now(),
+        )
+        .expect("auto mode must fall back to local when CARGO_HOME configures rustflags");
+        assert!(!auto_outcome.executed_remotely);
+        assert_eq!(auto_outcome.exit_code, 0);
+        assert!(
+            auto_outcome
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("build.rustflags")),
+            "expected build.rustflags fallback reason, got {:?}",
+            auto_outcome.fallback_reason
+        );
+        assert_eq!(fs::read_to_string(&log_file).unwrap(), "local");
+
+        let mut remote_env = ch_env.clone();
+        remote_env.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+        let remote_ctx = RuntimeContext {
+            env_vars: remote_env,
+            ..auto_ctx
+        };
+        let remote_err = run_with_context(
+            &args,
+            &remote_ctx,
+            &verifier,
+            &AcceptNixStore,
+            &probe,
+            Instant::now(),
+        )
+        .expect_err("remote mode must refuse external CARGO_HOME config before reservation");
+        assert!(
+            format!("{remote_err:#}").contains("build.rustflags"),
+            "expected build.rustflags denial, got: {remote_err:#}"
+        );
+
+        // 2. `$HOME/.cargo/config.toml` applies when `CARGO_HOME` is unset or empty (`""`),
+        //    and does NOT apply when `CARGO_HOME` explicitly points elsewhere outside `$HOME`.
+        let fake_home = outer.path().join("fake-home");
+        fs::create_dir_all(fake_home.join(".cargo")).unwrap();
+        fs::write(
+            fake_home.join(".cargo/config.toml"),
+            "[profile.dev]\nopt-level = 2\n",
+        )
+        .unwrap();
+        for unset_or_empty in [None, Some("")] {
+            let mut env = BTreeMap::new();
+            env.insert("HOME".to_string(), fake_home.display().to_string());
+            if let Some(v) = unset_or_empty {
+                env.insert("CARGO_HOME".to_string(), v.to_string());
+            }
+            let err = evaluate_remote_eligibility(&repo, &repo, "check", &[], &env, &base_proj)
+                .expect_err("HOME/.cargo/config.toml [profile.dev] must deny remote offload");
+            assert!(
+                matches!(err, RemoteDenial::CargoConfigConflict { ref key, .. } if key == "profile"),
+                "expected profile conflict for CARGO_HOME={unset_or_empty:?}, got {err:?}"
+            );
+        }
+        let empty_ch = outer.path().join("empty-cargo-home");
+        fs::create_dir_all(&empty_ch).unwrap();
+        let mut overridden_ch_env = BTreeMap::new();
+        overridden_ch_env.insert("HOME".to_string(), fake_home.display().to_string());
+        overridden_ch_env.insert("CARGO_HOME".to_string(), empty_ch.display().to_string());
+        evaluate_remote_eligibility(&repo, &repo, "check", &[], &overridden_ch_env, &base_proj)
+            .expect("explicit empty CARGO_HOME overrides non-ancestor HOME/.cargo/config.toml");
+
+        // 3. Legacy `$CARGO_HOME/config` takes precedence over `config.toml`, and external
+        //    `include` (including `[[include]]`), `[alias]`, `runner`, Apple target, invalid
+        //    TOML, broken symlink, and FIFO all behave fail-closed.
+        let legacy_ch = outer.path().join("legacy-ch");
+        fs::create_dir_all(&legacy_ch).unwrap();
+        fs::write(
+            legacy_ch.join("config.toml"),
+            "[term]\ncolor = \"always\"\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_ch.join("config"),
+            "[env]\nEXTERNAL_CFG_VAR = \"1\"\n",
+        )
+        .unwrap();
+        let legacy_env =
+            BTreeMap::from([("CARGO_HOME".to_string(), legacy_ch.display().to_string())]);
+        let legacy_err =
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &legacy_env, &base_proj)
+                .expect_err("legacy CARGO_HOME/config must take precedence and deny");
+        assert!(matches!(
+            legacy_err,
+            RemoteDenial::CargoConfigConflict { ref key, .. } if key == "env"
+        ));
+
+        // External `include` and `[[include]]`
+        let inc_ch = outer.path().join("inc-ch");
+        fs::create_dir_all(&inc_ch).unwrap();
+        fs::write(
+            inc_ch.join("extra.toml"),
+            "[target.x86_64-unknown-linux-gnu]\nrustflags = [\"--cfg\", \"from_inc\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            inc_ch.join("config.toml"),
+            "[[include]]\npath = \"extra.toml\"\n",
+        )
+        .unwrap();
+        let inc_env = BTreeMap::from([("CARGO_HOME".to_string(), inc_ch.display().to_string())]);
+        let inc_err = evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj)
+            .expect_err("external included config must be inspected");
+        assert!(matches!(
+            inc_err,
+            RemoteDenial::CargoConfigConflict { ref key, .. } if key == "target.x86_64-unknown-linux-gnu.rustflags"
+        ));
+        // Optional missing include is fine; required missing include fails closed; cycle fails closed.
+        fs::write(
+            inc_ch.join("config.toml"),
+            "include = [{ path = \"absent.toml\", optional = true }]\n[term]\ncolor = \"always\"\n",
+        )
+        .unwrap();
+        evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj)
+            .expect("optional missing include + [term] must remain eligible");
+        fs::write(inc_ch.join("config.toml"), "include = [\"absent.toml\"]\n").unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::CargoConfigConflict { ref key, .. }) if key == "include"
+        ));
+        fs::write(inc_ch.join("a.toml"), "include = [\"b.toml\"]\n").unwrap();
+        fs::write(inc_ch.join("b.toml"), "include = [\"a.toml\"]\n").unwrap();
+        fs::write(inc_ch.join("config.toml"), "include = [\"a.toml\"]\n").unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::CargoConfigConflict { ref key, .. }) if key == "include"
+        ));
+
+        // External `[alias]`, `runner`, Apple `[build] target`, broken symlink, invalid TOML, FIFO.
+        fs::write(
+            inc_ch.join("config.toml"),
+            "[alias]\nclippy = \"clippy -- -D warnings\"\n[cargo-new]\nvcs = \"git\"\n[future-incompat-report]\nfrequency = \"never\"\n",
+        )
+        .unwrap();
+        evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj)
+            .expect("unrelated external alias + benign UI tables must stay eligible");
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "clippy", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::UnsupportedOperation { ref subcommand, .. }) if subcommand == "clippy"
+        ));
+        fs::write(
+            inc_ch.join("config.toml"),
+            "[target.x86_64-unknown-linux-gnu]\nrunner = \"qemu-x86_64\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::CustomTargetRunner { .. })
+        ));
+        fs::write(
+            inc_ch.join("config.toml"),
+            "[build]\ntarget = \"aarch64-apple-darwin\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::AppleDarwinTarget { ref target }) if target == "aarch64-apple-darwin"
+        ));
+        fs::write(inc_ch.join("config.toml"), "not = [valid toml\n").unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::CargoConfigConflict { ref key, .. }) if key == "toml"
+        ));
+        fs::remove_file(inc_ch.join("config.toml")).unwrap();
+        symlink(inc_ch.join("does-not-exist"), inc_ch.join("config.toml")).unwrap();
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::CargoConfigConflict { ref key, .. }) if key == "file"
+        ));
+        fs::remove_file(inc_ch.join("config.toml")).unwrap();
+        let mkfifo_status = Command::new("mkfifo")
+            .arg(inc_ch.join("config.toml"))
+            .status()
+            .unwrap();
+        assert!(mkfifo_status.success());
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &inc_env, &base_proj),
+            Err(RemoteDenial::CargoConfigConflict { ref key, .. }) if key == "file"
+        ));
+
+        // 4. Verified unmodified Harbor-generated `$CARGO_HOME/config.toml` remains eligible,
+        //    while tampering with it or spoofing its header in another directory fails closed.
+        let triple = default_native_linux_triple();
+        let harbor_cfg = format!(
+            "# Generated by harbor-rs — https://github.com/caniko/harbor-rs\n\
+             # Optimized Cargo configuration for fast Rust builds\n\n\
+             [target.{triple}]\n\
+             linker = \"/nix/store/aaaa-clang/bin/clang\"\n\
+             rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\", \"-Zshare-generics=y\"]\n\n\
+             [unstable]\n\
+             profile-hint-mostly-unused = true\n\n\
+             [profile.dev]\n\
+             debug = \"line-tables-only\"\n\n\
+             [net]\n\
+             git-fetch-with-cli = true\n"
+        );
+        let digest16 = &sha256_hex(harbor_cfg.as_bytes())[..16];
+        let xdg_cache = outer.path().join("xdg-cache");
+        let harbor_ch = xdg_cache
+            .join("harbor-rs")
+            .join(format!("cargo-config-{digest16}"));
+        fs::create_dir_all(&harbor_ch).unwrap();
+        fs::write(harbor_ch.join("config.toml"), &harbor_cfg).unwrap();
+        let harbor_env = BTreeMap::from([
+            (
+                "XDG_CACHE_HOME".to_string(),
+                xdg_cache.display().to_string(),
+            ),
+            ("CARGO_HOME".to_string(), harbor_ch.display().to_string()),
+        ]);
+        let harbor_proj = project_cargo_configs_with_env(
+            &repo,
+            &repo,
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+            &harbor_env,
+        )
+        .unwrap();
+        assert!(
+            harbor_proj.eligible_for_remote,
+            "unmodified Harbor-generated CARGO_HOME must remain eligible: {:?}",
+            harbor_proj.conflicts
+        );
+        evaluate_remote_eligibility(&repo, &repo, "check", &[], &harbor_env, &harbor_proj)
+            .expect("unmodified Harbor-generated CARGO_HOME must pass eligibility");
+
+        // Spoofed Harbor header outside `harbor-rs/cargo-config-<hash>` must fail closed.
+        let spoof_ch = outer.path().join("spoof-harbor");
+        fs::create_dir_all(&spoof_ch).unwrap();
+        fs::write(spoof_ch.join("config.toml"), &harbor_cfg).unwrap();
+        let spoof_env = BTreeMap::from([
+            (
+                "XDG_CACHE_HOME".to_string(),
+                xdg_cache.display().to_string(),
+            ),
+            ("CARGO_HOME".to_string(), spoof_ch.display().to_string()),
+        ]);
+        assert!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &spoof_env, &base_proj)
+                .is_err(),
+            "spoofed Harbor header in arbitrary CARGO_HOME must fail closed"
+        );
+
+        // Tampering with the Harbor-generated file breaks the `<hash>` binding and fails closed.
+        fs::write(
+            harbor_ch.join("config.toml"),
+            format!("{harbor_cfg}\n[build]\nrustflags = [\"--cfg\", \"tampered\"]\n"),
+        )
+        .unwrap();
+        assert!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &harbor_env, &base_proj)
+                .is_err(),
+            "tampered Harbor-generated CARGO_HOME must fail closed"
+        );
+        // Restore unmodified Harbor config before testing ancestor `.cargo/config.toml` above root.
+        fs::write(harbor_ch.join("config.toml"), &harbor_cfg).unwrap();
+
+        // 5. Ancestor `.cargo/config.toml` strictly ABOVE the Git root must fail closed even
+        //    with empty env OR verified Harbor-generated `CARGO_HOME`.
+        fs::create_dir_all(parent.join(".cargo")).unwrap();
+        fs::write(
+            parent.join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"offload_review_parent\"]\n",
+        )
+        .unwrap();
+        let parent_proj = project_cargo_configs(
+            &repo,
+            &repo,
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        assert!(!parent_proj.eligible_for_remote);
+        assert!(parent_proj.files.is_empty());
+        assert!(
+            parent_proj
+                .conflicts
+                .iter()
+                .any(|c| c.key == "build.rustflags"),
+            "expected ancestor build.rustflags conflict, got {:?}",
+            parent_proj.conflicts
+        );
+        assert!(matches!(
+            evaluate_remote_eligibility(&repo, &repo, "check", &[], &harbor_env, &base_proj),
+            Err(RemoteDenial::CargoConfigConflict { ref key, .. }) if key == "build.rustflags"
+        ));
+    }
 }

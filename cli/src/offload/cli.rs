@@ -18,7 +18,7 @@ use crate::offload::artifacts::{
     execute_verified_artifact_with_env, fetch_and_install_artifacts,
 };
 use crate::offload::cargo_config::{
-    HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs,
+    HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs_with_env,
 };
 use crate::offload::client::{
     BrokerClient, BrokerError, CANCEL_TIMEOUT, RECOVERY_TIMEOUT, STAGING_TIMEOUT, START_TIMEOUT,
@@ -347,8 +347,13 @@ pub fn run_with_context(
                 memory_heavy_profile_cap: ctx.capacity.memory_heavy_profile_cap,
                 explicit_cli_jobs: ctx.capacity.explicit_cli_jobs,
             };
-            let report =
-                project_cargo_configs(&workspace_root, &working_dir, &cap, &ctx.toolchain_caps)?;
+            let report = project_cargo_configs_with_env(
+                &workspace_root,
+                &working_dir,
+                &cap,
+                &ctx.toolchain_caps,
+                &ctx.env_vars,
+            )?;
             if pc_args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -527,7 +532,13 @@ fn run_cargo_offload(
     };
 
     let mut cap = ctx.capacity.clone();
-    let projection = project_cargo_configs(&workspace_root, &ctx.cwd, &cap, &ctx.toolchain_caps)?;
+    let projection = project_cargo_configs_with_env(
+        &workspace_root,
+        &ctx.cwd,
+        &cap,
+        &ctx.toolchain_caps,
+        &ctx.env_vars,
+    )?;
 
     // 3. Evaluate remote eligibility (operations, flags, transitive external paths, runners,
     //    Apple/SDK, Cargo config conflicts, regular-file manifest checks).
@@ -672,7 +683,13 @@ fn run_cargo_offload(
     // Recompute projection if an explicit smaller `-j` flag was passed on CLI.
     let projection = if let Some(cli_jobs) = authorized.explicit_cli_jobs {
         cap.explicit_cli_jobs = Some(cli_jobs);
-        project_cargo_configs(&workspace_root, &ctx.cwd, &cap, &ctx.toolchain_caps)?
+        project_cargo_configs_with_env(
+            &workspace_root,
+            &ctx.cwd,
+            &cap,
+            &ctx.toolchain_caps,
+            &ctx.env_vars,
+        )?
     } else {
         projection
     };

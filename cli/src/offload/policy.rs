@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::offload::cargo_config::{
-    CargoProjectionReport, is_apple_target, read_regular_file_bounded,
-    resolve_local_cargo_config_env,
+    CargoProjectionReport, inspect_external_cargo_configs, is_apple_target,
+    read_regular_file_bounded, resolve_local_cargo_config_env,
 };
 use crate::offload::wire::{OffloadOperation, PoolStatus, WireOffloadMode};
 
@@ -223,9 +223,16 @@ pub fn evaluate_remote_eligibility(
             reason: "alternate toolchain overrides are refused for remote offload".to_string(),
         });
     }
+    let canonical_root =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_cwd = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+    let external_configs =
+        inspect_external_cargo_configs(&canonical_root, &canonical_cwd, Some(env_vars));
+
     if projection
         .configured_aliases
         .iter()
+        .chain(external_configs.configured_aliases.iter())
         .any(|alias| alias == subcommand)
     {
         return Err(RemoteDenial::UnsupportedOperation {
@@ -267,9 +274,6 @@ pub fn evaluate_remote_eligibility(
             };
             (cargo_slice, tail, Vec::new())
         };
-    let canonical_root =
-        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let canonical_cwd = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
 
     let mut explicit_cli_jobs: Option<u32> = None;
     let mut requested_bin = None;
@@ -405,6 +409,7 @@ pub fn evaluate_remote_eligibility(
         }
     }
     target_triples.extend(projection.configured_targets.iter().cloned());
+    target_triples.extend(external_configs.configured_targets.iter().cloned());
 
     let remote_argv = if operation == OffloadOperation::CargoRun {
         rewritten_cargo_args
@@ -466,7 +471,12 @@ pub fn evaluate_remote_eligibility(
         return Err(RemoteDenial::MacosSdkConsumer { evidence });
     }
 
-    if let Some(first) = projection.conflicts.first() {
+    if let Some(first) = projection
+        .conflicts
+        .iter()
+        .chain(external_configs.conflicts.iter())
+        .next()
+    {
         if first.key.ends_with(".runner") {
             return Err(RemoteDenial::CustomTargetRunner {
                 source: format!("{}:{}", first.file, first.key),
