@@ -1709,6 +1709,9 @@ split-debuginfo = "unpacked"
         // CLI `harbor-rs offload project-config --json` parity test.
         let cli_out = AssertCommand::cargo_bin("harbor-rs")
             .unwrap()
+            .env_remove("CARGO_HOME")
+            .env_remove("HOME")
+            .env_remove("XDG_CACHE_HOME")
             .args([
                 "offload",
                 "project-config",
