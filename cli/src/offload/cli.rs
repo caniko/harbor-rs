@@ -35,7 +35,8 @@ use crate::offload::diagnostics::{
 use crate::offload::local::{LocalDispatchMode, run_local_cargo};
 use crate::offload::nextest::{
     HostAffinityPolicy, HostFixtureProbe, LocalFixtureProbe, TestId, TestPartitionPlan,
-    parse_ignored_policy, parse_nextest_libtest_json_executed, parse_nextest_list_json,
+    apply_intersected_nextest_filterset, canonicalize_nextest_test_id, parse_ignored_policy,
+    parse_nextest_libtest_json_executed_with_inventory, parse_nextest_list_json,
     partition_nextest_inventory, reconcile_partitions,
 };
 use crate::offload::policy::{
@@ -874,14 +875,12 @@ fn run_cargo_offload(
     let test_filter = if authorized.operation == OffloadOperation::CargoNextest {
         if let Some(plan) = &pre_partition {
             if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.remote_tests) {
-                remote_argv.push("-E".to_string());
-                remote_argv.push(expr);
+                remote_argv = apply_intersected_nextest_filterset(&remote_argv, &expr);
             }
             Some(plan.remote_filter_payload())
         } else {
             let deny_expr = ctx.affinity_policy.hard_local_deny_filter_expr();
-            remote_argv.push("-E".to_string());
-            remote_argv.push(deny_expr.clone());
+            remote_argv = apply_intersected_nextest_filterset(&remote_argv, &deny_expr);
             Some(serde_json::json!({
                 "policyVersion": ctx.affinity_policy.version,
                 "repoId": repo_id,
@@ -1004,7 +1003,8 @@ fn run_cargo_offload(
                 fixture_probe,
             )
         };
-        let executed_remote = extract_executed_test_ids(report, "executedRemote")?;
+        let executed_remote =
+            extract_executed_test_ids(report, "executedRemote", &plan.listed_cases)?;
         let (executed_local, local_exit) =
             execute_local_nextest_partition(&plan, &ctx.cargo_bin, &cargo_args.args, &ctx.cwd)?;
         let reconciliation = reconcile_partitions(
@@ -1284,7 +1284,11 @@ fn consume_remote_execution_events(
     }
 }
 
-fn extract_executed_test_ids(report: &serde_json::Value, key: &str) -> Result<BTreeSet<TestId>> {
+fn extract_executed_test_ids(
+    report: &serde_json::Value,
+    key: &str,
+    listed: &[crate::offload::nextest::ListedNextestCase],
+) -> Result<BTreeSet<TestId>> {
     let arr = report
         .get(key)
         .and_then(serde_json::Value::as_array)
@@ -1299,10 +1303,7 @@ fn extract_executed_test_ids(report: &serde_json::Value, key: &str) -> Result<BT
             .get("testName")
             .and_then(serde_json::Value::as_str)
             .context("executed test entry missing `testName`")?;
-        set.insert(TestId {
-            binary_id: bin.to_string(),
-            test_name: name.to_string(),
-        });
+        set.insert(canonicalize_nextest_test_id(bin, name, listed));
     }
     Ok(set)
 }
@@ -1345,19 +1346,18 @@ fn execute_local_nextest_partition(
         i += 1;
     }
 
+    if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.local_tests) {
+        local_args = apply_intersected_nextest_filterset(&local_args, &expr);
+    }
     let insert_pos = local_args
         .iter()
         .position(|a| a == "--")
         .unwrap_or(local_args.len());
-    let mut injected = vec![
+    let injected = vec![
         "--no-tests=fail".to_string(),
         "--message-format".to_string(),
         "libtest-json-plus".to_string(),
     ];
-    if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.local_tests) {
-        injected.push("-E".to_string());
-        injected.push(expr);
-    }
     local_args.splice(insert_pos..insert_pos, injected);
 
     let out = Command::new(cargo_bin)
@@ -1375,7 +1375,8 @@ fn execute_local_nextest_partition(
 
     let stdout_str = String::from_utf8_lossy(&out.stdout);
     let _ = io::stderr().write_all(&out.stderr);
-    let observed = parse_nextest_libtest_json_executed(&stdout_str);
+    let observed =
+        parse_nextest_libtest_json_executed_with_inventory(&stdout_str, &plan.listed_cases);
     Ok((observed, out.status.code().unwrap_or(1)))
 }
 

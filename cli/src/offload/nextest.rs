@@ -495,13 +495,71 @@ pub fn parse_nextest_list_json(raw_json: &str) -> Result<Vec<ListedNextestCase>>
     Ok(cases)
 }
 
+/// Resolve one emitted `libtest-json-plus` `name` (`<prefix>$<test_name>`) into a canonical
+/// nextest [`TestId`] using the listed suite metadata from `cargo nextest list --message-format json`.
+///
+/// Nextest's `libtest-json-plus` reporter emits `package::binary_name$test_name`, while canonical
+/// `binary-id` values use `package` for library targets and `package::bin/binary_name` for binary
+/// targets. When the emitted prefix matches a listed suite's `binary-id` directly, that exact ID
+/// is preserved; otherwise a unique listed `(package_name::binary_name, test_name)` match maps to
+/// its canonical `binary-id`. Unrecognized entries keep their raw prefix so unexpected tests fail
+/// reconciliation.
+#[must_use]
+pub fn canonicalize_nextest_test_id(
+    emitted_prefix: &str,
+    test_name: &str,
+    listed: &[ListedNextestCase],
+) -> TestId {
+    if listed.is_empty()
+        || listed
+            .iter()
+            .any(|case| case.id.binary_id == emitted_prefix && case.id.test_name == test_name)
+    {
+        return TestId {
+            binary_id: emitted_prefix.to_string(),
+            test_name: test_name.to_string(),
+        };
+    }
+    let mut matched_binary_ids = BTreeSet::new();
+    for case in listed {
+        if case.id.test_name != test_name {
+            continue;
+        }
+        let emitted_alias = if !case.package_name.is_empty() && !case.binary_name.is_empty() {
+            format!("{}::{}", case.package_name, case.binary_name)
+        } else {
+            case.binary_name.clone()
+        };
+        if emitted_alias == emitted_prefix {
+            matched_binary_ids.insert(case.id.binary_id.as_str());
+        }
+    }
+    let binary_id = if matched_binary_ids.len() == 1 {
+        matched_binary_ids
+            .into_iter()
+            .next()
+            .unwrap_or(emitted_prefix)
+            .to_string()
+    } else {
+        emitted_prefix.to_string()
+    };
+    TestId {
+        binary_id,
+        test_name: test_name.to_string(),
+    }
+}
+
 /// Parse observed executed `TestId`s from `cargo nextest run --message-format libtest-json-plus`
-/// stdout lines (`{"type":"test","event":"ok"|"failed","name":"<binary_id>$<test_name>"}`).
+/// stdout lines (`{"type":"test","event":"ok"|"failed","name":"<prefix>$<test_name>"}`),
+/// mapping libtest reporter names back to canonical nextest `binary-id` values using `listed`.
 ///
 /// Ensures reconciliation verifies ACTUAL locally executed tests rather than assuming
 /// planned tests ran (catching `--no-tests=pass` or silently skipped tests).
 #[must_use]
-pub fn parse_nextest_libtest_json_executed(stdout: &str) -> BTreeSet<TestId> {
+pub fn parse_nextest_libtest_json_executed_with_inventory(
+    stdout: &str,
+    listed: &[ListedNextestCase],
+) -> BTreeSet<TestId> {
     let mut executed = BTreeSet::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -521,15 +579,76 @@ pub fn parse_nextest_libtest_json_executed(stdout: &str) -> BTreeSet<TestId> {
             continue;
         }
         if let Some(full_name) = val.get("name").and_then(Value::as_str)
-            && let Some((binary_id, test_name)) = full_name.split_once('$')
+            && let Some((prefix, test_name)) = full_name.split_once('$')
         {
-            executed.insert(TestId {
-                binary_id: binary_id.to_string(),
-                test_name: test_name.to_string(),
-            });
+            executed.insert(canonicalize_nextest_test_id(prefix, test_name, listed));
         }
     }
     executed
+}
+
+/// Parse observed executed `TestId`s from `cargo nextest run --message-format libtest-json-plus`
+/// stdout lines without suite-alias inventory remapping.
+#[must_use]
+pub fn parse_nextest_libtest_json_executed(stdout: &str) -> BTreeSet<TestId> {
+    parse_nextest_libtest_json_executed_with_inventory(stdout, &[])
+}
+
+/// Combine any caller-supplied `-E` / `--filterset` expressions with a mandatory partition
+/// `restriction` using logical intersection (`((u1) | (u2)) & (restriction)`), replacing the
+/// caller's separate `-E` / `--filterset` flags so nextest's union semantics across multiple
+/// `-E` flags cannot bypass the host-affinity or partition boundary.
+#[must_use]
+pub fn apply_intersected_nextest_filterset(argv: &[String], restriction: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    let mut user_filters = Vec::new();
+    let mut idx = 0usize;
+    let mut after_dash_dash = false;
+    while idx < argv.len() {
+        let cur = &argv[idx];
+        if cur == "--" {
+            after_dash_dash = true;
+            out.push(cur.clone());
+            idx += 1;
+            continue;
+        }
+        if !after_dash_dash {
+            if cur == "-E" || cur == "--filterset" {
+                if let Some(val) = argv.get(idx + 1) {
+                    user_filters.push(val.clone());
+                    idx += 2;
+                    continue;
+                }
+            } else if let Some(val) = cur
+                .strip_prefix("--filterset=")
+                .or_else(|| cur.strip_prefix("-E="))
+            {
+                user_filters.push(val.to_string());
+                idx += 1;
+                continue;
+            } else if cur.starts_with("-E") && cur.len() > 2 {
+                user_filters.push(cur[2..].to_string());
+                idx += 1;
+                continue;
+            }
+        }
+        out.push(cur.clone());
+        idx += 1;
+    }
+
+    let combined = if user_filters.is_empty() {
+        restriction.to_string()
+    } else {
+        let user_union = user_filters
+            .iter()
+            .map(|expr| format!("({expr})"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!("({user_union}) & ({restriction})")
+    };
+    let insert_pos = out.iter().position(|a| a == "--").unwrap_or(out.len());
+    out.splice(insert_pos..insert_pos, ["-E".to_string(), combined]);
+    out
 }
 
 /// Probe interface for host-local hardware/service fixtures.
@@ -611,6 +730,8 @@ pub struct TestPartitionPlan {
     pub local_tests: BTreeSet<TestId>,
     pub blocked_tests: Vec<BlockedTest>,
     pub classifications: BTreeMap<String, TestClassification>,
+    #[serde(skip)]
+    pub listed_cases: Vec<ListedNextestCase>,
 }
 
 impl TestPartitionPlan {
@@ -720,6 +841,7 @@ pub fn partition_nextest_inventory(
         local_tests,
         blocked_tests,
         classifications,
+        listed_cases: listed.to_vec(),
     }
 }
 

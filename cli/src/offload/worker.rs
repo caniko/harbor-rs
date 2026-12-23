@@ -1065,7 +1065,8 @@ mod pod {
     };
     use crate::offload::cli::WorkerArgs;
     use crate::offload::nextest::{
-        TestId, parse_nextest_libtest_json_executed, parse_nextest_list_json,
+        ListedNextestCase, TestId, parse_nextest_libtest_json_executed_with_inventory,
+        parse_nextest_list_json,
     };
     use crate::offload::policy::{current_nix_system, evaluate_remote_eligibility};
     use crate::offload::snapshot::forbidden_path_reason;
@@ -1100,6 +1101,8 @@ mod pod {
         worktree_id: Option<String>,
         #[serde(default)]
         required_cpu_features: Vec<String>,
+        #[serde(default)]
+        outputs: Vec<String>,
     }
 
     #[derive(Deserialize)]
@@ -1168,7 +1171,8 @@ mod pod {
                 a.gateway_url.trim_end_matches('/'),
                 a.request_id
             );
-            let mut cmd = Command::new("curl");
+            let curl_bin = which::which("curl").unwrap_or_else(|_| PathBuf::from("curl"));
+            let mut cmd = Command::new(&curl_bin);
             cmd.env_clear()
                 .args([
                     "--disable",
@@ -1607,7 +1611,20 @@ mod pod {
             }
         }
         let subcommand = job.operation.as_str().trim_start_matches("cargo-");
-        evaluate_remote_eligibility(root, &cwd, subcommand, &argv, &BTreeMap::new(), &report)?;
+        let authorized =
+            evaluate_remote_eligibility(root, &cwd, subcommand, &argv, &BTreeMap::new(), &report)?;
+        if authorized.operation == OffloadOperation::CargoRun
+            && let Some(bin) = &authorized.requested_bin
+            && !argv.iter().take_while(|a| a.as_str() != "--").any(|a| {
+                a == "--bin"
+                    || a.starts_with("--bin=")
+                    || a == "--example"
+                    || a.starts_with("--example=")
+            })
+        {
+            let insert_pos = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+            argv.splice(insert_pos..insert_pos, ["--bin".to_string(), bin.clone()]);
+        }
         let projected = paths.state_dir.join("cargo-projected");
         directory(&projected)?;
         verify_zero_credential_files(&projected)?;
@@ -1654,6 +1671,7 @@ mod pod {
         executables: BTreeSet<PathBuf>,
         executed: BTreeSet<TestId>,
         inventory: String,
+        listed: Vec<ListedNextestCase>,
     }
 
     impl Output {
@@ -1689,7 +1707,10 @@ mod pod {
                     }
                     if value["type"] == "test" {
                         self.executed
-                            .extend(parse_nextest_libtest_json_executed(&line));
+                            .extend(parse_nextest_libtest_json_executed_with_inventory(
+                                &line,
+                                &self.listed,
+                            ));
                     }
                 }
             }
@@ -2015,7 +2036,7 @@ mod pod {
             let list = cargo_command(paths, &shell, job, true)?;
             let exit = execute(gateway, list, &mut output, true)?;
             ensure!(exit == 0, "nextest list failed with exit {exit}");
-            parse_nextest_list_json(&output.inventory)?;
+            output.listed = parse_nextest_list_json(&output.inventory)?;
         }
         let cmd = cargo_command(paths, &shell, job, false)?;
         let exit = execute(gateway, cmd, &mut output, false)?;
@@ -2024,7 +2045,9 @@ mod pod {
                 "nextestListJson":output.inventory, "executedRemote":output.executed,
             }));
         }
-        if exit == 0 && !job.operation.forbids_artifacts() {
+        let should_publish_artifacts = job.operation == OffloadOperation::CargoRun
+            || (!job.operation.forbids_artifacts() && !job.outputs.is_empty());
+        if exit == 0 && should_publish_artifacts {
             ensure!(
                 job.operation != OffloadOperation::CargoRun || !output.executables.is_empty(),
                 "cargo run produced no executable"

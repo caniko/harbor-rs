@@ -259,10 +259,11 @@ pub fn evaluate_remote_eligibility(
 
     let mut explicit_cli_jobs: Option<u32> = None;
     let mut requested_bin = None;
+    let mut selected_package = None;
+    let mut has_cli_target = false;
     let mut target_triples = Vec::new();
     let mut manifest_rel_path = None;
     let mut rewritten_cargo_args = Vec::with_capacity(cargo_args_slice.len());
-
     let mut idx = 0usize;
     while idx < cargo_args_slice.len() {
         let arg = &cargo_args_slice[idx];
@@ -306,8 +307,17 @@ pub fn evaluate_remote_eligibility(
             continue;
         }
         if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--target") {
+            has_cli_target = true;
             target_triples.push(val.clone());
             rewritten_cargo_args.push("--target".to_string());
+            rewritten_cargo_args.push(val);
+            continue;
+        }
+        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--package")
+            .or_else(|| take_flag_value(cargo_args_slice, &mut idx, "-p"))
+        {
+            selected_package = Some(val.clone());
+            rewritten_cargo_args.push("--package".to_string());
             rewritten_cargo_args.push(val);
             continue;
         }
@@ -340,6 +350,32 @@ pub fn evaluate_remote_eligibility(
         idx += 1;
     }
 
+    if operation == OffloadOperation::CargoRun
+        && requested_bin.is_none()
+        && let Some(default_run) = resolve_default_run_bin(
+            &canonical_root,
+            &canonical_cwd,
+            manifest_rel_path.as_deref(),
+            selected_package.as_deref(),
+        )
+    {
+        requested_bin = Some(default_run.clone());
+        rewritten_cargo_args.push("--bin".to_string());
+        rewritten_cargo_args.push(default_run);
+    }
+
+    if let Some(env_target) = env_vars.get("CARGO_BUILD_TARGET") {
+        let trimmed = env_target.trim();
+        if !trimmed.is_empty() {
+            target_triples.push(trimmed.to_string());
+            if !has_cli_target {
+                rewritten_cargo_args.push("--target".to_string());
+                rewritten_cargo_args.push(trimmed.to_string());
+            }
+        }
+    }
+    target_triples.extend(projection.configured_targets.iter().cloned());
+
     let remote_argv = if operation == OffloadOperation::CargoRun {
         rewritten_cargo_args
     } else {
@@ -350,13 +386,6 @@ pub fn evaluate_remote_eligibility(
         }
         combined
     };
-
-    if let Some(env_target) = env_vars.get("CARGO_BUILD_TARGET")
-        && !env_target.trim().is_empty()
-    {
-        target_triples.push(env_target.trim().to_string());
-    }
-    target_triples.extend(projection.configured_targets.iter().cloned());
 
     for triple in &target_triples {
         if is_apple_target(triple) {
@@ -744,6 +773,76 @@ fn expand_member_manifests(base: &Path, pattern: &str) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn resolve_default_run_bin(
+    canonical_root: &Path,
+    canonical_cwd: &Path,
+    manifest_rel_path: Option<&str>,
+    selected_package: Option<&str>,
+) -> Option<String> {
+    let manifest_path = if let Some(rel) = manifest_rel_path {
+        canonical_root.join(rel)
+    } else {
+        let mut cur = Some(canonical_cwd);
+        let mut found = None;
+        while let Some(dir) = cur {
+            let candidate = dir.join("Cargo.toml");
+            if candidate.is_file() {
+                found = Some(candidate);
+                break;
+            }
+            if dir == canonical_root {
+                break;
+            }
+            cur = dir.parent();
+        }
+        found?
+    };
+    let text = read_regular_file_bounded(&manifest_path, 2 * 1024 * 1024).ok()?;
+    let doc = text.parse::<DocumentMut>().ok()?;
+    if let Some(pkg) = doc.get("package").and_then(Item::as_table_like) {
+        let matches_selected = selected_package.is_none_or(|wanted| {
+            pkg.get("name")
+                .and_then(Item::as_str)
+                .is_some_and(|name| name == wanted)
+        });
+        if matches_selected {
+            return pkg
+                .get("default-run")
+                .and_then(Item::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
+    }
+    if let Some(wanted) = selected_package
+        && let Some(ws) = doc.get("workspace").and_then(Item::as_table_like)
+        && let Some(members) = ws.get("members").and_then(Item::as_array)
+    {
+        let ws_dir = manifest_path.parent()?;
+        for member in members.iter().filter_map(toml_edit::Value::as_str) {
+            for candidate in expand_member_manifests(ws_dir, member) {
+                let Ok(m_text) = read_regular_file_bounded(&candidate, 2 * 1024 * 1024) else {
+                    continue;
+                };
+                let Ok(m_doc) = m_text.parse::<DocumentMut>() else {
+                    continue;
+                };
+                if let Some(pkg) = m_doc.get("package").and_then(Item::as_table_like)
+                    && pkg.get("name").and_then(Item::as_str) == Some(wanted)
+                {
+                    return pkg
+                        .get("default-run")
+                        .and_then(Item::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn validate_manifest_inside_root(

@@ -4753,6 +4753,11 @@ exec "$@"
         for op in ["cargo-build", "cargo-run"] {
             f.dispatch["operation"] = json!(op);
             f.dispatch["argv"] = json!(["--bin", "demo"]);
+            f.dispatch["outputs"] = if op == "cargo-build" {
+                json!(["demo"])
+            } else {
+                json!([])
+            };
             let result = f.run();
             assert_eq!(result.artifacts.len(), 1);
             let mut desc = result.artifacts[0].clone();
@@ -4908,6 +4913,7 @@ exec "$@"
         assert!(!root.join("calls").exists());
         f.dispatch["podUid"] = json!("pod-1");
         f.dispatch["operation"] = json!("cargo-build");
+        f.dispatch["outputs"] = json!(["fake"]);
         fs::write(root.join("nix"), r#"#!/bin/sh
 set -eu
 ln -s "$(command -v curl)" "$CARGO_TARGET_DIR/fake"
@@ -4955,5 +4961,141 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
         let terminal: TerminalResult = serde_json::from_str(&f.read("terminal")).unwrap();
         assert_eq!(terminal.state, RequestState::Succeeded);
         assert_eq!(terminal.pod_uid, "pod-1");
+    }
+
+    #[test]
+    fn worker_tls_build_skips_artifact_upload_when_outputs_empty() {
+        let mut f = Fixture::new();
+        f.dispatch["operation"] = json!("cargo-build");
+        f.dispatch["argv"] = json!(["--bin", "demo"]);
+        f.dispatch["outputs"] = json!([]);
+        let result = f.run();
+        assert!(
+            result.artifacts.is_empty(),
+            "ordinary cargo build without outputs must not upload artifacts"
+        );
+        assert!(!f.dir.path().join("upload").exists());
+    }
+
+    #[test]
+    fn review_regressions_nextest_ids_filters_default_run_and_cargo_build_target() {
+        use harbor_rs::offload::nextest::{
+            apply_intersected_nextest_filterset, parse_nextest_libtest_json_executed_with_inventory,
+        };
+        use harbor_rs::offload::policy::evaluate_remote_eligibility;
+
+        // 1. Canonical nextest binary-id mapping for lib (`pkg`) and bin (`pkg::bin/cli`).
+        let list_json = serde_json::json!({
+            "rust-suites": {
+                "demo": {
+                    "package-name": "demo",
+                    "binary-name": "demo",
+                    "binary-id": "demo",
+                    "testcases": {
+                        "unit::works": { "ignored": false, "filter-match": { "status": "matches" } }
+                    }
+                },
+                "demo::bin/tool": {
+                    "package-name": "demo",
+                    "binary-name": "tool",
+                    "binary-id": "demo::bin/tool",
+                    "testcases": {
+                        "cli_ok": { "ignored": false, "filter-match": { "status": "matches" } }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let listed = parse_nextest_list_json(&list_json).unwrap();
+        let libtest = concat!(
+            r#"{"type":"test","event":"ok","name":"demo::demo$unit::works"}"#,
+            "\n",
+            r#"{"type":"test","event":"ok","name":"demo::tool$cli_ok"}"#,
+            "\n"
+        );
+        let parsed = parse_nextest_libtest_json_executed_with_inventory(libtest, &listed);
+        assert!(parsed.contains(&TestId {
+            binary_id: "demo".to_string(),
+            test_name: "unit::works".to_string(),
+        }));
+        assert!(parsed.contains(&TestId {
+            binary_id: "demo::bin/tool".to_string(),
+            test_name: "cli_ok".to_string(),
+        }));
+
+        // 2. User `-E` / `--filterset` intersected rather than unioned with partition restriction.
+        let orig: Vec<String> = [
+            "run",
+            "-E",
+            "test(dbus)",
+            "--filterset=test(portable)",
+            "--",
+            "--nocapture",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let combined = apply_intersected_nextest_filterset(&orig, "not test(dbus)");
+        assert_eq!(
+            combined,
+            vec![
+                "run",
+                "-E",
+                "((test(dbus)) | (test(portable))) & (not test(dbus))",
+                "--",
+                "--nocapture",
+            ]
+        );
+
+        // 3. `package.default-run` resolved for unqualified `cargo run`, and `CARGO_BUILD_TARGET` preserved.
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndefault-run = \"primary\"\n",
+        )
+        .unwrap();
+        let projection = project_cargo_configs(
+            dir.path(),
+            dir.path(),
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "CARGO_BUILD_TARGET".to_string(),
+            "wasm32-unknown-unknown".to_string(),
+        );
+        let auth_run = evaluate_remote_eligibility(
+            dir.path(),
+            dir.path(),
+            "run",
+            &["--".to_string(), "--flag".to_string()],
+            &env,
+            &projection,
+        )
+        .unwrap();
+        assert_eq!(auth_run.requested_bin.as_deref(), Some("primary"));
+        assert_eq!(
+            auth_run.remote_argv,
+            vec!["--bin", "primary", "--target", "wasm32-unknown-unknown"]
+        );
+        // Explicit CLI `--target` takes precedence over `CARGO_BUILD_TARGET`.
+        let auth_override = evaluate_remote_eligibility(
+            dir.path(),
+            dir.path(),
+            "check",
+            &[
+                "--target".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            ],
+            &env,
+            &projection,
+        )
+        .unwrap();
+        assert_eq!(
+            auth_override.remote_argv,
+            vec!["--target", "x86_64-unknown-linux-gnu"]
+        );
     }
 }
