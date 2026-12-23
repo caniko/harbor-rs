@@ -175,6 +175,8 @@ fn init_cargo_git_repo(dir: &Path) {
     )
     .unwrap();
     fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    fs::write(dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+    fs::write(dir.join("flake.lock"), "{}\n").unwrap();
     git_hermetic(dir, &["add", "."]);
     git_hermetic(dir, &["commit", "-q", "-m", "init"]);
 }
@@ -3368,6 +3370,7 @@ fn regression_08_fifo_at_flake_nix_or_cargo_config_fails_closed_without_blocking
     let dir = tempdir().unwrap();
     init_cargo_git_repo(dir.path());
     let fifo_flake = dir.path().join("flake.nix");
+    let _ = fs::remove_file(&fifo_flake);
     let status = Command::new("mkfifo").arg(&fifo_flake).status().unwrap();
     assert!(status.success());
 
@@ -5946,6 +5949,274 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 serde_json::from_str(&f_native.read("terminal")).unwrap();
             assert_eq!(term_native.state, RequestState::Failed);
             assert!(term_native.artifacts.is_empty());
+        }
+    }
+
+    #[test]
+    fn review_wave4_flake_prerequisites_internal_symlink_config_and_dylib_cargo_run() {
+        // 1. P2: missing or untracked `flake.nix` / `flake.lock` routes locally in Auto mode
+        //    before starting remote execution, and fails explicitly in Remote mode.
+        {
+            // 1a. Missing flake.nix/flake.lock never contacts the broker in Auto mode.
+            let repo_dir = tempdir().unwrap();
+            git_hermetic(repo_dir.path(), &["init", "-q"]);
+            fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+            fs::write(
+                repo_dir.path().join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            fs::write(repo_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            git_hermetic(repo_dir.path(), &["add", "."]);
+            git_hermetic(repo_dir.path(), &["commit", "-q", "-m", "no flake"]);
+
+            let stub_dir = tempdir().unwrap();
+            let marker = stub_dir.path().join("local-check.log");
+            let fake_cargo = write_stub_cargo(stub_dir.path(), Some(&marker));
+            let (rt, _canix, sock) = prepare_runtime_dir();
+            let desc_dir = tempdir().unwrap();
+            let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, 180);
+            let _listener = UnixListener::bind(&sock).unwrap();
+            let uid = current_effective_uid();
+            let args = OffloadArgs {
+                local_only: false,
+                fetch_artifacts: false,
+                include_untracked: Vec::new(),
+                require_feature: Vec::new(),
+                command: OffloadCommand::Cargo(CargoOffloadArgs {
+                    subcommand: "check".to_string(),
+                    args: Vec::new(),
+                }),
+            };
+            let (_, verifier) = test_ed25519_signer("gw");
+            let ctx = RuntimeContext {
+                descriptor_path: desc_path,
+                runtime_dir: Some(rt.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo.clone(),
+                cwd: repo_dir.path().to_path_buf(),
+                env_vars: BTreeMap::new(),
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(5),
+            };
+            let out = run_with_context(
+                &args,
+                &ctx,
+                &verifier,
+                &AllowAllNixVerifier,
+                &StaticFixtureProbe::default(),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(!out.executed_remotely);
+            assert_eq!(out.exit_code, 0);
+            assert!(marker.is_file());
+
+            // 1b. Untracked `flake.nix` + `flake.lock` omitted from snapshot falls back locally
+            //     BEFORE `/start` in Auto mode (cancelling reservation) and fails in Remote mode.
+            let _ = fs::remove_file(&marker);
+            fs::write(repo_dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+            fs::write(repo_dir.path().join("flake.lock"), "{}\n").unwrap();
+            let (rt2, _canix2, sock2) = prepare_runtime_dir();
+            let desc_dir2 = tempdir().unwrap();
+            let desc_path2 =
+                write_descriptor_file(desc_dir2.path(), "canix/offload.sock", None, 180);
+            let listener2 = UnixListener::bind(&sock2).unwrap();
+            fs::set_permissions(&sock2, fs::Permissions::from_mode(0o600)).unwrap();
+            let saw_start = Arc::new(AtomicUsize::new(0));
+            let saw_start_srv = Arc::clone(&saw_start);
+            let srv = thread::spawn(move || {
+                for conn in listener2.incoming().take(2) {
+                    let mut stream = conn.unwrap();
+                    let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream)
+                    else {
+                        continue;
+                    };
+                    if method == "POST" && path == "/v1/reservations" {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let req_id = v["requestId"].as_str().unwrap().to_string();
+                        let resp = serde_json::json!({
+                            "requestId": req_id, "claimId": "c1", "generation": 1,
+                            "poolId": "p1", "grantedFeatures": [], "sandboxed": false,
+                            "expiresAt": "2026-12-23T01:00:00Z", "deadlineMonoMs": 60000,
+                            "state": "reserved", "builderTunnel": null, "reason": null
+                        });
+                        write_mock_http_response(
+                            &mut stream,
+                            201,
+                            "application/json",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        );
+                    } else if path.ends_with("/start") {
+                        saw_start_srv.fetch_add(1, Ordering::SeqCst);
+                        write_mock_http_response(&mut stream, 500, "application/json", b"{}");
+                        break;
+                    } else {
+                        write_mock_http_response(&mut stream, 200, "application/json", b"{}");
+                        break;
+                    }
+                }
+            });
+            let ctx2 = RuntimeContext {
+                descriptor_path: desc_path2,
+                runtime_dir: Some(rt2.path().to_path_buf()),
+                policy: TrustPolicy::for_uid(uid),
+                cargo_bin: fake_cargo,
+                cwd: repo_dir.path().to_path_buf(),
+                env_vars: BTreeMap::new(),
+                artifact_cache_root: None,
+                host_runtime: HostRuntimeSpec::detect_production(),
+                capacity: WorkerCapacity::default(),
+                toolchain_caps: HarborToolchainCapabilities::default(),
+                affinity_policy: HostAffinityPolicy::embedded_v1(),
+                prelisted_nextest_json: None,
+                event_idle_timeout: Duration::from_secs(5),
+            };
+            let out2 = run_with_context(
+                &args,
+                &ctx2,
+                &verifier,
+                &AllowAllNixVerifier,
+                &StaticFixtureProbe::default(),
+                Instant::now(),
+            )
+            .unwrap();
+            srv.join().unwrap();
+            assert!(!out2.executed_remotely);
+            assert_eq!(out2.exit_code, 0);
+            assert_eq!(saw_start.load(Ordering::SeqCst), 0);
+            assert!(marker.is_file());
+        }
+
+        // 2. P2: worker safely installs projected Cargo config when `.cargo/config.toml`
+        //    is an accepted internal symlink to a tracked in-repo file.
+        {
+            let mut f = Fixture::new();
+            let root = f.dir.path();
+            let src = root.join("src");
+            let target_content = "[build]\njobs = 2\n[net]\noffline = true\n";
+            fs::create_dir_all(src.join("shared")).unwrap();
+            fs::write(src.join("shared/cargo.toml"), target_content).unwrap();
+            fs::remove_file(src.join(".cargo/config.toml")).unwrap();
+            std::os::unix::fs::symlink("../shared/cargo.toml", src.join(".cargo/config.toml"))
+                .unwrap();
+
+            let mut manifest: harbor_rs::offload::wire::SourceManifestRequest =
+                serde_json::from_str(&f.read("manifest")).unwrap();
+            let target_digest = sha256_hex(target_content.as_bytes());
+            fs::write(root.join(&target_digest), target_content).unwrap();
+            for entry in &mut manifest.entries {
+                if entry.path == ".cargo/config.toml" {
+                    entry.kind = SourceEntryKind::Symlink;
+                    entry.sha256 = None;
+                    entry.size = 0;
+                    entry.link_target = Some("../shared/cargo.toml".to_string());
+                }
+            }
+            manifest.entries.push(SourceManifestEntry {
+                path: "shared/cargo.toml".into(),
+                kind: SourceEntryKind::File,
+                executable: false,
+                sha256: Some(target_digest),
+                size: target_content.len() as u64,
+                link_target: None,
+            });
+            manifest.entries.sort_by(|a, b| a.path.cmp(&b.path));
+            let new_digest = compute_manifest_digest(&manifest.entries).unwrap();
+            manifest.manifest_digest.clone_from(&new_digest);
+            fs::write(
+                root.join("manifest"),
+                serde_json::to_string(&manifest).unwrap(),
+            )
+            .unwrap();
+            let report = project_cargo_configs(
+                &src,
+                &src,
+                &WorkerCapacity {
+                    explicit_cli_jobs: Some(1),
+                    ..WorkerCapacity::default()
+                },
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+            f.dispatch["manifestDigest"] = json!(new_digest);
+            f.dispatch["cargoProjection"] = report.to_wire_value_checked(None).unwrap();
+            f.dispatch["operation"] = json!("cargo-check");
+            let res = f.run();
+            assert_eq!(res.state, RequestState::Succeeded);
+            assert!(
+                !fs::read_to_string(root.join("workspace/demo/.cargo/config.toml"))
+                    .unwrap()
+                    .contains("jobs = 2")
+            );
+        }
+
+        // 3. P2: `cargo run` in a workspace declaring `crate-type = ["dylib"]` is denied on
+        //    the client so Auto mode falls back locally with Cargo's dynamic library path,
+        //    while `cargo check` remains eligible.
+        {
+            let ws = tempdir().unwrap();
+            init_cargo_git_repo(ws.path());
+            fs::write(
+                ws.path().join("Cargo.toml"),
+                "[workspace]\nmembers = [\"app\", \"helper\"]\nresolver = \"2\"\n",
+            )
+            .unwrap();
+            fs::create_dir_all(ws.path().join("app/src")).unwrap();
+            fs::write(
+                ws.path().join("app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+            )
+            .unwrap();
+            fs::write(ws.path().join("app/src/main.rs"), "fn main() {}\n").unwrap();
+            fs::create_dir_all(ws.path().join("helper/src")).unwrap();
+            fs::write(
+                ws.path().join("helper/Cargo.toml"),
+                "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"dylib\"]\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.path().join("helper/src/lib.rs"),
+                "pub fn v() -> u32 { 1 }\n",
+            )
+            .unwrap();
+            let proj = project_cargo_configs(
+                ws.path(),
+                ws.path(),
+                &WorkerCapacity::default(),
+                &HarborToolchainCapabilities::default(),
+            )
+            .unwrap();
+            let err = evaluate_remote_eligibility(
+                ws.path(),
+                ws.path(),
+                "run",
+                &["-p".to_string(), "app".to_string()],
+                &BTreeMap::new(),
+                &proj,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("dylib"),
+                "expected dylib denial for cargo run, got: {err}"
+            );
+            assert!(
+                evaluate_remote_eligibility(
+                    ws.path(),
+                    ws.path(),
+                    "check",
+                    &[],
+                    &BTreeMap::new(),
+                    &proj,
+                )
+                .is_ok()
+            );
         }
     }
 }

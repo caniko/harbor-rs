@@ -438,6 +438,7 @@ pub fn evaluate_remote_eligibility(
         &canonical_root,
         &canonical_cwd,
         manifest_rel_path.as_deref(),
+        operation == OffloadOperation::CargoRun,
     )?;
 
     Ok(AuthorizedInvocation {
@@ -599,6 +600,7 @@ fn check_external_path_dependencies(
     canonical_root: &Path,
     canonical_cwd: &Path,
     manifest_rel_path: Option<&str>,
+    forbid_dylib_targets: bool,
 ) -> std::result::Result<(), RemoteDenial> {
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
@@ -634,6 +636,24 @@ fn check_external_path_dependencies(
         let Ok(doc) = raw.parse::<DocumentMut>() else {
             continue;
         };
+        if forbid_dylib_targets
+            && let Some(lib_tbl) = doc.get("lib").and_then(Item::as_table_like)
+            && let Some(crate_types) = lib_tbl
+                .get("crate-type")
+                .or_else(|| lib_tbl.get("crate_type"))
+                .and_then(Item::as_array)
+        {
+            for ct in crate_types.iter().filter_map(toml_edit::Value::as_str) {
+                if matches!(ct, "dylib" | "cdylib") {
+                    return Err(RemoteDenial::UnsupportedOperation {
+                        subcommand: "run".to_string(),
+                        reason: format!(
+                            "manifest `{rel_manifest}` declares `{ct}` target; `cargo run` requires local dynamic library search paths"
+                        ),
+                    });
+                }
+            }
+        }
         let m_dir = manifest_path.parent().unwrap_or(canonical_root);
 
         // Enqueue workspace members.

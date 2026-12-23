@@ -1652,8 +1652,29 @@ mod pod {
         for file in &report.files {
             if file.changed {
                 let dest = root.join(&file.rel_path);
-                ensure!(dest.canonicalize()? == dest, "symlink in Cargo projection");
-                write_file_atomic_nofollow(&dest, file.projected_content.as_bytes(), false, stamp)?;
+                let canonical_dest = dest.canonicalize()?;
+                ensure!(
+                    canonical_dest.starts_with(root) && canonical_dest.is_file(),
+                    "Cargo projection target escapes workspace"
+                );
+                let parent = dest
+                    .parent()
+                    .context("Cargo projection path missing parent")?;
+                let canonical_parent = parent.canonicalize()?;
+                ensure!(
+                    canonical_parent.starts_with(root) && canonical_parent.is_dir(),
+                    "Cargo projection parent escapes workspace"
+                );
+                let install_target = canonical_parent.join(
+                    dest.file_name()
+                        .context("Cargo projection path missing filename")?,
+                );
+                write_file_atomic_nofollow(
+                    &install_target,
+                    file.projected_content.as_bytes(),
+                    false,
+                    stamp,
+                )?;
             }
         }
         let config = report
@@ -1688,6 +1709,7 @@ mod pod {
     #[derive(Default)]
     struct Output {
         executables: BTreeSet<PathBuf>,
+        shared_libs: BTreeSet<String>,
         executed: BTreeSet<TestId>,
         inventory: String,
         listed: Vec<ListedNextestCase>,
@@ -1735,6 +1757,19 @@ mod pod {
                         return gateway.event(EventStreamKind::Diagnostic, &value);
                     }
                     if reason == Some("compiler-artifact") {
+                        if let Some(filenames) = value["filenames"].as_array() {
+                            for filename in filenames.iter().filter_map(Value::as_str) {
+                                let file_path = Path::new(filename);
+                                if let Some(name) = file_path.file_name().and_then(|n| n.to_str())
+                                    && (file_path
+                                        .extension()
+                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
+                                        || name.contains(".so."))
+                                {
+                                    self.shared_libs.insert(name.to_owned());
+                                }
+                            }
+                        }
                         if let Some(path) = value["executable"].as_str()
                             && value["target"]["kind"].as_array().is_some_and(|kinds| {
                                 kinds.iter().any(|k| k == "bin" || k == "example")
@@ -2322,6 +2357,7 @@ mod pod {
         paths: &WorkerPaths,
         shell: &Shell,
         job: &Dispatch,
+        shared_libs: &BTreeSet<String>,
         path: &Path,
     ) -> Result<ArtifactDescriptor> {
         let target = paths.target_dir();
@@ -2353,6 +2389,16 @@ mod pod {
         );
         let elf = inspect_elf_bytes(&bytes)?;
         ensure!(elf.is_64 && elf.little_endian, "unsupported ELF ABI");
+        if job.operation == OffloadOperation::CargoRun {
+            for needed in &elf.needed {
+                if shared_libs.contains(needed) {
+                    bail!(
+                        "refusing to publish cargo-run executable `{}`: depends on build-produced shared library `{needed}` not shipped to client",
+                        path.display()
+                    );
+                }
+            }
+        }
         let arch = match elf.machine {
             goblin::elf::header::EM_X86_64 => "x86_64",
             goblin::elf::header::EM_AARCH64 => "aarch64",
@@ -2432,7 +2478,7 @@ mod pod {
             let artifacts = output
                 .executables
                 .iter()
-                .map(|p| upload(gateway, paths, &shell, job, p))
+                .map(|p| upload(gateway, paths, &shell, job, &output.shared_libs, p))
                 .collect::<Result<Vec<_>>>()?;
             terminal.artifacts = artifacts;
         }

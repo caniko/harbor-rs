@@ -560,9 +560,38 @@ fn run_cargo_offload(
             });
         }
     };
+    // 3b. Verify root `flake.nix` and `flake.lock` exist locally BEFORE contacting the broker so
+    //     ordinary non-flake Cargo checkouts fall back locally in Auto mode cleanly.
+    for required in ["flake.nix", "flake.lock"] {
+        let candidate = workspace_root.join(required);
+        let ok = std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_file());
+        if !ok {
+            let reason = format!(
+                "locked remote dev shell requires root `{required}` as a regular tracked file"
+            );
+            if mode == EffectiveOffloadMode::Remote {
+                bail!("remote offload refused: {reason}");
+            }
+            eprintln!("harbor-rs offload: running locally ({reason})");
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &LocalDispatchMode::Standard,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                fallback_reason: Some(reason),
+                installed_artifacts: Vec::new(),
+            });
+        }
+    }
 
     let repo_id = infer_repo_id(&workspace_root);
-
     // 4. Upfront host-affinity gate for `cargo nextest run` BEFORE any reservation or source upload!
     //    Wholly host-local or unclassified repos NEVER contact the broker or upload source.
     let pre_partition: Option<TestPartitionPlan> = if authorized.operation
@@ -770,6 +799,39 @@ fn run_cargo_offload(
         }
     };
     let _ = report_omitted_untracked(&snapshot, io::stderr());
+    // Verify both locked-shell prerequisites are actually included in the approved snapshot
+    // BEFORE uploading or starting remote execution (catches untracked/omitted flake files).
+    for required in ["flake.nix", "flake.lock"] {
+        let staged_regular = snapshot
+            .entries
+            .iter()
+            .any(|e| e.path == required && e.sha256.is_some());
+        if !staged_regular {
+            client.spawn_async_cancel(request_id);
+            let reason = format!(
+                "locked remote dev shell requires tracked or included root `{required}` in snapshot"
+            );
+            if mode == EffectiveOffloadMode::Remote {
+                bail!("remote offload refused: {reason}");
+            }
+            eprintln!("harbor-rs offload: running locally ({reason})");
+            let exit_code = run_local_cargo(
+                &ctx.cargo_bin,
+                &cargo_args.subcommand,
+                &cargo_args.args,
+                &ctx.cwd,
+                &LocalDispatchMode::Standard,
+            )?;
+            return Ok(OffloadExecutionOutcome {
+                exit_code,
+                executed_remotely: false,
+                offline_fallback: false,
+                reservation_elapsed_ms,
+                fallback_reason: Some(reason),
+                installed_artifacts: Vec::new(),
+            });
+        }
+    }
 
     let approved_paths: BTreeSet<String> =
         snapshot.entries.iter().map(|e| e.path.clone()).collect();
@@ -780,7 +842,6 @@ fn run_cargo_offload(
             return Err(err);
         }
     };
-
     let manifest_req = SourceManifestRequest {
         claim_id: reservation.claim_id.clone(),
         generation: reservation.generation,
