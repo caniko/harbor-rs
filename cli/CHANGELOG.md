@@ -16,4 +16,5 @@
 - Warm workers no longer mistake public certificate fixtures in Cargo dependency sources for credentials.
 - Split nextest runs now preserve the selected profile, ignored tests and literal test names. With fail-fast disabled, host-local tests still run after remote tests fail. On Linux, cancelling the CLI also stops the local partition.
 - Offline fallback now preserves custom Cargo compiler wrappers even when the disk-only cache is available.
-- Custom compiler-wrapper overrides and file-based target specifications now stay local. Cargo compiler, wrapper and linker paths must relocate with the checkout. Forced remote builds reject incompatible settings before reserving a worker.
+- Custom compiler-wrapper overrides, target linker environment overrides and file-based target specifications now stay local. Cargo compiler, wrapper and linker paths must relocate with the checkout. Forced remote builds reject incompatible settings before reserving a worker.
+- Downloaded binaries now declare CPU requirements from the worker’s locked dev shell, including Cargo configuration created by shell hooks. Workers refuse to publish binaries built with an unmapped CPU target.
