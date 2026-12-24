@@ -1035,10 +1035,16 @@ fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
     let dir = tempdir().unwrap();
     let path = dir.path();
     let marker = path.join("cargo-ran");
-    let git = path.join("git");
-    fs::write(&git, "#!/bin/sh\nexec sleep 1\n").unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink(check_shell(path), path.join("cargo")).unwrap();
+    // BusyBox selects an applet by argv[0], so a symlink named cargo
+    // cannot stand in for /bin/sh in the Nix sandbox.
+    for (name, body) in [
+        ("git", "exec sleep 1"),
+        ("cargo", "test \"$1\" = check && : > cargo-ran"),
+    ] {
+        let file = path.join(name);
+        fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let search = format!("{}:{}", path.display(), std::env::var("PATH").unwrap());
     for mode in ["remote", "auto"] {
         let status = Command::new(std::env::current_exe().unwrap())
