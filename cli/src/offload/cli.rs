@@ -1700,10 +1700,17 @@ fn elapsed_ms(start: Instant) -> u64 {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
     use crate::offload::nextest::ListedNextestCase;
+
+    // The first argument to Cargo is "nextest". Let sh read it as a script
+    // instead of executing a freshly written file: a parallel fork can inherit
+    // its writable descriptor until exec, causing ETXTBSY on Linux.
+    fn nextest_shell(dir: &Path, script: &str) -> &'static Path {
+        fs::write(dir.join("nextest"), script).expect("write nextest fixture");
+        Path::new("/bin/sh")
+    }
 
     fn local_plan() -> TestPartitionPlan {
         let target = TestId {
@@ -1748,18 +1755,19 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let cargo = dir.path().join("cargo");
         for signal in ["INT", "TERM"] {
-            fs::write(&cargo, format!(
-                "#!/bin/sh\ntrap 'echo received; exit 0' {signal}\nkill -{signal} \"$PPID\"\nsleep 1\nexit 42\n"
-            )).unwrap();
-            fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+            let cargo = nextest_shell(
+                dir.path(),
+                &format!(
+                    "trap 'echo received; exit 0' {signal}\nkill -{signal} \"$PPID\"\nsleep 1\nexit 42\n"
+                ),
+            );
             let cancelled = Arc::new(AtomicBool::new(false));
             let _guard = crate::offload::SignalGuards::install(&cancelled).unwrap();
             let mut stdout = Vec::new();
             let err = execute_local_nextest_partition_with(
                 &local_plan(),
-                &cargo,
+                cargo,
                 &["run".to_owned()],
                 dir.path(),
                 &cancelled,
@@ -1775,20 +1783,16 @@ mod tests {
     #[test]
     fn local_nextest_partition_relays_stdout_and_stderr_while_parsing_ids() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cargo = dir.path().join("fake-cargo");
         let args_log = dir.path().join("args.log");
         let stdout_suite = r#"{"type":"suite","event":"started","test_count":1}"#;
         let stdout_test = r#"{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}"#;
         let stderr_line = "local nextest diagnostics";
-        fs::write(
-            &cargo,
-            format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" > '{}'\nprintf '%s\\n' '{stdout_suite}' '{stdout_test}'\nprintf '%s\\n' '{stderr_line}' >&2\n",
-                args_log.display()
+        let cargo = nextest_shell(
+            dir.path(),
+            &format!(
+                "set -eu\nprintf '%s\\n' \"$0 $*\" > args.log\nprintf '%s\\n' '{stdout_suite}' '{stdout_test}'\nprintf '%s\\n' '{stderr_line}' >&2\n"
             ),
-        )
-        .expect("write fake cargo");
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod fake cargo");
+        );
 
         let plan = local_plan();
 
@@ -1797,7 +1801,7 @@ mod tests {
         let mut relayed_stderr = Vec::new();
         let (executed, exit_code) = execute_local_nextest_partition_with(
             &plan,
-            &cargo,
+            cargo,
             &orig_args,
             dir.path(),
             &AtomicBool::new(false),
