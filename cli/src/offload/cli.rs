@@ -649,11 +649,15 @@ fn run_cargo_offload(
                 if mode == EffectiveOffloadMode::Remote {
                     bail!("remote offload refused: {reason}");
                 }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                #[cfg(target_os = "linux")]
+                let _sig_guards = super::SignalGuards::install(&cancelled)?;
                 let (executed_local, local_exit) = execute_local_nextest_partition(
                     &plan,
                     &ctx.cargo_bin,
                     &cargo_args.args,
                     &ctx.cwd,
+                    &cancelled,
                 )?;
                 let rec =
                     reconcile_partitions(&plan, &BTreeSet::new(), &executed_local, 0, local_exit)?;
@@ -936,52 +940,32 @@ fn run_cargo_offload(
         projection.worker_jobs,
     );
 
-    let test_filter = if authorized.operation == OffloadOperation::CargoNextest
-        && !nextest_compile_only
-    {
-        if let Some(plan) = &pre_partition {
-            let mut payload = plan.remote_filter_payload();
-            if let Some(expr) = TestPartitionPlan::build_nextest_filter_expr(&plan.remote_tests) {
-                let intersected = intersect_nextest_filterset(&remote_argv, &expr);
-                remote_argv = intersected.argv;
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "effectiveFilterExpr".to_string(),
-                        serde_json::Value::String(intersected.combined_expr),
-                    );
-                    if let Some(user_expr) = intersected.user_filter_expr {
-                        obj.insert(
-                            "userFilterExpr".to_string(),
-                            serde_json::Value::String(user_expr),
-                        );
-                    }
-                }
+    let test_filter =
+        if authorized.operation == OffloadOperation::CargoNextest && !nextest_compile_only {
+            let (mut payload, restriction) = if let Some(plan) = &pre_partition {
+                (plan.remote_filter_payload(), "filterExpr")
+            } else {
+                let payload = serde_json::json!({
+                    "policyVersion": ctx.affinity_policy.version,
+                    "repoId": repo_id,
+                    "ignoredPolicy": parse_ignored_policy(&cargo_args.args),
+                    "excludeExpr": ctx.affinity_policy.hard_local_deny_filter_expr(),
+                });
+                (payload, "excludeExpr")
+            };
+            let expr = payload[restriction]
+                .as_str()
+                .context("missing nextest partition filter")?;
+            let intersected = intersect_nextest_filterset(&remote_argv, expr);
+            remote_argv = intersected.argv;
+            payload["effectiveFilterExpr"] = serde_json::Value::String(intersected.combined_expr);
+            if let Some(user_expr) = intersected.user_filter_expr {
+                payload["userFilterExpr"] = serde_json::Value::String(user_expr);
             }
             Some(payload)
         } else {
-            let deny_expr = ctx.affinity_policy.hard_local_deny_filter_expr();
-            let intersected = intersect_nextest_filterset(&remote_argv, &deny_expr);
-            remote_argv = intersected.argv;
-            let mut payload = serde_json::json!({
-                "policyVersion": ctx.affinity_policy.version,
-                "repoId": repo_id,
-                "ignoredPolicy": parse_ignored_policy(&cargo_args.args),
-                "excludeExpr": deny_expr,
-                "effectiveFilterExpr": intersected.combined_expr,
-            });
-            if let Some(user_expr) = intersected.user_filter_expr
-                && let Some(obj) = payload.as_object_mut()
-            {
-                obj.insert(
-                    "userFilterExpr".to_string(),
-                    serde_json::Value::String(user_expr),
-                );
-            }
-            Some(payload)
-        }
-    } else {
-        None
-    };
+            None
+        };
 
     let mut outputs = Vec::new();
     if authorized.operation == OffloadOperation::CargoRun {
@@ -1134,6 +1118,7 @@ fn run_cargo_offload(
                     &ctx.cargo_bin,
                     &cargo_args.args,
                     &ctx.cwd,
+                    &cancel_flag,
                 )?;
                 let reconciliation = reconcile_partitions(
                     &plan,
@@ -1564,6 +1549,7 @@ fn execute_local_nextest_partition(
     cargo_bin: &Path,
     orig_nextest_args: &[String],
     cwd: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<(BTreeSet<TestId>, i32)> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -1572,6 +1558,7 @@ fn execute_local_nextest_partition(
         cargo_bin,
         orig_nextest_args,
         cwd,
+        cancelled,
         &mut stdout,
         &mut stderr,
     )
@@ -1582,6 +1569,7 @@ fn execute_local_nextest_partition_with(
     cargo_bin: &Path,
     orig_nextest_args: &[String],
     cwd: &Path,
+    cancelled: &AtomicBool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(BTreeSet<TestId>, i32)> {
@@ -1629,26 +1617,80 @@ fn execute_local_nextest_partition_with(
     ];
     local_args.splice(insert_pos..insert_pos, injected);
 
-    let out = Command::new(cargo_bin)
+    let mut command = Command::new(cargo_bin);
+    command
         .current_dir(cwd)
         .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
         .arg("nextest")
-        .args(&local_args)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to run local nextest partition via `{}`",
-                cargo_bin.display()
-            )
-        })?;
+        .args(&local_args);
+    #[cfg(target_os = "linux")]
+    let result = local_nextest_output(&mut command, cancelled);
+    #[cfg(not(target_os = "linux"))]
+    let result = command.output();
+    let out = result.with_context(|| {
+        format!(
+            "failed to run local nextest partition via `{}`",
+            cargo_bin.display()
+        )
+    })?;
 
     let stdout_str = String::from_utf8_lossy(&out.stdout);
     let _ = stderr.write_all(&out.stderr);
     let _ = stdout.write_all(&out.stdout);
     let _ = stdout.flush();
+    if cancelled.load(Ordering::SeqCst) {
+        bail!("local nextest partition cancelled by signal");
+    }
     let observed =
         parse_nextest_libtest_json_executed_with_inventory(&stdout_str, &plan.listed_cases);
     Ok((observed, out.status.code().unwrap_or(1)))
+}
+
+#[cfg(target_os = "linux")]
+fn local_nextest_output(
+    command: &mut Command,
+    cancelled: &AtomicBool,
+) -> io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Output, Stdio};
+
+    let signals = super::ChildSignals::new()?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "nextest cancelled",
+        ));
+    }
+    // Cargo and its test runner share a private group. Drain both pipes
+    // concurrently while the parent relays signals and owns child reaping.
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else {
+        unreachable!("both nextest streams are piped");
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = std::thread::scope(|scope| {
+        let read_out = scope.spawn(|| out.read_to_end(&mut stdout));
+        let read_err = scope.spawn(|| err.read_to_end(&mut stderr));
+        let status = signals.wait(&mut child, rustix::process::kill_process_group);
+        for reader in [read_out, read_err] {
+            reader
+                .join()
+                .map_err(|_| io::Error::other("nextest reader panicked"))??;
+        }
+        status
+    })?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
@@ -1662,6 +1704,73 @@ mod tests {
 
     use super::*;
     use crate::offload::nextest::ListedNextestCase;
+
+    fn local_plan() -> TestPartitionPlan {
+        let target = TestId {
+            binary_id: "queryfabric::unit".to_string(),
+            test_name: "dbus_session".to_string(),
+        };
+        let local_tests = BTreeSet::from([target.clone()]);
+        let listed = vec![ListedNextestCase {
+            id: target,
+            package_name: "queryfabric".to_string(),
+            binary_name: "unit".to_string(),
+            ignored: false,
+            filter_matches: true,
+        }];
+        TestPartitionPlan {
+            policy_version: 1,
+            repo_id: "caniko/queryfabric".to_string(),
+            requested_inventory: local_tests.clone(),
+            remote_tests: BTreeSet::new(),
+            local_tests,
+            blocked_tests: Vec::new(),
+            classifications: BTreeMap::new(),
+            listed_cases: listed,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_nextest_cancellation_overrides_success() {
+        // Isolate process-wide signal handlers from the other tests.
+        const CHILD: &str = "HARBOR_TEST_NEXTEST_SIGNAL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "offload::cli::tests::local_nextest_cancellation_overrides_success",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = dir.path().join("cargo");
+        for signal in ["INT", "TERM"] {
+            fs::write(&cargo, format!(
+                "#!/bin/sh\ntrap 'echo received; exit 0' {signal}\nkill -{signal} \"$PPID\"\nsleep 1\nexit 42\n"
+            )).unwrap();
+            fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _guard = crate::offload::SignalGuards::install(&cancelled).unwrap();
+            let mut stdout = Vec::new();
+            let err = execute_local_nextest_partition_with(
+                &local_plan(),
+                &cargo,
+                &["run".to_owned()],
+                dir.path(),
+                &cancelled,
+                &mut stdout,
+                &mut io::sink(),
+            )
+            .unwrap_err();
+            assert_eq!(stdout, b"received\n", "{signal}");
+            assert!(err.to_string().contains("cancelled by signal"));
+        }
+    }
 
     #[test]
     fn local_nextest_partition_relays_stdout_and_stderr_while_parsing_ids() {
@@ -1681,28 +1790,7 @@ mod tests {
         .expect("write fake cargo");
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod fake cargo");
 
-        let target = TestId {
-            binary_id: "queryfabric::unit".to_string(),
-            test_name: "dbus_session".to_string(),
-        };
-        let local_tests = BTreeSet::from([target.clone()]);
-        let listed = vec![ListedNextestCase {
-            id: target.clone(),
-            package_name: "queryfabric".to_string(),
-            binary_name: "unit".to_string(),
-            ignored: false,
-            filter_matches: true,
-        }];
-        let plan = TestPartitionPlan {
-            policy_version: 1,
-            repo_id: "caniko/queryfabric".to_string(),
-            requested_inventory: local_tests.clone(),
-            remote_tests: BTreeSet::new(),
-            local_tests,
-            blocked_tests: Vec::new(),
-            classifications: BTreeMap::new(),
-            listed_cases: listed,
-        };
+        let plan = local_plan();
 
         let orig_args = vec!["run".to_string(), "--message-format=human".to_string()];
         let mut relayed_stdout = Vec::new();
@@ -1712,13 +1800,14 @@ mod tests {
             &cargo,
             &orig_args,
             dir.path(),
+            &AtomicBool::new(false),
             &mut relayed_stdout,
             &mut relayed_stderr,
         )
         .expect("local nextest partition must execute");
 
         assert_eq!(exit_code, 0);
-        assert!(executed.contains(&target));
+        assert_eq!(executed, plan.local_tests);
         assert_eq!(
             String::from_utf8(relayed_stdout).expect("utf8 stdout"),
             format!("{stdout_suite}\n{stdout_test}\n"),

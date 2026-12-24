@@ -485,6 +485,51 @@ fn nextest_config_must_be_reproducible_from_the_snapshot() {
 }
 
 #[test]
+fn nextest_profile_respects_explicit_flags_and_the_test_separator() {
+    let repo = tempdir().unwrap();
+    init_cargo_git_repo(repo.path());
+    let projection = project_cargo_configs(
+        repo.path(),
+        repo.path(),
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    let env = BTreeMap::from([("NEXTEST_PROFILE".to_owned(), "ci".to_owned())]);
+    let remote = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        evaluate_remote_eligibility(
+            repo.path(),
+            repo.path(),
+            "nextest",
+            &args,
+            &env,
+            &projection,
+        )
+        .unwrap()
+        .remote_argv
+    };
+    assert_eq!(
+        remote(&["run", "--cargo-profile=dev", "--", "--profile=tail"]),
+        [
+            "run",
+            "--cargo-profile=dev",
+            "--profile=ci",
+            "--",
+            "--profile=tail"
+        ]
+    );
+    for args in [
+        vec!["run", "--profile", "quick"],
+        vec!["run", "--profile=quick"],
+        vec!["run", "-P", "quick"],
+        vec!["run", "-Pquick"],
+    ] {
+        assert_eq!(remote(&args), args);
+    }
+}
+
+#[test]
 fn cargo_env_checks_effective_defaults_without_exposing_caller_values() {
     use harbor_rs::offload::cargo_config::project_cargo_configs_with_env;
     let repo = tempdir().unwrap();
@@ -1944,6 +1989,40 @@ split-debuginfo = "unpacked"
 // ===========================================================================
 // 4. Nextest Partition Reconciliation, Diagnostics Rewrite & Verified ELF Execution
 // ===========================================================================
+
+#[test]
+fn nextest_filtersets_treat_data_driven_names_as_literals() {
+    use harbor_rs::offload::nextest::TestPartitionPlan;
+    let listed = parse_nextest_list_json(
+        &serde_json::json!({
+            "rust-suites": {
+                "pkg::suite,a)": {"testcases":{
+                    r"dbus_case::fixtures/a,b.json": {},
+                    r"case) | all() \file": {}
+                }}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut fixtures = StaticFixtureProbe::default();
+    fixtures.available.insert(LocalFixtureKind::Dbus);
+    let plan = partition_nextest_inventory(
+        "github.com/caniko/queryfabric",
+        &listed,
+        IgnoredPolicy::Default,
+        &HostAffinityPolicy::embedded_v1(),
+        &fixtures,
+    );
+    let remote = plan.remote_filter_payload();
+    let selector = r"binary_id(=pkg::suite\,a\)) & test(=case\) | all(\) \\file)";
+    assert_eq!(remote["selectors"][0]["filterExpr"], selector);
+    assert_eq!(remote["filterExpr"], format!("({selector})"));
+    assert_eq!(
+        TestPartitionPlan::build_nextest_filter_expr(&plan.local_tests).as_deref(),
+        Some(r"(binary_id(=pkg::suite\,a\)) & test(=dbus_case::fixtures/a\,b.json))")
+    );
+}
 
 #[test]
 fn nextest_host_affinity_partitioning_reconciliation_and_blocked_fixtures() {
@@ -5603,8 +5682,8 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
         {
             let mut f = Fixture::new();
             let root = f.dir.path();
-            // Replace src/main.rs with both a portable test and a systemd host-local test.
-            let new_main = "fn main() {}\n#[test] fn portable() {}\n#[test] fn systemd_only() {}\n";
+            // Both partitions have a normal and an ignored test.
+            let new_main = "fn main() {}\n#[test] fn portable() {}\n#[test] fn systemd_only() {}\n#[test] #[ignore] fn slow() {}\n#[test] #[ignore] fn systemd_slow() {}\n";
             let new_digest = sha256_hex(new_main.as_bytes());
             fs::write(root.join(&new_digest), new_main).unwrap();
             let mut manifest: Value =
@@ -5656,6 +5735,39 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
             let executed = report["executedRemote"].as_array().unwrap();
             assert_eq!(executed.len(), 1);
             assert_eq!(executed[0]["testName"], "portable");
+            for (selection, expected) in [
+                (vec!["--run-ignored", "all"], IgnoredPolicy::All),
+                (vec!["--run-ignored=only"], IgnoredPolicy::IgnoredOnly),
+                (vec!["--", "--ignored"], IgnoredPolicy::IgnoredOnly),
+                (vec!["--", "--include-ignored"], IgnoredPolicy::All),
+            ] {
+                let mut argv = intersected.argv.clone();
+                argv.extend(selection.into_iter().map(str::to_owned));
+                let ignored = harbor_rs::offload::nextest::parse_ignored_policy(&argv);
+                assert_eq!(ignored, expected);
+                f.dispatch["argv"] = json!(argv);
+                let report = f.run().report_json.unwrap();
+                let cases =
+                    parse_nextest_list_json(report["nextestListJson"].as_str().unwrap()).unwrap();
+                let selected: BTreeSet<_> = cases
+                    .iter()
+                    .filter(|case| case.filter_matches)
+                    .map(|case| case.id.test_name.as_str())
+                    .collect();
+                let mut wanted = BTreeSet::from(["slow", "systemd_slow"]);
+                if expected == IgnoredPolicy::All {
+                    wanted.extend(["portable", "systemd_only"]);
+                }
+                assert_eq!(selected, wanted);
+                let executed: BTreeSet<_> = report["executedRemote"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|case| case["testName"].as_str().unwrap())
+                    .collect();
+                wanted.retain(|name| !name.starts_with("systemd"));
+                assert_eq!(executed, wanted);
+            }
         }
 
         // 3. P2: reject absolute dependency paths even when inside workspace root.

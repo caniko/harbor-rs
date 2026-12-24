@@ -18,6 +18,33 @@ pub struct TestId {
     pub test_name: String,
 }
 
+impl TestId {
+    fn push_filter(&self, out: &mut String) {
+        out.push_str("binary_id(=");
+        push_matcher_value(out, &self.binary_id);
+        out.push_str(") & test(=");
+        push_matcher_value(out, &self.test_name);
+        out.push(')');
+    }
+}
+
+// Nextest equality matchers use filterset escapes, not shell or regex quoting.
+fn push_matcher_value(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '\\' | ')' | ',' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\u{0}"),
+            _ => out.push(ch),
+        }
+    }
+}
+
 /// Execution affinity classification for one test case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -402,28 +429,35 @@ pub enum IgnoredPolicy {
 /// Parse the active `--run-ignored` policy from `cargo nextest run` arguments.
 #[must_use]
 pub fn parse_ignored_policy(args: &[String]) -> IgnoredPolicy {
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--" {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            // Nextest also accepts libtest's ignored selection after `--`.
+            while let Some(option) = args.next() {
+                match option {
+                    "--ignored" => return IgnoredPolicy::IgnoredOnly,
+                    "--include-ignored" => return IgnoredPolicy::All,
+                    "--skip" => {
+                        args.next();
+                    }
+                    "--" => break,
+                    _ => {}
+                }
+            }
             break;
         }
-        if a == "--run-ignored" {
-            if let Some(val) = args.get(i + 1) {
-                return match val.as_str() {
-                    "only" | "ignored-only" => IgnoredPolicy::IgnoredOnly,
-                    "all" => IgnoredPolicy::All,
-                    _ => IgnoredPolicy::Default,
-                };
-            }
-        } else if let Some(val) = a.strip_prefix("--run-ignored=") {
-            return match val {
+        let selection = if arg == "--run-ignored" {
+            args.next()
+        } else {
+            arg.strip_prefix("--run-ignored=")
+        };
+        if let Some(value) = selection {
+            return match value {
                 "only" | "ignored-only" => IgnoredPolicy::IgnoredOnly,
                 "all" => IgnoredPolicy::All,
                 _ => IgnoredPolicy::Default,
             };
         }
-        i += 1;
     }
     IgnoredPolicy::Default
 }
@@ -774,13 +808,12 @@ impl TestPartitionPlan {
             .remote_tests
             .iter()
             .map(|t| {
+                let mut filter = String::new();
+                t.push_filter(&mut filter);
                 serde_json::json!({
                     "binaryId": t.binary_id,
                     "testName": t.test_name,
-                    "filterExpr": format!(
-                        "binary_id(={}) & test(={})",
-                        t.binary_id, t.test_name
-                    ),
+                    "filterExpr": filter,
                 })
             })
             .collect();
@@ -801,11 +834,16 @@ impl TestPartitionPlan {
         if tests.is_empty() {
             return None;
         }
-        let clauses: Vec<String> = tests
-            .iter()
-            .map(|t| format!("(binary_id(={}) & test(={}))", t.binary_id, t.test_name))
-            .collect();
-        Some(clauses.join(" | "))
+        let mut expr = String::new();
+        for test in tests {
+            if !expr.is_empty() {
+                expr.push_str(" | ");
+            }
+            expr.push('(');
+            test.push_filter(&mut expr);
+            expr.push(')');
+        }
+        Some(expr)
     }
 }
 

@@ -287,12 +287,18 @@ pub fn evaluate_remote_eligibility(
     let mut target_triples = Vec::new();
     let mut manifest_rel_path = None;
     let mut nextest_config_rel_path = None;
+    let mut nextest_profile = env_vars.get("NEXTEST_PROFILE");
     let mut rewritten_cargo_args = Vec::with_capacity(cargo_args_slice.len());
     let mut idx = 0usize;
     while idx < cargo_args_slice.len() {
         let arg = &cargo_args_slice[idx];
         if operation == OffloadOperation::CargoNextest {
             let flag = arg.split('=').next().unwrap_or(arg);
+            // Both list and run need the same profile default-filter. An
+            // explicit CLI profile takes precedence over NEXTEST_PROFILE.
+            if flag == "--profile" || arg.starts_with("-P") {
+                nextest_profile = None;
+            }
             if flag == "--config-file" {
                 let invalid = || RemoteDenial::ForbiddenFlag {
                     flag: flag.to_owned(),
@@ -435,6 +441,11 @@ pub fn evaluate_remote_eligibility(
         }
         rewritten_cargo_args.push(arg.clone());
         idx += 1;
+    }
+    if operation == OffloadOperation::CargoNextest
+        && let Some(profile) = nextest_profile
+    {
+        rewritten_cargo_args.push(format!("--profile={profile}"));
     }
 
     if operation == OffloadOperation::CargoRun {

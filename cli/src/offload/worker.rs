@@ -2885,7 +2885,6 @@ mod pod {
                     | "--retries"
                     | "--flaky-result"
                     | "--max-fail"
-                    | "--run-ignored"
                     | "--status-level"
                     | "--final-status-level"
                     | "--failure-output"

@@ -838,18 +838,14 @@ pub(super) fn execute_unless_cancelled(
     cargo_env: &BTreeMap<String, String>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<i32> {
-    #[cfg(target_os = "linux")]
-    use signal_hook::consts::{SIGCHLD, SIGINT, SIGTERM};
     if artifact.elf.is_none() && cfg!(target_os = "linux") {
         bail!(
             "refusing to execute unverified non-ELF artifact `{}`",
             artifact.installed_path.display()
         );
     }
-    // Register before spawning so a fast child exit or a parent-only signal
-    // cannot be lost between spawn and wait. The iterator owns its registrations.
     #[cfg(target_os = "linux")]
-    let mut signals = signal_hook::iterator::Signals::new([SIGCHLD, SIGINT, SIGTERM])?;
+    let signals = super::ChildSignals::new()?;
     let mut attempt = 0u32;
     let mut child = loop {
         // The remote handler covers download and verification. Check only
@@ -878,26 +874,7 @@ pub(super) fn execute_unless_cancelled(
         }
     };
     #[cfg(target_os = "linux")]
-    let status = loop {
-        use rustix::process::{Pid, Signal, kill_process};
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        // SIGCHLD wakes us to recheck this child. Until reaped its PID
-        // cannot be reused, even if it exits while we forward a signal.
-        for sig in signals.wait() {
-            let signal = match sig {
-                SIGINT => Signal::INT,
-                SIGTERM => Signal::TERM,
-                _ => continue,
-            };
-            if let Err(err) = kill_process(Pid::from_child(&child), signal)
-                && err != rustix::io::Errno::SRCH
-            {
-                return Err(err).context("forward signal to verified artifact");
-            }
-        }
-    };
+    let status = signals.wait(&mut child, rustix::process::kill_process)?;
     #[cfg(not(target_os = "linux"))]
     let status = child.wait()?;
     Ok(status.code().unwrap_or(1))
