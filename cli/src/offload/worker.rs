@@ -1404,6 +1404,10 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 pub(super) use pod::run;
 
 #[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use pod::exec_artifact_build;
+
+#[cfg(target_os = "linux")]
 mod pod {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File};
@@ -1435,6 +1439,7 @@ mod pod {
     use crate::offload::cargo_config::{
         CargoProjectionReport, HarborToolchainCapabilities, WorkerCapacity,
         default_native_linux_triple, project_cargo_configs, read_regular_file_bounded,
+        shell_cargo_configs,
     };
     use crate::offload::cli::WorkerArgs;
     use crate::offload::nextest::{
@@ -1947,7 +1952,6 @@ mod pod {
         cwd: PathBuf,
         env: BTreeMap<String, String>,
         argv: Vec<String>,
-        cargo_configs: Vec<String>,
     }
 
     fn verified_projection(
@@ -2188,17 +2192,19 @@ mod pod {
             cwd,
             env: shell.env,
             argv,
-            cargo_configs: report
-                .files
-                .into_iter()
-                .map(|f| f.projected_content)
-                .collect(),
         })
     }
+
+    // The artifact architecture is known only after inspecting the ELF. A null
+    // entry means this architecture has an unmapped CPU requirement, not none.
+    type ShellCpu = BTreeMap<String, Option<Vec<String>>>;
+    const CPU_REPORT: &str = "\x1eharbor-worker-cpu-v1:";
 
     #[derive(Default)]
     struct Output {
         executables: BTreeSet<PathBuf>,
+        expect_cpu_report: bool,
+        shell_cpu: Option<ShellCpu>,
         shared_libs: BTreeSet<String>,
         executed: BTreeSet<TestId>,
         inventory: String,
@@ -2223,6 +2229,17 @@ mod pod {
                     );
                     self.inventory.push_str(&line);
                     self.inventory.push('\n');
+                    return Ok(());
+                }
+                if self.expect_cpu_report
+                    && let Some((prefix, report)) = line.split_once(CPU_REPORT)
+                {
+                    ensure!(self.shell_cpu.is_none(), "duplicate worker CPU report");
+                    self.shell_cpu =
+                        Some(serde_json::from_str(report).context("invalid worker CPU report")?);
+                    if !prefix.is_empty() {
+                        gateway.event(stream, &Value::String(prefix.to_owned()))?;
+                    }
                     return Ok(());
                 }
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
@@ -2774,7 +2791,7 @@ mod pod {
     // including nix develop and all build descendants, must never see it.
     // Use an inherited kernel restriction; a missing Landlock ABI or
     // setpriv is a launch failure, not permission to run unrestricted.
-    fn isolated_nix(paths: &WorkerPaths, token: &Path) -> Result<Command> {
+    fn isolated_nix(paths: &WorkerPaths, token: &Path, helper: Option<&Path>) -> Result<Command> {
         let token = fs::canonicalize(token)?;
         let nix = fs::canonicalize(which::which("nix")?)?;
         let mut cmd = Command::new("setpriv");
@@ -2802,12 +2819,61 @@ mod pod {
             cmd.arg("--landlock-rule")
                 .arg(format!("path-beneath:{rights}:{}", root.display()));
         }
-        ensure!(token != nix, "worker token cannot be the build executable");
-        cmd.arg("--landlock-rule")
-            .arg(format!("path-beneath:read-file:{}", nix.display()));
+        // A local build of the worker may live outside /nix. Allow only the
+        // executable itself, never its parent directory or the gateway token.
+        for executable in [nix.as_path()].into_iter().chain(helper) {
+            ensure!(
+                token != executable,
+                "worker token cannot be the build executable"
+            );
+            cmd.arg("--landlock-rule")
+                .arg(format!("path-beneath:read-file:{}", executable.display()));
+        }
         cmd.arg("--").arg(nix);
         Ok(cmd)
     }
+
+    fn publishes_artifacts(job: &Dispatch) -> bool {
+        job.operation == OffloadOperation::CargoRun
+            || (!job.operation.forbids_artifacts() && !job.outputs.is_empty())
+    }
+
+    // This runs under the same Landlock rules and in the same nix develop
+    // invocation as Cargo. Never send shell variables or config text upstream.
+    pub fn exec_artifact_build(args: &[std::ffi::OsString]) -> Result<()> {
+        let configs = shell_cargo_configs()?;
+        let mut env = BTreeMap::new();
+        for (key, value) in std::env::vars_os() {
+            let Some(name) = key.to_str() else { continue };
+            if ARTIFACT_ARCHES
+                .iter()
+                .any(|arch| env_rustflags_key_applies_to_arch(name, arch))
+            {
+                env.insert(
+                    name.to_owned(),
+                    value
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("non-UTF-8 rustflags"))?,
+                );
+            }
+        }
+        let mut report = ShellCpu::new();
+        for arch in ARTIFACT_ARCHES {
+            // A valid flag on one architecture can be unmapped on the other.
+            report.insert(
+                arch.to_owned(),
+                derive_rustflags_cpu_features(arch, &configs, &env).ok(),
+            );
+        }
+        writeln!(
+            io::stdout().lock(),
+            "{CPU_REPORT}{}",
+            serde_json::to_string(&report)?
+        )?;
+        Err(Command::new("cargo").arg("build").args(args).exec()).context("exec cargo build")
+    }
+
+    const ARTIFACT_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
 
     fn cargo_command(
         paths: &WorkerPaths,
@@ -2816,7 +2882,10 @@ mod pod {
         job: &Dispatch,
         listing: bool,
     ) -> Result<Command> {
-        let mut cmd = isolated_nix(paths, token)?;
+        let helper = publishes_artifacts(job)
+            .then(std::env::current_exe)
+            .transpose()?;
+        let mut cmd = isolated_nix(paths, token, helper.as_deref())?;
         cmd.current_dir(&shell.cwd)
             .env_clear()
             .envs(&shell.env)
@@ -2833,24 +2902,27 @@ mod pod {
         if nextest {
             cmd.arg("NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1");
         }
-        cmd.arg("cargo");
         let mut args = shell.argv.iter();
         match job.operation {
             OffloadOperation::CargoBuild | OffloadOperation::CargoRun => {
-                cmd.arg("build");
+                if let Some(helper) = helper {
+                    cmd.arg(helper).args(["worker-build", "--"]);
+                } else {
+                    cmd.args(["cargo", "build"]);
+                }
             }
             OffloadOperation::CargoCheck => {
-                cmd.arg("check");
+                cmd.args(["cargo", "check"]);
             }
             OffloadOperation::CargoClippy => {
-                cmd.arg("clippy");
+                cmd.args(["cargo", "clippy"]);
             }
             OffloadOperation::CargoNextest => {
                 ensure!(
                     args.next().is_some_and(|s| s == "run"),
                     "expected nextest run"
                 );
-                cmd.args(["nextest", if listing { "list" } else { "run" }]);
+                cmd.args(["cargo", "nextest", if listing { "list" } else { "run" }]);
             }
         }
         cmd.arg("--locked");
@@ -3046,14 +3118,11 @@ mod pod {
 
     fn collect_effective_rustflags(
         arch: &str,
-        cargo_configs: &[String],
+        cargo_configs: &[toml_edit::DocumentMut],
         env: &BTreeMap<String, String>,
-    ) -> Result<Vec<String>> {
+    ) -> Vec<String> {
         let mut flags = Vec::new();
-        for content in cargo_configs {
-            let doc = content
-                .parse::<toml_edit::DocumentMut>()
-                .context("parse projected Cargo config while deriving CPU requirements")?;
+        for doc in cargo_configs {
             if let Some(rf) = doc
                 .get("build")
                 .and_then(toml_edit::Item::as_table_like)
@@ -3090,7 +3159,7 @@ mod pod {
                 push_env_rustflags(key, value, &mut flags);
             }
         }
-        Ok(flags)
+        flags
     }
 
     fn map_target_cpu_features(arch: &str, raw_cpu: &str) -> Result<&'static [&'static str]> {
@@ -3183,10 +3252,10 @@ mod pod {
 
     fn derive_rustflags_cpu_features(
         arch: &str,
-        cargo_configs: &[String],
+        cargo_configs: &[toml_edit::DocumentMut],
         env: &BTreeMap<String, String>,
     ) -> Result<Vec<String>> {
-        let flags = collect_effective_rustflags(arch, cargo_configs, env)?;
+        let flags = collect_effective_rustflags(arch, cargo_configs, env);
         let mut features = BTreeSet::new();
         let mut iter = flags.iter();
         while let Some(flag) = iter.next() {
@@ -3290,9 +3359,8 @@ mod pod {
     fn upload(
         gateway: &Gateway<'_>,
         paths: &WorkerPaths,
-        shell: &Shell,
         job: &Dispatch,
-        shared_libs: &BTreeSet<String>,
+        output: &Output,
         path: &Path,
     ) -> Result<ArtifactDescriptor> {
         let target = paths.target_dir();
@@ -3330,7 +3398,7 @@ mod pod {
         ensure!(elf.is_64 && elf.little_endian, "unsupported ELF ABI");
         if job.operation == OffloadOperation::CargoRun {
             for needed in &elf.needed {
-                if shared_libs.contains(needed) {
+                if output.shared_libs.contains(needed) {
                     bail!(
                         "refusing to publish cargo-run executable `{}`: depends on build-produced shared library `{needed}` not shipped to client",
                         path.display()
@@ -3343,6 +3411,13 @@ mod pod {
             goblin::elf::header::EM_AARCH64 => "aarch64",
             _ => bail!("unsupported ELF architecture"),
         };
+        let required = output
+            .shell_cpu
+            .as_ref()
+            .context("missing CPU report from locked dev shell")?
+            .get(arch)
+            .and_then(Option::as_ref)
+            .context("refusing to publish artifact with unmapped target-cpu or target-feature")?;
         let descriptor = ArtifactDescriptor {
             name: rel
                 .file_name()
@@ -3356,11 +3431,7 @@ mod pod {
             nix_store_requisites: elf.nix_store_roots.into_iter().collect(),
             system: Some(format!("{arch}-linux")),
             arch: Some(arch.to_owned()),
-            required_cpu_features: cpu_features(
-                &bytes,
-                &job.required_cpu_features,
-                &derive_rustflags_cpu_features(arch, &shell.cargo_configs, &shell.env)?,
-            )?,
+            required_cpu_features: cpu_features(&bytes, &job.required_cpu_features, required)?,
             // Only the gateway can attest the request principal.
             owner: None,
             signature: None,
@@ -3395,6 +3466,7 @@ mod pod {
         });
         let shell = prepare(paths, job, stamp)?;
         let mut output = Output {
+            expect_cpu_report: publishes_artifacts(job),
             consume_internal_cargo_json: job.operation == OffloadOperation::CargoRun
                 && explicit_json_message_format(&shell.argv).is_none(),
             quiet_cargo_run: job.operation == OffloadOperation::CargoRun
@@ -3424,9 +3496,7 @@ mod pod {
                 })
             });
         }
-        let should_publish_artifacts = job.operation == OffloadOperation::CargoRun
-            || (!job.operation.forbids_artifacts() && !job.outputs.is_empty());
-        if exit == 0 && should_publish_artifacts {
+        if exit == 0 && output.expect_cpu_report {
             ensure!(
                 job.operation != OffloadOperation::CargoRun || !output.executables.is_empty(),
                 "cargo run produced no executable"
@@ -3434,7 +3504,7 @@ mod pod {
             let artifacts = output
                 .executables
                 .iter()
-                .map(|p| upload(gateway, paths, &shell, job, &output.shared_libs, p))
+                .map(|p| upload(gateway, paths, job, &output, p))
                 .collect::<Result<Vec<_>>>()?;
             terminal.artifacts = artifacts;
         }

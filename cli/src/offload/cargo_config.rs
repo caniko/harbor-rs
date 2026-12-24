@@ -824,6 +824,55 @@ fn probe_dir_for_cargo_config(dir: &Path) -> ExternalConfigProbe {
     }
 }
 
+/// Inspect the files Cargo can actually load after the shell hook has run.
+/// Keep all reads inside the build sandbox, including generated config includes.
+#[cfg(target_os = "linux")]
+pub(super) fn shell_cargo_configs() -> Result<Vec<DocumentMut>> {
+    let cwd = std::env::current_dir()?;
+    let home = std::env::var_os("CARGO_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    let mut pending = Vec::new();
+    for dir in cwd.ancestors().map(|p| p.join(".cargo")).chain(home) {
+        match probe_dir_for_cargo_config(&dir) {
+            ExternalConfigProbe::Absent => {}
+            ExternalConfigProbe::Present { path, .. } => pending.push(path),
+            ExternalConfigProbe::Unreadable { reason, .. } => bail!("{reason}"),
+        }
+    }
+
+    let mut configs = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut remaining = MAX_CARGO_CONFIG_BYTES;
+    while let Some(path) = pending.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        anyhow::ensure!(visited.len() <= 128, "too many Cargo config includes");
+        let text = read_regular_file_bounded(&path, remaining)?;
+        remaining = remaining
+            .checked_sub(text.len() as u64)
+            .context("Cargo config too large")?;
+        let doc = text
+            .parse::<DocumentMut>()
+            .map_err(|_| anyhow::anyhow!("invalid shell Cargo config"))?;
+        if let Some(include) = doc.get("include") {
+            let parent = path.parent().context("missing Cargo config directory")?;
+            for (relative, optional) in
+                extract_include_paths(include).map_err(anyhow::Error::msg)?
+            {
+                let included = parent.join(relative);
+                if !optional || included.try_exists()? {
+                    pending.push(included);
+                }
+            }
+        }
+        configs.push(doc);
+    }
+    Ok(configs)
+}
+
 fn inspect_external_cargo_configs_canonical(
     canonical_root: &Path,
     canonical_cwd: &Path,

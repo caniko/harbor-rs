@@ -24,6 +24,13 @@ enum TopCommand {
     },
     /// Offload authorized Cargo workloads to cluster workers with fast local fallback.
     Offload(harbor_rs::offload::cli::OffloadArgs),
+    // Re-enter the running worker binary inside the locked dev shell.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    WorkerBuild {
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Serve build status over MCP stdio (Linux).
     #[cfg(target_os = "linux")]
     Mcp,
@@ -78,6 +85,8 @@ fn main() -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         TopCommand::Pool { command } => commands::pool::run(command),
         TopCommand::Offload(args) => harbor_rs::offload::cli::run(&args),
+        #[cfg(target_os = "linux")]
+        TopCommand::WorkerBuild { args } => harbor_rs::offload::worker::exec_artifact_build(&args),
         #[cfg(target_os = "linux")]
         TopCommand::Mcp => commands::pool::mcp(),
         #[cfg(target_os = "linux")]

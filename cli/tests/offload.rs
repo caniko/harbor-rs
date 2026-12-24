@@ -6644,6 +6644,14 @@ printf '{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}\n'
                 f.dispatch["outputs"] = json!(["demo"]);
                 f
             };
+            let with_shell_hook = |hook: &str| {
+                let f = with_cargo_config("[build]\njobs = 2\n[net]\noffline = true\n");
+                let script = f
+                    .read("nix")
+                    .replace("shift 5", &format!("shift 5\n{hook}"));
+                fs::write(f.dir.path().join("nix"), script).unwrap();
+                f
+            };
 
             #[cfg(target_arch = "x86_64")]
             {
@@ -6669,7 +6677,43 @@ printf '{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}\n'
                 let feats2 = &res_feat.artifacts[0].required_cpu_features;
                 assert!(feats2.iter().any(|f| f == "avx2"), "{feats2:?}");
                 assert!(feats2.iter().any(|f| f == "fma"), "{feats2:?}");
+
+                // The caller and projected config know nothing about these flags.
+                let mut from_env = with_shell_hook("export RUSTFLAGS='-Ctarget-cpu=x86-64-v3'");
+                from_env.dispatch["operation"] = json!("cargo-run");
+                from_env.dispatch["outputs"] = json!([]);
+                let result = from_env.run();
+                let required = &result.artifacts[0].required_cpu_features;
+                for expected in ["avx2", "bmi2", "fma"] {
+                    assert!(required.iter().any(|f| f == expected), "{required:?}");
+                }
+                let events = from_env.read("events");
+                assert!(!events.contains("harbor-worker-cpu-v1:"));
+                assert!(!events.contains("-Ctarget-cpu="));
+
+                let generated = with_shell_hook(
+                    r#"export CARGO_HOME="$HOME/generated"
+mkdir -p "$CARGO_HOME"
+printf '%s\n' 'include = ["flags.toml"]' > "$CARGO_HOME/config.toml"
+printf '%s\n' '[target.x86_64-unknown-linux-gnu]' 'rustflags = ["-Ctarget-feature=+avx2,+fma"]' > "$CARGO_HOME/flags.toml""#,
+                );
+                let result = generated.run();
+                let required = &result.artifacts[0].required_cpu_features;
+                for expected in ["avx2", "fma"] {
+                    assert!(required.iter().any(|f| f == expected), "{required:?}");
+                }
             }
+            let shell_native = with_shell_hook(
+                r#"export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s' '-C' 'target-cpu=native')""#,
+            );
+            let out = shell_native.command().output().unwrap();
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("target-cpu"),
+                "{out:?}"
+            );
+            assert!(!shell_native.dir.path().join("upload").exists());
+
             let compact_cfg = with_cargo_config(&format!(
                 "[target.'cfg(target_arch=\"{}\")']\nrustflags=['-Ctarget-cpu=native']\n",
                 std::env::consts::ARCH
