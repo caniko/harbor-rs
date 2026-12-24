@@ -57,11 +57,11 @@ pub struct ResolvedRuntime {
 /// Return the current process effective UID (`0` on non-Unix fallback builds).
 #[must_use]
 pub fn current_effective_uid() -> u32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         rustix::process::geteuid().as_raw()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         0
     }
@@ -439,22 +439,29 @@ pub fn connect_unix_with_deadline(
     std::os::unix::net::UnixStream::connect(path)
 }
 
-/// Verify connected Unix stream peer credentials match the expected local UID (`SO_PEERCRED`).
-#[cfg(target_os = "linux")]
+/// Verify that the connected Unix socket belongs to the expected local user.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn verify_peer_uid(stream: &std::os::unix::net::UnixStream, expected_uid: u32) -> Result<()> {
-    let cred = rustix::net::sockopt::socket_peercred(stream)
-        .context("failed to read SO_PEERCRED on broker UDS")?;
-    let peer_uid = cred.uid.as_raw();
+    #[cfg(target_os = "linux")]
+    let peer_uid = rustix::net::sockopt::socket_peercred(stream)
+        .context("failed to read SO_PEERCRED on broker UDS")?
+        .uid
+        .as_raw();
+    #[cfg(target_os = "macos")]
+    let peer_uid = nix::unistd::getpeereid(stream)
+        .context("failed to read peer credentials on broker UDS")?
+        .0
+        .as_raw();
     if peer_uid != expected_uid {
         bail!("broker UDS peer UID mismatch: peer={peer_uid}, expected={expected_uid}");
     }
     Ok(())
 }
 
-/// Non-Linux stub for peer UID check.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Refuse connections when the peer's identity cannot be verified.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn verify_peer_uid(_stream: &std::os::unix::net::UnixStream, _expected_uid: u32) -> Result<()> {
-    Ok(())
+    bail!("broker UDS peer UID verification is unsupported on this platform")
 }
 
 /// Read the advisory per-user `health.json` hint (`$XDG_RUNTIME_DIR/canix/health.json`, `0600`)
