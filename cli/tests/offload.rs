@@ -955,6 +955,48 @@ fn descriptor_and_socket_security_checks_refuse_untrusted_owner_mode_and_symlink
 }
 
 #[test]
+fn stalled_probe_bodies_respect_the_original_deadline() {
+    use harbor_rs::offload::client::{BrokerClient, BrokerError};
+
+    let (rt, _canix_dir, socket) = prepare_runtime_dir();
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let client = BrokerClient::new(
+        rt.path().to_path_buf(),
+        "canix/offload.sock".to_string(),
+        TrustPolicy::for_uid(current_effective_uid()),
+    );
+    for partial in [
+        "Content-Length: 2\r\n\r\n{",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\n{",
+        "Connection: close\r\n\r\n{",
+    ] {
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut stream = accept_broker(&listener);
+                read_mock_http_request(&mut stream).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\n{partial}").unwrap();
+                // Keep the response open until the client abandons the request.
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            });
+            // Only 60 ms of the 180 ms entry budget remains for this probe.
+            let start = Instant::now();
+            let result = client.status(start + Duration::from_millis(60), 180);
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(result, Err(BrokerError::BudgetExceeded { .. })),
+                "{result:?}"
+            );
+            assert!(
+                (60..150).contains(&elapsed.as_millis()),
+                "{partial:?}: {elapsed:?}"
+            );
+            server.join().unwrap();
+        });
+    }
+}
+
+#[test]
 fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
     let dir = tempdir().unwrap();
     let path = dir.path();
@@ -966,7 +1008,7 @@ fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
     }
     for mode in ["remote", "auto"] {
         let start = Instant::now();
-        let status = Command::new(env!("CARGO_BIN_EXE_harbor-rs"))
+        let output = Command::new(env!("CARGO_BIN_EXE_harbor-rs"))
             .current_dir(path)
             .env(
                 "PATH",
@@ -974,14 +1016,19 @@ fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
             )
             .env("HARBOR_OFFLOAD", mode)
             .args(["offload", "cargo", "check"])
-            .status()
+            .output()
             .unwrap();
         assert!(
             start.elapsed() < Duration::from_millis(200),
             "{mode}: {:?}",
             start.elapsed()
         );
-        assert_eq!(status.success(), mode == "auto");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("preflight deadline exceeded"),
+            "{mode}: {stderr}"
+        );
+        assert_eq!(output.status.success(), mode == "auto");
         assert_eq!(marker.exists(), mode == "auto");
     }
 }
@@ -1108,7 +1155,7 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
             assert!(!outcome.executed_remotely);
             assert!(
                 wall_ms < 200,
-                "fallback mode {mode_idx} exceeded 200ms bound: {wall_ms}ms"
+                "fallback mode {mode_idx} exceeded 200ms bound: {wall_ms}ms, {outcome:?}"
             );
             // Blackhole, EOF drop, and missing broker must activate offline fallback;
             // 403/429 must stay standard local (not falsely offline).

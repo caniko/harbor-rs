@@ -494,6 +494,10 @@ fn cargo_preflight(
     let env = ctx.env_vars.clone();
     let args = args.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // EOF signals completion (including a worker panic). The result itself
+    // stays in the channel; the main thread never blocks on a late sender.
+    #[cfg(unix)]
+    let (ready, notify) = io::pipe()?;
     std::thread::Builder::new().name("cargo-preflight".into()).spawn(move || {
         let mut discover = || -> Result<CargoPreflight> {
             let workspace_root = find_git_workspace_root(&cwd).context("remote offload requires a Git repository")?;
@@ -519,7 +523,15 @@ fn cargo_preflight(
             Ok(CargoPreflight { workspace_root, repo_id, cargo_lock_rel, projection, authorized })
         };
         let _ = tx.send(discover());
+        #[cfg(unix)]
+        drop(notify);
     })?;
+    #[cfg(unix)]
+    {
+        super::deadline::wait_readable(&ready, deadline).context("preflight deadline exceeded")?;
+        rx.try_recv().context("preflight worker disconnected")?
+    }
+    #[cfg(not(unix))]
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .context("preflight deadline exceeded")?
 }
@@ -569,13 +581,16 @@ fn run_cargo_offload(
         rt.descriptor.probe_budget_ms.min(DEFAULT_PROBE_BUDGET_MS)
     });
     let reservation_deadline = entry_instant + Duration::from_millis(budget_ms);
+    // Leave room for broker admission or launching Cargo on a slow checkout.
+    // Discovery and reservation still share the descriptor's absolute deadline.
+    let discovery_deadline = reservation_deadline.min(entry_instant + Duration::from_millis(125));
     let CargoPreflight {
         workspace_root,
         repo_id,
         cargo_lock_rel,
         projection,
         authorized,
-    } = match cargo_preflight(ctx, cargo_args, reservation_deadline) {
+    } = match cargo_preflight(ctx, cargo_args, discovery_deadline) {
         Ok(preflight) => preflight,
         Err(err) => {
             if mode == EffectiveOffloadMode::Remote {
