@@ -1325,9 +1325,20 @@ fn project_single_document(
         capabilities.supplies_verified_clang_mold && project_cargo_home_override.is_none();
 
     let config_base_dir = cargo_config_relative_base(abs_path, canonical_root);
+    let tool_path_conflict = |program: &str| {
+        // Bare programs use PATH. Paths are relative to the defining config,
+        // and must still resolve inside the relocated checkout.
+        if !program.contains(['/', '\\'])
+            || !path_escapes_snapshot(canonical_root, config_base_dir, program)
+        {
+            None
+        } else if Path::new(program).is_absolute() {
+            Some("non-relocatable absolute Cargo tool path; stay local")
+        } else {
+            Some("Cargo tool path escapes the snapshot root; stay local")
+        }
+    };
     if let Some(build_table) = doc.get_mut("build").and_then(Item::as_table_like_mut) {
-        // Cargo resolves bare program names on PATH, but paths relative to
-        // the defining config must still point inside the relocated checkout.
         for key in [
             "rustc",
             "rustdoc",
@@ -1335,18 +1346,12 @@ fn project_single_document(
             "rustc-workspace-wrapper",
         ] {
             if let Some(program) = build_table.get(key).and_then(Item::as_str)
-                && program.contains(['/', '\\'])
-                && path_escapes_snapshot(canonical_root, config_base_dir, program)
+                && let Some(reason) = tool_path_conflict(program)
             {
                 conflicts.push(ProjectionConflict {
                     file: rel_path.to_owned(),
                     key: format!("build.{key}"),
-                    reason: if Path::new(program).is_absolute() {
-                        "non-relocatable absolute Cargo tool path; stay local"
-                    } else {
-                        "Cargo tool path escapes the snapshot root; stay local"
-                    }
-                    .to_owned(),
+                    reason: reason.to_owned(),
                 });
             }
         }
@@ -1411,13 +1416,16 @@ fn project_single_document(
                 });
             }
 
-            if tkey == capabilities.native_linux_triple && is_native_non_android_linux(&tkey) {
-                let linker_str = t_table
-                    .get("linker")
-                    .and_then(Item::as_str)
-                    .map(ToString::to_string);
-
-                if let Some(linker) = linker_str {
+            let linker = t_table.get("linker").and_then(Item::as_str);
+            if let Some(reason) = linker.and_then(tool_path_conflict) {
+                conflicts.push(ProjectionConflict {
+                    file: rel_path.to_owned(),
+                    key: format!("target.{tkey}.linker"),
+                    reason: reason.to_owned(),
+                });
+            } else if tkey == capabilities.native_linux_triple && is_native_non_android_linux(&tkey)
+            {
+                if let Some(linker) = linker {
                     if linker == "gcc" {
                         if effective_verified_clang_mold && !capabilities.custom_abi_requirement {
                             t_table.remove("linker");

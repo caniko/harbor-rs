@@ -2006,6 +2006,28 @@ incompatible-rust-versions = "allow"
                 .projected_content
                 .contains("link-arg=-fuse-ld=mold")
         );
+
+        for caps in [&caps_mold, &caps_no_mold] {
+            for (target, linker) in [
+                ("x86_64-unknown-linux-gnu", "/home/user/tools/clang"),
+                ("cfg(unix)", "../host-tools/clang"),
+                ("aarch64-unknown-linux-gnu", "/opt/arm/ld"),
+            ] {
+                fs::write(
+                    dir.path().join(".cargo/config.toml"),
+                    format!("[target.'{target}']\nlinker = '{linker}'\n"),
+                )
+                .unwrap();
+                let report =
+                    project_cargo_configs(dir.path(), dir.path(), &WorkerCapacity::default(), caps)
+                        .unwrap();
+                assert!(matches!(
+                    evaluate_remote_eligibility(dir.path(), dir.path(), "build", &[], &BTreeMap::new(), &report),
+                    Err(RemoteDenial::CargoConfigConflict { key, .. })
+                        if key == format!("target.{target}.linker")
+                ));
+            }
+        }
     }
 
     // 3. Semantic preservation: tokio_unstable, wasm32, thumbv8m, MSVC crt-static,
