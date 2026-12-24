@@ -2156,18 +2156,23 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// grants or portable-test policies.
 #[must_use]
 pub fn infer_repo_id(workspace_root: &Path) -> String {
-    if let Ok(output) = std::process::Command::new("git")
+    origin_repo_id(workspace_root).unwrap_or_else(|| local_repo_id(workspace_root))
+}
+
+pub(super) fn origin_repo_id(cwd: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
         .arg("-C")
-        .arg(workspace_root)
+        .arg(cwd)
         .args(["remote", "get-url", "origin"])
         .output()
-        && output.status.success()
-    {
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if let Some(id) = parse_repo_id_from_remote(&raw) {
-            return id;
-        }
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    parse_repo_id_from_remote(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub(super) fn local_repo_id(workspace_root: &Path) -> String {
     let name = workspace_root
         .file_name()
         .and_then(|s| s.to_str())
