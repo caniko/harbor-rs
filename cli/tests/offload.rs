@@ -232,6 +232,13 @@ fn write_stub_cargo(dir: &Path, marker_file: Option<&Path>) -> PathBuf {
     script
 }
 
+// Launch an existing executable, not a freshly written shebang script. As
+// with the nextest fixture, sh reads the subcommand as a file in the cwd.
+fn check_shell(cwd: &Path) -> PathBuf {
+    fs::write(cwd.join("check"), "echo \"$@\" >> cargo-ran\n").unwrap();
+    PathBuf::from("/bin/sh")
+}
+
 /// Build a synthetic ELF64 binary with `PT_LOAD`, `PT_INTERP`, and `PT_DYNAMIC`
 /// carrying `DT_RUNPATH` and `DT_RPATH` for ABI + `/nix/store/*` requisite tests.
 fn build_synthetic_elf64(machine: u16, interp: &str, runpath: &str, rpath: &str) -> Vec<u8> {
@@ -998,31 +1005,67 @@ fn stalled_probe_bodies_respect_the_original_deadline() {
 
 #[test]
 fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
+    // Isolate PATH without charging process startup against Harbor's entry
+    // clock. Include production context discovery and the local child's exit.
+    const CHILD: &str = "HARBOR_TEST_SLOW_GIT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mode = std::env::var("HARBOR_OFFLOAD").unwrap();
+        let args = OffloadArgs {
+            local_only: false,
+            require_feature: Vec::new(),
+            include_untracked: Vec::new(),
+            fetch_artifacts: false,
+            command: OffloadCommand::Cargo(CargoOffloadArgs {
+                subcommand: "check".to_owned(),
+                args: Vec::new(),
+            }),
+        };
+        let start = Instant::now();
+        let result = harbor_rs::offload::cli::run(&args);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "{mode}: {elapsed:?}");
+        if mode == "remote" {
+            assert!(format!("{:#}", result.unwrap_err()).contains("preflight deadline exceeded"));
+        } else {
+            result.unwrap();
+        }
+        return;
+    }
+
     let dir = tempdir().unwrap();
     let path = dir.path();
     let marker = path.join("cargo-ran");
-    for (name, body) in [("git", "exec sleep 1"), ("cargo", "touch cargo-ran")] {
-        let file = path.join(name);
-        fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let git = path.join("git");
+    fs::write(&git, "#!/bin/sh\nexec sleep 1\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(check_shell(path), path.join("cargo")).unwrap();
+    let search = format!("{}:{}", path.display(), std::env::var("PATH").unwrap());
     for mode in ["remote", "auto"] {
-        let start = Instant::now();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .current_dir(path)
+            .env("PATH", &search)
+            .env("HARBOR_OFFLOAD", mode)
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{mode}: {status}");
+        assert_eq!(marker.exists(), mode == "auto");
+        if marker.exists() {
+            fs::remove_file(&marker).unwrap();
+        }
+
+        // Check the installed CLI's diagnostics and exit code separately.
         let output = Command::new(env!("CARGO_BIN_EXE_harbor-rs"))
             .current_dir(path)
-            .env(
-                "PATH",
-                format!("{}:{}", path.display(), std::env::var("PATH").unwrap()),
-            )
+            .env("PATH", &search)
             .env("HARBOR_OFFLOAD", mode)
             .args(["offload", "cargo", "check"])
             .output()
             .unwrap();
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "{mode}: {:?}",
-            start.elapsed()
-        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             stderr.contains("preflight deadline exceeded"),
@@ -1038,8 +1081,7 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
     let repo_dir = tempdir().unwrap();
     init_cargo_git_repo(repo_dir.path());
     let uid = current_effective_uid();
-    let stub_dir = tempdir().unwrap();
-    let fake_cargo = write_stub_cargo(stub_dir.path(), None);
+    let fake_cargo = check_shell(repo_dir.path());
 
     let desc_dir = tempdir().unwrap();
 
@@ -1217,6 +1259,8 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
 
     assert_eq!(total_attempts, 100);
     assert!(max_ms < 200, "max fallback latency {max_ms}ms >= 200ms");
+    let invocations = fs::read_to_string(repo_dir.path().join("cargo-ran")).unwrap();
+    assert!(invocations.lines().eq(std::iter::repeat_n("--locked", 100)));
 }
 
 #[test]
@@ -3887,9 +3931,12 @@ fn regression_06_start_http_503_upstream_error_recovers_without_local_compile() 
 fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
     let repo_dir = tempdir().unwrap();
     init_cargo_git_repo(repo_dir.path());
-    let fake_cargo_dir = tempdir().unwrap();
-    let marker = fake_cargo_dir.path().join("local-fallback.txt");
-    let fake_cargo = write_stub_cargo(fake_cargo_dir.path(), Some(&marker));
+    let cwd = repo_dir.path().join("src");
+    let fake_cargo = check_shell(&cwd);
+    let expected_id = format!(
+        "local/{}",
+        repo_dir.path().file_name().unwrap().to_str().unwrap()
+    );
 
     let uid = current_effective_uid();
     let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
@@ -3900,7 +3947,11 @@ fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
 
     let srv = thread::spawn(move || {
         let mut stream = accept_broker(&listener);
-        read_mock_http_request(&mut stream).unwrap();
+        let (method, path, _, body) = read_mock_http_request(&mut stream).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/reservations");
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["repoId"], expected_id);
         // Trickle 1 header byte every 35 ms (total >700 ms) — MUST abort within 80 ms budget!
         for &b in b"HTTP/1.1 200 OK\r\nX-Slow: 1\r\n\r\n" {
             if stream.write_all(&[b]).is_err() {
@@ -3926,7 +3977,7 @@ fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
         runtime_dir: Some(rt.path().to_path_buf()),
         policy: TrustPolicy::for_uid(uid),
         cargo_bin: fake_cargo,
-        cwd: repo_dir.path().to_path_buf(),
+        cwd,
         env_vars: BTreeMap::new(),
         artifact_cache_root: None,
         host_runtime: HostRuntimeSpec::detect_production(),
@@ -3951,6 +4002,10 @@ fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
     srv.join().unwrap();
     assert!(!outcome.executed_remotely);
     assert!(outcome.offline_fallback);
+    assert_eq!(
+        fs::read_to_string(ctx.cwd.join("cargo-ran")).unwrap(),
+        "--locked\n"
+    );
     assert!(
         elapsed < Duration::from_millis(200),
         "slow-loris header exceeded monotonic 200ms fallback cap: {elapsed:?}"

@@ -42,7 +42,7 @@ use crate::offload::nextest::{
 };
 use crate::offload::policy::{
     AuthorizedInvocation, EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
-    evaluate_remote_eligibility, infer_repo_id, nextest_is_compile_only,
+    evaluate_remote_eligibility, local_repo_id, nextest_is_compile_only, origin_repo_id,
     resolve_cargo_run_env_with_parent, resolve_offload_mode, resolve_required_cargo_lockfile,
     select_capable_pool,
 };
@@ -500,6 +500,12 @@ fn cargo_preflight(
     let (ready, notify) = io::pipe()?;
     std::thread::Builder::new().name("cargo-preflight".into()).spawn(move || {
         let mut discover = || -> Result<CargoPreflight> {
+            // Both Git queries discover the worktree from the same directory.
+            // Overlap their startup, but never derive a local ID from a member directory.
+            let origin_cwd = cwd.clone();
+            let origin = std::thread::Builder::new()
+                .name("cargo-origin".into())
+                .spawn(move || origin_repo_id(&origin_cwd))?;
             let workspace_root = find_git_workspace_root(&cwd).context("remote offload requires a Git repository")?;
             anyhow::ensure!(Instant::now() < deadline, "preflight deadline exceeded");
             let mut projection = project_cargo_configs_with_env(&workspace_root, &cwd, &capacity, &caps, &env)?;
@@ -519,7 +525,8 @@ fn cargo_preflight(
                 projection = project_cargo_configs_with_env(&workspace_root, &cwd, &capacity, &caps, &env)?;
             }
             anyhow::ensure!(Instant::now() < deadline, "preflight deadline exceeded");
-            let repo_id = infer_repo_id(&workspace_root);
+            let repo_id = origin.join().map_err(|_| anyhow::anyhow!("Git origin lookup panicked"))?
+                .unwrap_or_else(|| local_repo_id(&workspace_root));
             Ok(CargoPreflight { workspace_root, repo_id, cargo_lock_rel, projection, authorized })
         };
         let _ = tx.send(discover());
