@@ -539,6 +539,8 @@ fn run_cargo_offload(
     fixture_probe: &dyn LocalFixtureProbe,
     entry_instant: Instant,
 ) -> Result<OffloadExecutionOutcome> {
+    const TEST_RUN_FAILED: i32 = 100;
+
     // 1. Explicit local mode (`--local-only` or `HARBOR_OFFLOAD=local`): zero broker calls,
     //    zero source upload, verbatim local CLI behavior.
     if mode == EffectiveOffloadMode::Local {
@@ -1057,15 +1059,20 @@ fn run_cargo_offload(
         bail!("offload request `{request_id}` cancelled by signal");
     }
 
-    // 9. For `cargo nextest run`: strictly require reconciliation whenever remote execution
-    //    reports success (NEVER accept unverified exit 0 without inventory reconciliation!),
-    //    and handle nextest's documented exit code 4 (`NO_TESTS_RUN`) when the returned
-    //    inventory confirms that the remote partition was empty (all selected tests are
-    //    host-local or blocked) so valid host-local tests still execute and reconcile.
+    // Exit 4 can mean an empty remote partition. Nextest's TEST_RUN_FAILED
+    // (100) can still require host tests, unlike a build or setup failure.
     let mut final_exit_code = terminal.exit_code;
-    if authorized.operation == OffloadOperation::CargoNextest
-        && !nextest_compile_only
-        && (final_exit_code == 0 || (final_exit_code == 4 && terminal.report_json.is_some()))
+    let nextest_run =
+        authorized.operation == OffloadOperation::CargoNextest && !nextest_compile_only;
+    let continue_after_failure = nextest_run
+        && final_exit_code == TEST_RUN_FAILED
+        && terminal.state == RequestState::Failed
+        && terminal.report_json.is_some()
+        && super::nextest::fail_fast_disabled(&authorized, &snapshot, &cargo_lock_rel);
+    if nextest_run
+        && (final_exit_code == 0
+            || (final_exit_code == 4 && terminal.report_json.is_some())
+            || continue_after_failure)
     {
         let report = terminal.report_json.as_ref().context(
             "remote `cargo nextest run` exited 0 without reconciliation reportJson; refusing unverified pass",
@@ -1107,7 +1114,11 @@ fn run_cargo_offload(
                 && !plan.requested_inventory.is_empty()
                 && plan.remote_tests.is_empty()
                 && executed_remote.is_empty();
-            if final_exit_code == 0 || empty_remote_partition {
+            let failed_remote_partition = continue_after_failure
+                && !plan.local_tests.is_empty()
+                && !plan.remote_tests.is_empty()
+                && executed_remote == plan.remote_tests;
+            if final_exit_code == 0 || empty_remote_partition || failed_remote_partition {
                 let effective_remote_exit = if empty_remote_partition {
                     0
                 } else {

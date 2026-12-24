@@ -5865,6 +5865,8 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
             let intersected = intersect_nextest_filterset(
                 &[
                     "run".to_string(),
+                    "--ff".to_string(),
+                    "--nff".to_string(),
                     "--failure-output".to_string(),
                     "immediate".to_string(),
                     "--success-output".to_string(),
@@ -6301,25 +6303,18 @@ printf '{{"type":"test","event":"ok","name":"demo::bin/demo$portable"}}\n'
                     "https://github.com/caniko/queryfabric.git",
                 ],
             );
-            let stub_dir = tempdir().unwrap();
-            let local_ran = stub_dir.path().join("local-ran");
-            let fake_cargo = stub_dir.path().join("fake-cargo");
+            let local_ran = qf_dir.path().join("local-ran");
             fs::write(
-                &fake_cargo,
-                format!(
-                    r#"#!/bin/sh
-set -eu
-printf '%s\n' "$*" > "{}"
-printf '{{"type":"suite","event":"started","test_count":1}}\n'
-printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n'
+                qf_dir.path().join("nextest"),
+                r#"set -eu
+printf '%s\n' "$*" > local-ran
+printf '{"type":"suite","event":"started","test_count":1}\n'
+printf '{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}\n'
 "#,
-                    local_ran.display()
-                ),
             )
             .unwrap();
-            fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
-            let run_case = |list_json: &str, mode: &str| {
+            let run = |list_json: &str, mode: &str, code: i32, executed: Value, flags: &[&str]| {
                 let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
                 let desc_dir = tempdir().unwrap();
                 let desc_path =
@@ -6376,7 +6371,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                                 "seq": 1,
                                 "stream": "terminal",
                                 "payload": {
-                                    "exitCode": 4, "state": "failed",
+                                    "exitCode": code, "state": "failed",
                                     "manifestDigest": manifest_digest,
                                     "toolchainDigest": "0".repeat(64),
                                     "workerDigest": "1".repeat(64),
@@ -6385,7 +6380,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                                     "artifacts": [], "realizedPaths": [],
                                     "reportJson": {
                                         "nextestListJson": list_owned,
-                                        "executedRemote": []
+                                        "executedRemote": executed
                                     }
                                 }
                             });
@@ -6409,11 +6404,10 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                     require_feature: Vec::new(),
                     command: OffloadCommand::Cargo(CargoOffloadArgs {
                         subcommand: "nextest".to_string(),
-                        args: vec![
-                            "run".to_string(),
-                            "-E".to_string(),
-                            "test(dbus)".to_string(),
-                        ],
+                        args: std::iter::once("run")
+                            .chain(flags.iter().copied())
+                            .map(str::to_owned)
+                            .collect(),
                     }),
                 };
                 let mut env_vars = BTreeMap::new();
@@ -6422,7 +6416,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                     descriptor_path: desc_path,
                     runtime_dir: Some(rt.path().to_path_buf()),
                     policy: TrustPolicy::for_uid(uid),
-                    cargo_bin: fake_cargo.clone(),
+                    cargo_bin: PathBuf::from("/bin/sh"),
                     cwd: qf_dir.path().to_path_buf(),
                     env_vars,
                     artifact_cache_root: None,
@@ -6448,6 +6442,8 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 srv.join().unwrap();
                 outcome.map(|o| o.exit_code)
             };
+            let run_case =
+                |list: &str, mode: &str| run(list, mode, 4, json!([]), &["-E", "test(dbus)"]);
 
             // Case 2a: inventory confirms only host-local `dbus_session` matched -> runs locally and succeeds (exit 0).
             let host_local_only_list = r#"{
@@ -6505,6 +6501,55 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             }"#;
             assert_eq!(run_case(unexpected_empty_remote, "remote").unwrap(), 4);
             assert!(!local_ran.exists());
+
+            // A failed remote test is not a failed build or a request to
+            // rerun the remote tests locally. Only the DBus case belongs here.
+            let mixed = host_local_only_list.replace("mismatch", "matches");
+            let executed = json!([{"binaryId":"queryfabric::unit","testName":"pure_sql_parser"}]);
+            let check = |flags: &[&str], code: i32, remote: Value, should_run: bool| {
+                let status = run(&mixed, "remote", code, remote, flags).unwrap();
+                assert_eq!(status, code, "{flags:?}");
+                assert_eq!(local_ran.exists(), should_run, "{flags:?}");
+                if should_run {
+                    let args = fs::read_to_string(&local_ran).unwrap();
+                    assert!(
+                        args.contains("test(=dbus_session)") && !args.contains("pure_sql_parser"),
+                        "{args}"
+                    );
+                    fs::remove_file(&local_ran).unwrap();
+                }
+            };
+            check(&[], 100, executed.clone(), false);
+            check(&["--no-fail-fast"], 100, executed.clone(), true);
+            check(&["--nff", "--ff"], 100, executed.clone(), false);
+            check(&["--ff", "--nff"], 100, executed.clone(), true);
+            check(&["--max-fail=all"], 100, executed.clone(), true);
+            check(&["--max-fail", "all"], 100, executed.clone(), true);
+            check(&["--", "--no-fail-fast"], 100, executed.clone(), false);
+            check(&["--no-fail-fast"], 101, executed.clone(), false);
+            check(&["--no-fail-fast"], 100, json!([]), false);
+
+            fs::create_dir(qf_dir.path().join(".config")).unwrap();
+            fs::write(
+                qf_dir.path().join(".config/nextest.toml"),
+                "[profile.default]\nfail-fast = false\n[profile.fast]\nfail-fast = true\n",
+            )
+            .unwrap();
+            fs::write(
+                qf_dir.path().join("ci.toml"),
+                "[profile.full]\nfail-fast = { max-fail = 'all' }\n[profile.ci]\ninherits = 'full'\n",
+            ).unwrap();
+            git_hermetic(qf_dir.path(), &["add", ".config/nextest.toml", "ci.toml"]);
+            check(&[], 100, executed.clone(), true);
+            check(&["--fail-fast"], 100, executed.clone(), false);
+            check(&["--max-fail=1"], 100, executed.clone(), false);
+            check(&["-Pfast"], 100, executed.clone(), false);
+            check(
+                &["--config-file", "ci.toml", "--profile=ci"],
+                100,
+                executed,
+                true,
+            );
         }
 
         // 3. P2: keep internal Cargo JSON build records out of `cargo run` stdout unless

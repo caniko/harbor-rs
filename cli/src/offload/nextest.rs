@@ -6,6 +6,12 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use toml_edit::{ImDocument, Item};
+
+use super::cargo_config::read_regular_file_bounded;
+use super::policy::AuthorizedInvocation;
+use super::snapshot::SourceSnapshot;
+use super::wire::sha256_hex;
 
 /// Current schema version of the central Harbor host-affinity policy.
 pub const HOST_AFFINITY_POLICY_VERSION: u32 = 1;
@@ -412,6 +418,96 @@ pub struct TestClassification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_fixture: Option<LocalFixtureKind>,
     pub reason: String,
+}
+
+// Only an unlimited failure budget lets the second partition run after a
+// failed first partition. The authorized argv already projects NEXTEST_PROFILE.
+pub(super) fn fail_fast_disabled(
+    invocation: &AuthorizedInvocation,
+    snapshot: &SourceSnapshot,
+    cargo_lock_rel: &str,
+) -> bool {
+    let mut args = invocation
+        .remote_argv
+        .iter()
+        .map(String::as_str)
+        .take_while(|a| *a != "--");
+    let mut profile = "default";
+    let mut disabled = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--no-fail-fast" | "--nff" => disabled = Some(true),
+            "--fail-fast" | "--ff" => disabled = Some(false),
+            "--max-fail" => return args.next() == Some("all"),
+            "--profile" | "-P" => profile = args.next().unwrap_or_default(),
+            _ => {
+                if let Some(value) = arg.strip_prefix("--max-fail=") {
+                    return value == "all";
+                }
+                if let Some(value) = arg
+                    .strip_prefix("--profile=")
+                    .or_else(|| arg.strip_prefix("-P"))
+                {
+                    profile = value.strip_prefix('=').unwrap_or(value);
+                }
+            }
+        }
+    }
+    disabled.unwrap_or_else(|| {
+        profile_runs_all(
+            snapshot,
+            cargo_lock_rel,
+            invocation.nextest_config_rel_path.as_deref(),
+            profile,
+        )
+        .unwrap_or(false)
+    })
+}
+
+// Resolve the workspace default beside Cargo.lock. Never act on an
+// unstaged config or one edited while the remote partition was running.
+fn profile_runs_all(
+    snapshot: &SourceSnapshot,
+    cargo_lock_rel: &str,
+    config_rel: Option<&str>,
+    selected: &str,
+) -> Option<bool> {
+    let config = config_rel.map_or_else(
+        || Path::new(cargo_lock_rel).with_file_name(".config/nextest.toml"),
+        Into::into,
+    );
+    let digest = snapshot
+        .entries
+        .iter()
+        .find(|e| Path::new(&e.path) == config)?
+        .sha256
+        .as_deref()?;
+    let raw =
+        read_regular_file_bounded(&snapshot.workspace_root.join(config), 4 * 1024 * 1024).ok()?;
+    if sha256_hex(raw.as_bytes()) != digest {
+        return None;
+    }
+    let doc = ImDocument::parse(raw).ok()?;
+    let profiles = doc.get("profile")?.as_table_like()?;
+    let mut profile = selected;
+    // Bound inheritance even for a cyclic config.
+    for _ in 0..profiles.len() {
+        let settings = profiles.get(profile)?;
+        if let Some(value) = settings.get("fail-fast") {
+            return Some(
+                value.as_bool() == Some(false)
+                    || value.get("max-fail").and_then(Item::as_str) == Some("all"),
+            );
+        }
+        if profile == "default" {
+            break;
+        }
+        profile = settings
+            .get("inherits")
+            .and_then(Item::as_str)
+            .unwrap_or("default");
+    }
+    None
 }
 
 /// Nextest `--run-ignored` selection policy preserved across remote & local partitions.

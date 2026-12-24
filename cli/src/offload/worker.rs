@@ -2915,6 +2915,8 @@ mod pod {
                         flag,
                         "--fail-fast"
                             | "--no-fail-fast"
+                            | "--ff"
+                            | "--nff"
                             | "--no-capture"
                             | "--nocapture"
                             | "--no-run"
