@@ -1324,7 +1324,33 @@ fn project_single_document(
     let effective_verified_clang_mold =
         capabilities.supplies_verified_clang_mold && project_cargo_home_override.is_none();
 
+    let config_base_dir = cargo_config_relative_base(abs_path, canonical_root);
     if let Some(build_table) = doc.get_mut("build").and_then(Item::as_table_like_mut) {
+        // Cargo resolves bare program names on PATH, but paths relative to
+        // the defining config must still point inside the relocated checkout.
+        for key in [
+            "rustc",
+            "rustdoc",
+            "rustc-wrapper",
+            "rustc-workspace-wrapper",
+        ] {
+            if let Some(program) = build_table.get(key).and_then(Item::as_str)
+                && program.contains(['/', '\\'])
+                && path_escapes_snapshot(canonical_root, config_base_dir, program)
+            {
+                conflicts.push(ProjectionConflict {
+                    file: rel_path.to_owned(),
+                    key: format!("build.{key}"),
+                    reason: if Path::new(program).is_absolute() {
+                        "non-relocatable absolute Cargo tool path; stay local"
+                    } else {
+                        "Cargo tool path escapes the snapshot root; stay local"
+                    }
+                    .to_owned(),
+                });
+            }
+        }
+
         if let Some(target_item) = build_table.get("target") {
             let start = configured_targets.len();
             collect_target_strings(target_item, configured_targets);
@@ -1447,7 +1473,6 @@ fn project_single_document(
         }
     }
 
-    let config_base_dir = cargo_config_relative_base(abs_path, canonical_root);
     if let Some(patch_tbl) = doc.get("patch").and_then(Item::as_table_like) {
         for (registry, reg_item) in patch_tbl.iter() {
             if let Some(deps) = reg_item.as_table_like() {

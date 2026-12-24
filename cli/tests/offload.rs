@@ -660,6 +660,47 @@ fn target_specifications_stay_local_but_builtin_triples_reach_the_worker() {
 }
 
 #[test]
+fn included_cargo_tools_must_relocate_with_the_checkout() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_cargo_git_repo(root);
+    let cargo = root.join(".cargo");
+    fs::create_dir(&cargo).unwrap();
+    fs::write(cargo.join("config.toml"), "include = ['tools.toml']\n").unwrap();
+    let project = |settings: &str| {
+        fs::write(cargo.join("tools.toml"), format!("[build]\n{settings}\n")).unwrap();
+        project_cargo_configs(
+            root,
+            root,
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap()
+    };
+    for key in [
+        "rustc",
+        "rustdoc",
+        "rustc-wrapper",
+        "rustc-workspace-wrapper",
+    ] {
+        let report = project(&format!("{key} = '../host/bin/tool'"));
+        assert!(matches!(
+            evaluate_remote_eligibility(root, root, "check", &[], &BTreeMap::new(), &report),
+            Err(RemoteDenial::CargoConfigConflict { file, key: setting, .. })
+                if file == ".cargo/tools.toml" && setting == format!("build.{key}")
+        ));
+    }
+
+    let report =
+        project("rustc = 'rustc'\nrustc-wrapper = 'sccache'\nrustc-workspace-wrapper = ''");
+    assert!(report.eligible_for_remote, "{:?}", report.conflicts);
+
+    fs::write(root.join("wrap"), "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    let report = project("rustc-wrapper = './wrap'");
+    assert!(report.eligible_for_remote, "{:?}", report.conflicts);
+}
+
+#[test]
 fn remote_policy_refuses_forbidden_flags_aliases_external_paths_runners_and_apple_sdk() {
     let dir = tempdir().unwrap();
     init_cargo_git_repo(dir.path());
@@ -7037,10 +7078,23 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             );
         }
 
-        // 2. P2: Absolute `[source.<name>].directory` and `[patch.<reg>.<dep>].path` inside
-        //    the local checkout cannot survive relocation to `/workspace/<repo>`, so client
-        //    projection and eligibility reject them before start (allowing Auto local fallback).
-        let abs_cases: [(&str, AbsConfigBuilder, &str); 2] = [
+        // Even paths inside the checkout cannot survive relocation when absolute.
+        let abs_cases: [(&str, AbsConfigBuilder, &str); 4] = [
+            (
+                "absolute_compiler_wrapper",
+                |_| "[build]\nrustc-wrapper = '/home/user/tools/instrument-rustc'\n".into(),
+                "build.rustc-wrapper",
+            ),
+            (
+                "absolute_workspace_wrapper",
+                |root| {
+                    format!(
+                        "[build]\nrustc-workspace-wrapper = '{}/tools/wrap'\n",
+                        root.display()
+                    )
+                },
+                "build.rustc-workspace-wrapper",
+            ),
             (
                 "absolute_source_directory",
                 |root: &Path| {
