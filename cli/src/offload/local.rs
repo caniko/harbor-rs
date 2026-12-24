@@ -244,18 +244,19 @@ fn read_rustc_wrapper_from_cargo_dir(cargo_dir: &Path) -> Option<String> {
     None
 }
 
+pub(super) fn is_sccache_binary(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("sccache-rustc-wrapper" | "sccache-user-daemon-client" | "sccache")
+    )
+}
+
 /// Returns whether a `RUSTC_WRAPPER` value points to a Harbor-managed `sccache` wrapper
 /// (`sccache-rustc-wrapper`, `sccache-user-daemon-client`, or `sccache`).
 #[must_use]
 pub fn is_harbor_managed_rustc_wrapper(wrapper: &str) -> bool {
     let path = Path::new(wrapper);
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(wrapper);
-    if matches!(
-        name,
-        "sccache-rustc-wrapper" | "sccache-user-daemon-client" | "sccache"
-    ) || wrapper.contains("sccache-rustc-wrapper")
-        || wrapper.contains("sccache-user-daemon-client")
-    {
+    if is_sccache_binary(path) {
         return true;
     }
     // Check small wrapper scripts referencing `sccache-user-daemon` without blocking on non-files.

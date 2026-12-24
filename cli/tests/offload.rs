@@ -580,6 +580,86 @@ fn cargo_env_checks_effective_defaults_without_exposing_caller_values() {
 }
 
 #[test]
+fn target_specifications_stay_local_but_builtin_triples_reach_the_worker() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_cargo_git_repo(root);
+    let project = || {
+        project_cargo_configs(
+            root,
+            root,
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap()
+    };
+    let projection = project();
+    let env = BTreeMap::new();
+    let target = root.join("custom.json");
+    fs::write(&target, "{}").unwrap();
+    for args in [
+        vec!["--target".into(), target.display().to_string()],
+        vec!["--target=../outside.json".into()],
+        vec!["--target".into(), "custom.json".into()],
+        vec![
+            "--target=wasm32-unknown-unknown".into(),
+            "--target=targets/custom".into(),
+        ],
+        vec!["--target".into()],
+    ] {
+        assert!(
+            matches!(
+                evaluate_remote_eligibility(root, root, "build", &args, &env, &projection),
+                Err(RemoteDenial::ForbiddenFlag { flag, .. }) if flag == "--target"
+            ),
+            "{args:?}"
+        );
+    }
+
+    let env_target = BTreeMap::from([("CARGO_BUILD_TARGET".into(), "custom.json".into())]);
+    assert!(matches!(
+        evaluate_remote_eligibility(root, root, "check", &[], &env_target, &projection),
+        Err(RemoteDenial::UnsupportedEnvironmentOverride { key, .. }) if key == "CARGO_BUILD_TARGET"
+    ));
+    let cli = evaluate_remote_eligibility(
+        root,
+        root,
+        "build",
+        &["--target=thumbv8m.main-none-eabi".into()],
+        &env_target,
+        &projection,
+    )
+    .unwrap();
+    assert_eq!(cli.remote_argv, ["--target", "thumbv8m.main-none-eabi"]);
+    let tail = evaluate_remote_eligibility(
+        root,
+        root,
+        "run",
+        &["--bin=demo".into(), "--".into(), "--target=app.json".into()],
+        &env,
+        &projection,
+    )
+    .unwrap();
+    assert_eq!(tail.local_run_args, ["--target=app.json"]);
+    assert_eq!(tail.remote_argv, ["--bin", "demo"]);
+
+    fs::create_dir(root.join(".cargo")).unwrap();
+    let config = root.join(".cargo/config.toml");
+    for setting in [
+        "'custom.json'",
+        "['wasm32-unknown-unknown', 'targets/custom.json']",
+    ] {
+        fs::write(&config, format!("[build]\ntarget = {setting}\n")).unwrap();
+        let report = project();
+        assert!(!report.eligible_for_remote);
+        assert!(matches!(
+            evaluate_remote_eligibility(root, root, "check", &[], &env, &report),
+            Err(RemoteDenial::CargoConfigConflict { key, .. }) if key == "build.target"
+        ));
+    }
+}
+
+#[test]
 fn remote_policy_refuses_forbidden_flags_aliases_external_paths_runners_and_apple_sdk() {
     let dir = tempdir().unwrap();
     init_cargo_git_repo(dir.path());
@@ -8496,6 +8576,9 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             ("CARGO_BUILD_RUSTDOCFLAGS", "--cfg docsrs"),
             ("RUSTC", "/bin/false"),
             ("RUSTDOC", "/bin/false"),
+            ("RUSTC_WRAPPER", "/project/sccache-rustc-wrapper/instrument"),
+            ("CARGO_BUILD_RUSTC_WRAPPER", "trace-rustc"),
+            ("RUST_TARGET_PATH", "/project/targets"),
             ("RUSTC_WORKSPACE_WRAPPER", "/usr/bin/custom-wrapper"),
             (
                 "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
@@ -8551,6 +8634,29 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             &projection,
         )
         .expect("empty overrides and Harbor devShell env vars must stay eligible");
+
+        for wrapper in ["sccache", "sccache-user-daemon-client", ""] {
+            let env = BTreeMap::from([("CARGO_BUILD_RUSTC_WRAPPER".into(), wrapper.into())]);
+            let authorized = evaluate_remote_eligibility(
+                repo.path(),
+                repo.path(),
+                "check",
+                &["--locked".into()],
+                &env,
+                &projection,
+            )
+            .unwrap();
+            assert_eq!(authorized.remote_argv, ["--locked"]);
+        }
+
+        let env = BTreeMap::from([
+            ("RUSTC_WRAPPER".into(), "instrument-rustc".into()),
+            ("CARGO_BUILD_RUSTC_WRAPPER".into(), "sccache".into()),
+        ]);
+        assert!(matches!(
+            evaluate_remote_eligibility(repo.path(), repo.path(), "check", &[], &env, &projection),
+            Err(RemoteDenial::UnsupportedEnvironmentOverride { key, .. }) if key == "RUSTC_WRAPPER"
+        ));
 
         // End-to-end: `auto` mode falls back locally (without contacting a broker) and
         // `remote` mode refuses before reservation when `RUSTFLAGS` is set.

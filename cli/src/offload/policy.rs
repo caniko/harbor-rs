@@ -11,9 +11,10 @@ use toml_edit::{DocumentMut, Item, TableLike};
 use walkdir::WalkDir;
 
 use crate::offload::cargo_config::{
-    CargoProjectionReport, inspect_external_cargo_configs, is_apple_target,
+    CargoProjectionReport, inspect_external_cargo_configs, is_apple_target, is_target_spec_path,
     read_regular_file_bounded, resolve_local_cargo_config_env,
 };
+use crate::offload::local::is_sccache_binary;
 use crate::offload::snapshot::forbidden_path_reason;
 use crate::offload::wire::{OffloadOperation, PoolStatus, WireOffloadMode};
 
@@ -399,7 +400,15 @@ pub fn evaluate_remote_eligibility(
             manifest_rel_path = Some(rel);
             continue;
         }
-        if let Some(val) = take_flag_value(cargo_args_slice, &mut idx, "--target") {
+        if arg == "--target" || arg.starts_with("--target=") {
+            let val = take_flag_value(cargo_args_slice, &mut idx, "--target")
+                .filter(|target| !target.trim().is_empty() && !is_target_spec_path(target))
+                .ok_or_else(|| RemoteDenial::ForbiddenFlag {
+                    flag: "--target".to_owned(),
+                    reason:
+                        "remote builds require a target triple, not a target specification path"
+                            .to_owned(),
+                })?;
             has_cli_target = true;
             target_triples.push(val.clone());
             rewritten_cargo_args.push("--target".to_string());
@@ -472,6 +481,12 @@ pub fn evaluate_remote_eligibility(
         if !trimmed.is_empty() {
             target_triples.push(trimmed.to_string());
             if !has_cli_target {
+                if is_target_spec_path(trimmed) {
+                    return Err(RemoteDenial::UnsupportedEnvironmentOverride {
+                        key: "CARGO_BUILD_TARGET".to_owned(),
+                        reason: "custom target specifications require a local build".to_owned(),
+                    });
+                }
                 rewritten_cargo_args.push("--target".to_string());
                 rewritten_cargo_args.push(trimmed.to_string());
             }
@@ -497,6 +512,21 @@ pub fn evaluate_remote_eligibility(
                 target: triple.clone(),
             });
         }
+    }
+
+    // Cargo prefers RUSTC_WRAPPER (including an explicit opt-out) to
+    // CARGO_BUILD_RUSTC_WRAPPER. The worker inherits neither. A custom
+    // wrapper can change codegen even if it also invokes sccache.
+    if let Some((key, wrapper)) = env_vars
+        .get_key_value("RUSTC_WRAPPER")
+        .or_else(|| env_vars.get_key_value("CARGO_BUILD_RUSTC_WRAPPER"))
+        && !wrapper.is_empty()
+        && !is_sccache_binary(Path::new(wrapper))
+    {
+        return Err(RemoteDenial::UnsupportedEnvironmentOverride {
+            key: key.clone(),
+            reason: "the worker cannot reproduce a custom compiler wrapper".to_owned(),
+        });
     }
 
     for (k, v) in env_vars {
@@ -528,6 +558,7 @@ pub fn evaluate_remote_eligibility(
                     | "CARGO_BUILD_RUSTDOCFLAGS"
                     | "RUSTC"
                     | "RUSTDOC"
+                    | "RUST_TARGET_PATH"
                     | "RUSTC_WORKSPACE_WRAPPER"
                     | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
                     | "CARGO_BUILD_RUSTC"

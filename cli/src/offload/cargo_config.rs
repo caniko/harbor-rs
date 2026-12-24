@@ -1326,9 +1326,16 @@ fn project_single_document(
 
     if let Some(build_table) = doc.get_mut("build").and_then(Item::as_table_like_mut) {
         if let Some(target_item) = build_table.get("target") {
+            let start = configured_targets.len();
             collect_target_strings(target_item, configured_targets);
-            for t in configured_targets.iter() {
-                if is_apple_target(t) {
+            for t in &configured_targets[start..] {
+                if is_target_spec_path(t) {
+                    conflicts.push(ProjectionConflict {
+                        file: rel_path.to_owned(),
+                        key: "build.target".to_owned(),
+                        reason: "custom target specifications require a local build".to_owned(),
+                    });
+                } else if is_apple_target(t) {
                     conflicts.push(ProjectionConflict {
                         file: rel_path.to_string(),
                         key: "build.target".to_string(),
@@ -1715,6 +1722,16 @@ fn merge_cargo_env_table(
 #[must_use]
 fn is_native_non_android_linux(triple: &str) -> bool {
     triple.contains("-linux-") && !triple.contains("-android")
+}
+
+/// Cargo accepts a JSON filename as well as a target triple. The worker
+/// relocates the checkout and does not project target specification files.
+pub(super) fn is_target_spec_path(target: &str) -> bool {
+    let target = target.trim();
+    target.contains(['/', '\\'])
+        || target
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
 }
 
 /// Returns whether a target triple targets Apple Darwin / iOS.
