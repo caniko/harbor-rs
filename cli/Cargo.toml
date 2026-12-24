@@ -63,12 +63,17 @@ walkdir = "2"
 which = "6"
 zstd = "0.13"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "net", "process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 harbor-sandbox = { version = "0.1.0", path = "../crates/harbor-sandbox" }
 rmcp = { version = "3.9.0", features = ["server", "transport-io", "macros"] }
-rustix = { version = "1", features = ["event", "net", "process"] }
 signal-hook = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.32", features = ["socket", "user"] }
 
 [dev-dependencies]
 assert_cmd = "2"

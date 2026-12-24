@@ -67,11 +67,10 @@
       pkgs = import nixpkgs {inherit system;};
     in
       {
-        android-lib-shape =
-          assert self.lib ? mkAndroidSdk;
-          assert self.lib ? mkAndroidDevShell;
-          assert self.lib ? mkAndroidApk;
-            pkgs.runCommand "check-android-lib-shape" {} "touch $out";
+        android-lib-shape = assert self.lib ? mkAndroidSdk;
+        assert self.lib ? mkAndroidDevShell;
+        assert self.lib ? mkAndroidApk;
+          pkgs.runCommand "check-android-lib-shape" {} "touch $out";
       }
       // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
         android-worker = import "${harbor-rs}/nix/checks/android-worker.nix" {

@@ -117,19 +117,18 @@
 
   # Every declared system's archive descriptors, from data only. This is what
   # `binstall` is rendered from, so the TOML is the same on every host.
-  archives =
-    lib.concatMap (host:
-      map (target: let
-        spec = specFor host target;
-      in {
-        name = archiveName spec;
-        inherit (spec) system rustTarget;
-        format = archiveFormat spec.system;
-        validation = archiveValidation spec;
-        binaries = archiveBinaries spec.system;
-      })
-      targets.${host})
-    (lib.attrNames targets);
+  archives = lib.concatMap (host:
+    map (target: let
+      spec = specFor host target;
+    in {
+      name = archiveName spec;
+      inherit (spec) system rustTarget;
+      format = archiveFormat spec.system;
+      validation = archiveValidation spec;
+      binaries = archiveBinaries spec.system;
+    })
+    targets.${host})
+  (lib.attrNames targets);
 
   hostTargets = targets.${system} or [];
 
@@ -204,12 +203,12 @@
     then "binstall-metadata"
     else "binstall-metadata-${crate.name}";
   checks = lib.listToAttrs (map (crate:
-      lib.nameValuePair (checkName crate) (mkBinstallCheck {
-        inherit pkgs;
-        bundle = checkBundle;
-        cargoToml = crate.cargoToml;
-      }))
-    crateList);
+    lib.nameValuePair (checkName crate) (mkBinstallCheck {
+      inherit pkgs;
+      bundle = checkBundle;
+      cargoToml = crate.cargoToml;
+    }))
+  crateList);
 in
   assert lib.assertMsg (builtins.isString pname && pname != "")
   "harbor-rs: mkBinstallRelease 'pname' must be a non-empty string";

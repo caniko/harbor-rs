@@ -77,53 +77,51 @@
     archiveTimezone ? "UTC",
     binstallTagPrefix ? "",
   }: let
-    prepared =
-      lib.mapAttrs (system: spec: let
-        bundler =
-          spec.bundler or (
-            if builtins.hasAttr system bundlers
-            then bundlers.${system}
-            else throw "harbor-rs: no nix-bundle bundler for system '${system}'"
-          );
-        entries = lib.mapAttrs (binary: entry: let
-          binaryName = requireNonEmpty "portable release binary" binary;
-          package = entry.package or (throw "harbor-rs: portable entry '${binaryName}' is missing package");
-          source = "${package}/bin/${binaryName}";
-          wrapper =
-            pkgs.runCommand "${pname}-${binaryName}-portable-entrypoint" {
-              inherit version;
-              pname = "${pname}-${binaryName}";
-              meta.mainProgram = binaryName;
-            } ''
-              set -euo pipefail
-              test -x ${escapeShellArg source}
-              mkdir -p "$out/bin"
-              ln -s ${escapeShellArg source} "$out/bin/${binaryName}"
-            '';
-        in
-          bundler wrapper) (spec.entries or {});
+    prepared = lib.mapAttrs (system: spec: let
+      bundler =
+        spec.bundler or (
+          if builtins.hasAttr system bundlers
+          then bundlers.${system}
+          else throw "harbor-rs: no nix-bundle bundler for system '${system}'"
+        );
+      entries = lib.mapAttrs (binary: entry: let
+        binaryName = requireNonEmpty "portable release binary" binary;
+        package = entry.package or (throw "harbor-rs: portable entry '${binaryName}' is missing package");
+        source = "${package}/bin/${binaryName}";
+        wrapper =
+          pkgs.runCommand "${pname}-${binaryName}-portable-entrypoint" {
+            inherit version;
+            pname = "${pname}-${binaryName}";
+            meta.mainProgram = binaryName;
+          } ''
+            set -euo pipefail
+            test -x ${escapeShellArg source}
+            mkdir -p "$out/bin"
+            ln -s ${escapeShellArg source} "$out/bin/${binaryName}"
+          '';
       in
-        mkArchive {
-          inherit pname version system;
-          entries = builtins.mapAttrs (_: bundle: toString bundle) entries;
-          extraFiles = spec.extraFiles or {};
-          archiveTimezone = spec.archiveTimezone or archiveTimezone;
-        })
-      artifacts;
-    releaseArtifacts =
-      lib.mapAttrs (system: result:
-        (import ./release-artifacts.nix {inherit pkgs;}).mkReleaseArtifact {
-          inherit pname version system;
-          name = result.archiveName;
-          source = result.archive;
-          sourcePath = result.archiveName;
-          kind = "portable-binary-archive";
-          format = "tar.gz";
-          validation = "portable-executable";
-          consumable = true;
-          binaries = map (binary: "bin/${binary}") result.binaries;
-        })
-      prepared;
+        bundler wrapper) (spec.entries or {});
+    in
+      mkArchive {
+        inherit pname version system;
+        entries = builtins.mapAttrs (_: bundle: toString bundle) entries;
+        extraFiles = spec.extraFiles or {};
+        archiveTimezone = spec.archiveTimezone or archiveTimezone;
+      })
+    artifacts;
+    releaseArtifacts = lib.mapAttrs (system: result:
+      (import ./release-artifacts.nix {inherit pkgs;}).mkReleaseArtifact {
+        inherit pname version system;
+        name = result.archiveName;
+        source = result.archive;
+        sourcePath = result.archiveName;
+        kind = "portable-binary-archive";
+        format = "tar.gz";
+        validation = "portable-executable";
+        consumable = true;
+        binaries = map (binary: "bin/${binary}") result.binaries;
+      })
+    prepared;
     releaseBundle = (import ./release-artifacts.nix {inherit pkgs;}).mkReleaseBundle {
       inherit pname version binstallTagPrefix;
       artifacts = releaseArtifacts;

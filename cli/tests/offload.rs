@@ -21,8 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ use harbor_rs::offload::cli::{
 };
 use harbor_rs::offload::descriptor::{
     TrustPolicy, current_effective_uid, load_and_validate_descriptor, load_runtime_from,
-    validate_runtime_socket,
+    validate_runtime_socket, verify_peer_uid,
 };
 use harbor_rs::offload::diagnostics::{
     rewrite_json_diagnostic, rewrite_stream_line, validate_event_for_operation,
@@ -303,8 +303,26 @@ fn build_synthetic_elf64(machine: u16, interp: &str, runpath: &str, rpath: &str)
 
 type MockHttpRequest = (String, String, BTreeMap<String, String>, Vec<u8>);
 
+// Bound fixture waits even if preflight rejects the request before connecting.
+fn accept_broker(listener: &UnixListener) -> UnixStream {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let timeout = Duration::from_secs(5);
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    let ts = Timespec::try_from(timeout).unwrap();
+    assert_eq!(
+        poll(&mut fds, Some(&ts)).unwrap(),
+        1,
+        "no broker connection"
+    );
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    stream
+}
+
 /// Read one HTTP/1.1 request from a mock UDS broker connection: `(method, path, headers, body)`.
-fn read_mock_http_request(stream: &mut std::os::unix::net::UnixStream) -> Option<MockHttpRequest> {
+fn read_mock_http_request(stream: &mut UnixStream) -> Option<MockHttpRequest> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).ok()? == 0 {
@@ -339,12 +357,7 @@ fn read_mock_http_request(stream: &mut std::os::unix::net::UnixStream) -> Option
     Some((method, path, headers, body))
 }
 
-fn write_mock_http_response(
-    stream: &mut std::os::unix::net::UnixStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) {
+fn write_mock_http_response(stream: &mut UnixStream, status: u16, content_type: &str, body: &[u8]) {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -896,6 +909,7 @@ fn descriptor_and_socket_security_checks_refuse_untrusted_owner_mode_and_symlink
     let dir = tempdir().unwrap();
     let uid = current_effective_uid();
     let desc_path = write_descriptor_file(dir.path(), "canix/offload.sock", None, 180);
+    assert_eq!(uid, fs::metadata(&desc_path).unwrap().uid());
 
     // Non-root descriptor MUST be rejected by TrustPolicy::production() when running as non-root.
     if uid != 0 {
@@ -934,6 +948,10 @@ fn descriptor_and_socket_security_checks_refuse_untrusted_owner_mode_and_symlink
     assert!(
         validate_runtime_socket(rt.path(), "canix/offload.sock", TrustPolicy::for_uid(uid)).is_ok()
     );
+
+    let stream = UnixStream::connect(&sock_path).unwrap();
+    verify_peer_uid(&stream, uid).unwrap();
+    assert!(verify_peer_uid(&stream, uid ^ 1).is_err());
 }
 
 #[test]
@@ -984,13 +1002,12 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
     let mut total_attempts = 0usize;
 
     for mode_idx in 0..5usize {
-        // A 30 ms stall is enough to exercise the timeout path. For explicit
-        // denials, allow the normal entry-to-reservation budget (including Git
-        // discovery) so we measure the broker reply rather than another timeout.
-        let budget = if matches!(mode_idx, 2 | 3) {
-            harbor_rs::offload::wire::DEFAULT_PROBE_BUDGET_MS
+        // Include Git discovery in the budget. Only the blackhole needs a
+        // shorter deadline to leave time for local dispatch under the 200 ms cap.
+        let budget = if mode_idx == 0 {
+            100
         } else {
-            30
+            harbor_rs::offload::wire::DEFAULT_PROBE_BUDGET_MS
         };
         let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, budget);
         let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
@@ -1000,16 +1017,14 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
             let stop_clone = Arc::clone(&stop_flag);
             Some(thread::spawn(move || {
-                let mut handled = 0usize;
-                for conn in listener.incoming() {
-                    let Ok(mut stream) = conn else { break };
+                for _ in 0..40 {
+                    let mut stream = accept_broker(&listener);
                     if stop_clone.load(Ordering::SeqCst) > 0 {
                         break;
                     }
-                    handled += 1;
                     match mode_idx {
                         0 => {
-                            // Blackhole: read request headers/body then stall for 1 second.
+                            // Stall beyond the probe deadline.
                             let _ = read_mock_http_request(&mut stream);
                             thread::spawn(move || {
                                 thread::sleep(Duration::from_millis(500));
@@ -1039,9 +1054,6 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
                             );
                         }
                         _ => unreachable!(),
-                    }
-                    if handled >= 40 {
-                        break;
                     }
                 }
             }))
@@ -1150,9 +1162,9 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
         );
 
         stop_flag.store(1, Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+        let _ = UnixStream::connect(&sock_path);
         if let Some(h) = handle {
-            let _ = h.join();
+            h.join().unwrap();
         }
     }
 
@@ -1306,8 +1318,8 @@ fn ambiguous_start_ack_recovers_by_id_without_spawning_second_local_compile() {
     let server = thread::spawn(move || {
         let mut req_id = String::new();
         let mut manifest_digest = String::new();
-        for conn in listener.incoming().take(5) {
-            let mut stream = conn.unwrap();
+        for _ in 0..5 {
+            let mut stream = accept_broker(&listener);
             let Some((method, path, _headers, body)) = read_mock_http_request(&mut stream) else {
                 continue;
             };
@@ -2714,14 +2726,31 @@ fn verified_artifact_receives_parent_only_termination_signals() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn end_to_end_remote_cargo_run_keeps_post_dash_args_local_and_executes_verified_elf() {
-    // Use a genuine native Linux ELF binary (`sh`) so local execution runs with post-`--` args in local cwd!
-    let real_elf_path = which::which("sh").expect("locate native ELF `sh` binary");
-    let real_elf_bytes = fs::read(&real_elf_path).unwrap();
-    assert!(real_elf_bytes.starts_with(b"\x7fELF"));
-    let real_sha = sha256_hex(&real_elf_bytes);
-    let inspected = inspect_elf_bytes(&real_elf_bytes).unwrap();
+    let shell = fs::read(which::which("sh").unwrap()).unwrap();
+    assert!(shell.starts_with(b"\x7fELF"));
+    exercise_remote_cargo_run(shell);
+}
+
+#[test]
+fn end_to_end_remote_cargo_run_refuses_signed_non_elf_and_keeps_args_local() {
+    exercise_remote_cargo_run(b"#!/bin/sh\nexec sh \"$@\"\n".to_vec());
+}
+
+fn exercise_remote_cargo_run(artifact: Vec<u8>) {
+    let is_elf = artifact.starts_with(b"\x7fELF");
+    let (interp_srv, reqs_srv) = if is_elf {
+        let inspected = inspect_elf_bytes(&artifact).unwrap();
+        (
+            inspected.interpreter,
+            inspected.nix_store_roots.into_iter().collect::<Vec<_>>(),
+        )
+    } else {
+        (None, Vec::new())
+    };
+    let real_sha_srv = sha256_hex(&artifact);
 
     let repo_dir = tempdir().unwrap();
     init_cargo_git_repo(repo_dir.path());
@@ -2738,16 +2767,12 @@ fn end_to_end_remote_cargo_run_keeps_post_dash_args_local_and_executes_verified_
     let host_runtime = HostRuntimeSpec::detect_production();
     let expected_owner_srv = host_runtime.expected_owner.clone();
     let expected_system_srv = host_runtime.system.clone();
-    let real_elf_srv = real_elf_bytes;
-    let real_sha_srv = real_sha;
-    let interp_srv = inspected.interpreter.clone();
-    let reqs_srv: Vec<String> = inspected.nix_store_roots.into_iter().collect();
 
     let server = thread::spawn(move || {
         let mut req_id = String::new();
         let mut manifest_digest = String::new();
-        for conn in listener.incoming().take(6) {
-            let mut stream = conn.unwrap();
+        for _ in 0..6 {
+            let mut stream = accept_broker(&listener);
             let Some((method, path, _headers, body)) = read_mock_http_request(&mut stream) else {
                 continue;
             };
@@ -2834,7 +2859,7 @@ fn end_to_end_remote_cargo_run_keeps_post_dash_args_local_and_executes_verified_
                     name: "demo-true".to_string(),
                     rel_path: "debug/demo-true".to_string(),
                     sha256: real_sha_srv.clone(),
-                    size: real_elf_srv.len() as u64,
+                    size: artifact.len() as u64,
                     elf_interp: interp_srv.clone(),
                     nix_store_requisites: reqs_srv.clone(),
                     owner: expected_owner_srv.clone(),
@@ -2878,12 +2903,7 @@ fn end_to_end_remote_cargo_run_keeps_post_dash_args_local_and_executes_verified_
                     ndjson.as_bytes(),
                 );
             } else if method == "GET" && path.ends_with(&format!("/artifacts/{real_sha_srv}")) {
-                write_mock_http_response(
-                    &mut stream,
-                    200,
-                    "application/octet-stream",
-                    &real_elf_srv,
-                );
+                write_mock_http_response(&mut stream, 200, "application/octet-stream", &artifact);
                 break;
             }
         }
@@ -2924,17 +2944,26 @@ fn end_to_end_remote_cargo_run_keeps_post_dash_args_local_and_executes_verified_
         event_idle_timeout: Duration::from_secs(5),
     };
 
-    let outcome = run_with_context(
+    let result = run_with_context(
         &args,
         &ctx,
         &sig_verifier,
         &AllowAllNixVerifier,
         &StaticFixtureProbe::default(),
         Instant::now(),
-    )
-    .expect("remote cargo run should download, verify, install, and execute locally");
+    );
     server.join().unwrap();
 
+    if !is_elf {
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("refusing to execute non-ELF artifact"),
+            "{error:#}"
+        );
+        assert!(!repo_dir.path().join("local-run-proof.txt").exists());
+        return;
+    }
+    let outcome = result.expect("verified ELF should execute locally");
     assert!(outcome.executed_remotely);
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.installed_artifacts.len(), 1);
@@ -2956,35 +2985,34 @@ fn status_subcommand_reports_live_mock_broker_pools() {
     let listener = UnixListener::bind(&sock_path).unwrap();
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
     let server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let _ = read_mock_http_request(&mut stream);
-            let body = serde_json::json!({
-                "schemaVersion": 1,
-                "generation": 12,
-                "bootId": "boot-1",
-                "gatewayRef": "cloud-primary",
-                "healthy": true,
-                "observedAtMonoMs": 4200,
-                "freshnessTtlMs": 2000,
-                "lanes": ["cargo", "nix-job"],
+        let mut stream = accept_broker(&listener);
+        read_mock_http_request(&mut stream).unwrap();
+        let body = serde_json::json!({
+            "schemaVersion": 1,
+            "generation": 12,
+            "bootId": "boot-1",
+            "gatewayRef": "cloud-primary",
+            "healthy": true,
+            "observedAtMonoMs": 4200,
+            "freshnessTtlMs": 2000,
+            "lanes": ["cargo", "nix-job"],
+            "features": ["userns-nix-sandbox"],
+            "pools": [{
+                "poolId": "pool-a",
+                "system": "x86_64-linux",
+                "trust": "dev",
                 "features": ["userns-nix-sandbox"],
-                "pools": [{
-                    "poolId": "pool-a",
-                    "system": "x86_64-linux",
-                    "trust": "dev",
-                    "features": ["userns-nix-sandbox"],
-                    "readySlots": 4,
-                    "scaleFromZero": false
-                }],
-                "reason": null
-            });
-            write_mock_http_response(
-                &mut stream,
-                200,
-                "application/json",
-                &serde_json::to_vec(&body).unwrap(),
-            );
-        }
+                "readySlots": 4,
+                "scaleFromZero": false
+            }],
+            "reason": null
+        });
+        write_mock_http_response(
+            &mut stream,
+            200,
+            "application/json",
+            &serde_json::to_vec(&body).unwrap(),
+        );
     });
 
     let args = OffloadArgs {
@@ -3346,8 +3374,8 @@ fn regression_03_24_nextest_upfront_affinity_gate_prelist_and_strict_reconciliat
     let srv2 = thread::spawn(move || {
         let mut req_id = String::new();
         let mut manifest_digest = String::new();
-        for conn in listener2.incoming().take(5) {
-            let mut stream = conn.unwrap();
+        for _ in 0..5 {
+            let mut stream = accept_broker(&listener2);
             let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream) else {
                 continue;
             };
@@ -3533,8 +3561,8 @@ fn regression_05_finite_ndjson_event_pages_exceeding_five_polls_succeed() {
     let srv = thread::spawn(move || {
         let mut req_id = String::new();
         let mut manifest_digest = String::new();
-        for conn in listener.incoming().take(32) {
-            let mut stream = conn.unwrap();
+        for _ in 0..32 {
+            let mut stream = accept_broker(&listener);
             let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream) else {
                 continue;
             };
@@ -3700,8 +3728,8 @@ fn regression_06_start_http_503_upstream_error_recovers_without_local_compile() 
     let srv = thread::spawn(move || {
         let mut req_id = String::new();
         let mut manifest_digest = String::new();
-        for conn in listener.incoming().take(5) {
-            let mut stream = conn.unwrap();
+        for _ in 0..5 {
+            let mut stream = accept_broker(&listener);
             let Some((method, path, _hdrs, body)) = read_mock_http_request(&mut stream) else {
                 continue;
             };
@@ -3824,16 +3852,15 @@ fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let srv = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let _ = read_mock_http_request(&mut stream);
-            // Trickle 1 header byte every 35 ms (total >700 ms) — MUST abort within 80 ms budget!
-            for &b in b"HTTP/1.1 200 OK\r\nX-Slow: 1\r\n\r\n" {
-                if stream.write_all(&[b]).is_err() {
-                    break;
-                }
-                let _ = stream.flush();
-                thread::sleep(Duration::from_millis(35));
+        let mut stream = accept_broker(&listener);
+        read_mock_http_request(&mut stream).unwrap();
+        // Trickle 1 header byte every 35 ms (total >700 ms) — MUST abort within 80 ms budget!
+        for &b in b"HTTP/1.1 200 OK\r\nX-Slow: 1\r\n\r\n" {
+            if stream.write_all(&[b]).is_err() {
+                break;
             }
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(35));
         }
     });
 
@@ -3874,7 +3901,7 @@ fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
     )
     .unwrap();
     let elapsed = t0.elapsed();
-    let _ = srv.join();
+    srv.join().unwrap();
     assert!(!outcome.executed_remotely);
     assert!(outcome.offline_fallback);
     assert!(

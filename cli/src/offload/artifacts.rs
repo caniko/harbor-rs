@@ -654,10 +654,7 @@ pub fn verify_and_install_artifact_bytes(
     // 5. Inspect ELF ABI, PT_INTERP, DT_RUNPATH, DT_RPATH, DT_NEEDED, and verify every /nix/store/* requisite.
     let is_elf = bytes.starts_with(b"\x7fELF");
     if require_executable_elf && !is_elf {
-        bail!(
-            "refusing to execute non-ELF artifact `{}` on Linux host",
-            descriptor.name
-        );
+        bail!("refusing to execute non-ELF artifact `{}`", descriptor.name);
     }
 
     let elf_info = if is_elf {
@@ -1107,20 +1104,15 @@ fn atomic_install_artifact(
 }
 
 fn detect_local_cpu_features() -> BTreeSet<String> {
-    let mut features = BTreeSet::new();
     #[cfg(target_os = "linux")]
     if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
         for line in cpuinfo.lines() {
-            if let Some((_, rhs)) = line.split_once(':') {
-                let lhs = line.split(':').next().unwrap_or("").trim();
-                if lhs == "flags" || lhs == "Features" {
-                    for flag in rhs.split_whitespace() {
-                        features.insert(flag.to_string());
-                    }
-                    break;
-                }
+            if let Some((key, value)) = line.split_once(':')
+                && matches!(key.trim(), "flags" | "Features")
+            {
+                return value.split_whitespace().map(str::to_owned).collect();
             }
         }
     }
-    features
+    BTreeSet::new()
 }

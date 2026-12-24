@@ -41,8 +41,7 @@
     assert pkgs.lib.assertMsg (comment == null || builtins.isString comment)
     "harbor-rs: mkMinisignSign 'comment' must be a string";
     assert pkgs.lib.assertMsg (trustedComment == null || builtins.isString trustedComment)
-    "harbor-rs: mkMinisignSign 'trustedComment' must be a string";
-    let
+    "harbor-rs: mkMinisignSign 'trustedComment' must be a string"; let
       filesBash = builtins.concatStringsSep " " (map pkgs.lib.escapeShellArg files);
       commentArg =
         if comment == null
@@ -106,8 +105,7 @@
     assert pkgs.lib.assertMsg (builtins.all builtins.isString files)
     "harbor-rs: mkMinisignVerify 'files' entries must be strings";
     assert pkgs.lib.assertMsg (builtins.isString publicKeyFile)
-    "harbor-rs: mkMinisignVerify 'publicKeyFile' must be a string";
-    let
+    "harbor-rs: mkMinisignVerify 'publicKeyFile' must be a string"; let
       filesBash = builtins.concatStringsSep " " (map pkgs.lib.escapeShellArg files);
       pubArg = pkgs.lib.escapeShellArg publicKeyFile;
 
