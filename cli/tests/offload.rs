@@ -1005,8 +1005,8 @@ fn stalled_probe_bodies_respect_the_original_deadline() {
 
 #[test]
 fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
-    // Isolate PATH without charging process startup against Harbor's entry
-    // clock. Include production context discovery and the local child's exit.
+    // Include production context discovery and the successful Cargo spawn
+    // in the handoff clock, but not the time spent building locally.
     const CHILD: &str = "HARBOR_TEST_SLOW_GIT_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let mode = std::env::var("HARBOR_OFFLOAD").unwrap();
@@ -1021,13 +1021,25 @@ fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
             }),
         };
         let start = Instant::now();
-        let result = harbor_rs::offload::cli::run(&args);
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_millis(200), "{mode}: {elapsed:?}");
+        let result = run_with_context(
+            &args,
+            &RuntimeContext::production().unwrap(),
+            &Ed25519ArtifactSignatureVerifier::from_production_dir(),
+            &harbor_rs::offload::artifacts::LocalNixStoreVerifier {
+                require_nix_signature: true,
+            },
+            &harbor_rs::offload::nextest::HostFixtureProbe,
+            start,
+        );
         if mode == "remote" {
+            assert!(start.elapsed() < Duration::from_millis(200));
             assert!(format!("{:#}", result.unwrap_err()).contains("preflight deadline exceeded"));
         } else {
-            result.unwrap();
+            let outcome = result.unwrap();
+            assert_eq!(outcome.exit_code, 0);
+            assert!(!outcome.executed_remotely);
+            assert!(outcome.reservation_elapsed_ms < 200, "{outcome:?}");
+            assert!(start.elapsed() >= Duration::from_secs(1));
         }
         return;
     }
@@ -1039,7 +1051,7 @@ fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
     // cannot stand in for /bin/sh in the Nix sandbox.
     for (name, body) in [
         ("git", "exec sleep 1"),
-        ("cargo", "test \"$1\" = check && : > cargo-ran"),
+        ("cargo", "test \"$1\" = check && sleep 1 && : > cargo-ran"),
     ] {
         let file = path.join(name);
         fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -1084,10 +1096,28 @@ fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
 
 #[test]
 fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
-    let repo_dir = tempdir().unwrap();
-    init_cargo_git_repo(repo_dir.path());
+    // A concurrent fork in another test can hold Git's output pipes open
+    // until exec. Give these probes their own descriptor table, like the CLI.
+    const CHILD: &str = "HARBOR_TEST_FALLBACK_REPO";
+    let Some(repo_dir) = std::env::var_os(CHILD) else {
+        let repo = tempdir().unwrap();
+        init_cargo_git_repo(repo.path());
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fallback_completes_under_200ms_across_100_blackhole_and_error_attempts",
+            ])
+            .env(CHILD, repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        let invocations = fs::read_to_string(repo.path().join("cargo-ran")).unwrap();
+        assert!(invocations.lines().eq(std::iter::repeat_n("--locked", 100)));
+        return;
+    };
+    let repo_dir = PathBuf::from(repo_dir);
     let uid = current_effective_uid();
-    let fake_cargo = check_shell(repo_dir.path());
+    let fake_cargo = check_shell(&repo_dir);
 
     let desc_dir = tempdir().unwrap();
 
@@ -1112,19 +1142,20 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
             let stop_clone = Arc::clone(&stop_flag);
             Some(thread::spawn(move || {
-                for _ in 0..40 {
+                // A timeout also sends DELETE. Keep accepting through the
+                // forced-remote attempt instead of counting connections.
+                loop {
                     let mut stream = accept_broker(&listener);
                     if stop_clone.load(Ordering::SeqCst) > 0 {
                         break;
                     }
                     match mode_idx {
                         0 => {
-                            // Stall beyond the probe deadline.
-                            let _ = read_mock_http_request(&mut stream);
-                            thread::spawn(move || {
-                                thread::sleep(Duration::from_millis(500));
-                                drop(stream);
-                            });
+                            let (method, _, _, _) = read_mock_http_request(&mut stream).unwrap();
+                            if method == "POST" {
+                                // Withhold the reply until the client abandons the probe.
+                                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                            }
                         }
                         1 => {
                             // Immediate connection reset / EOF drop.
@@ -1173,7 +1204,7 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
                 runtime_dir: Some(rt.path().to_path_buf()),
                 policy: TrustPolicy::for_uid(uid),
                 cargo_bin: fake_cargo.clone(),
-                cwd: repo_dir.path().to_path_buf(),
+                cwd: repo_dir.clone(),
                 env_vars: BTreeMap::new(),
                 artifact_cache_root: None,
                 host_runtime: HostRuntimeSpec::detect_local(),
@@ -1195,7 +1226,10 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
                 start,
             )
             .expect("auto fallback must succeed");
-            let wall_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let wall_ms = outcome.reservation_elapsed_ms;
+            if mode_idx == 0 {
+                assert!(wall_ms >= budget, "blackhole returned early: {outcome:?}");
+            }
             max_ms = max_ms.max(wall_ms);
             total_attempts += 1;
 
@@ -1208,7 +1242,7 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
             // Blackhole, EOF drop, and missing broker must activate offline fallback;
             // 403/429 must stay standard local (not falsely offline).
             if matches!(mode_idx, 0 | 1 | 4) {
-                assert!(outcome.offline_fallback);
+                assert!(outcome.offline_fallback, "mode {mode_idx}: {outcome:?}");
             } else {
                 assert!(!outcome.offline_fallback, "mode {mode_idx}: {outcome:?}");
             }
@@ -1222,7 +1256,7 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
             runtime_dir: Some(rt.path().to_path_buf()),
             policy: TrustPolicy::for_uid(uid),
             cargo_bin: fake_cargo.clone(),
-            cwd: repo_dir.path().to_path_buf(),
+            cwd: repo_dir.clone(),
             env_vars: remote_env,
             artifact_cache_root: None,
             host_runtime: HostRuntimeSpec::detect_local(),
@@ -1257,7 +1291,7 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
         );
 
         stop_flag.store(1, Ordering::SeqCst);
-        let _ = UnixStream::connect(&sock_path);
+        let _wake = UnixStream::connect(&sock_path);
         if let Some(h) = handle {
             h.join().unwrap();
         }
@@ -1265,8 +1299,6 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
 
     assert_eq!(total_attempts, 100);
     assert!(max_ms < 200, "max fallback latency {max_ms}ms >= 200ms");
-    let invocations = fs::read_to_string(repo_dir.path().join("cargo-ran")).unwrap();
-    assert!(invocations.lines().eq(std::iter::repeat_n("--locked", 100)));
 }
 
 #[test]
@@ -4004,7 +4036,7 @@ fn regression_07_slow_loris_headers_respect_monotonic_deadline() {
         t0,
     )
     .unwrap();
-    let elapsed = t0.elapsed();
+    let elapsed = Duration::from_millis(outcome.reservation_elapsed_ms);
     srv.join().unwrap();
     assert!(!outcome.executed_remotely);
     assert!(outcome.offline_fallback);

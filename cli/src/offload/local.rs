@@ -354,11 +354,26 @@ pub fn run_local_cargo(
     cwd: &Path,
     mode: &LocalDispatchMode,
 ) -> Result<i32> {
+    let (exit_code, _) = run_local_cargo_timed(cargo_bin, subcommand, args, cwd, mode)?;
+    Ok(exit_code)
+}
+
+/// Record the handoff only after the OS accepts the child. Waiting for
+/// the compile to finish is not part of reservation latency.
+pub(super) fn run_local_cargo_timed(
+    cargo_bin: &Path,
+    subcommand: &str,
+    args: &[String],
+    cwd: &Path,
+    mode: &LocalDispatchMode,
+) -> Result<(i32, Instant)> {
     let parent_env: BTreeMap<String, String> = std::env::vars().collect();
     let plan = plan_child_env_for_cwd(mode, cwd, &parent_env, None);
     let mut cmd = build_local_cargo_command(cargo_bin, subcommand, args, cwd, &plan);
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to spawn local cargo `{}`", cargo_bin.display()))?;
-    Ok(status.code().unwrap_or(1))
+    let dispatched = Instant::now();
+    let status = child.wait().context("wait for local cargo")?;
+    Ok((status.code().unwrap_or(1), dispatched))
 }

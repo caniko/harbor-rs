@@ -469,13 +469,11 @@ impl BrokerClient {
         stream
             .write_all(req.as_bytes())
             .context("write artifact GET request")?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .context("set artifact read timeout")?;
 
         let (head, leftover) = read_http_head(&stream, deadline, timeout_ms, false)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut chained = BufReader::new(Cursor::new(leftover).chain(stream));
+        let body_reader = CancellableUnixReader::new(stream, timeout, None);
+        let mut chained = BufReader::new(Cursor::new(leftover).chain(body_reader));
         if head.status != 200 {
             let body = read_chained_body(&mut chained, &head);
             bail!("{}", map_http_error(head.status, &body));
@@ -755,21 +753,17 @@ impl Read for CancellableUnixReader<'_> {
                     "cancelled by signal",
                 ));
             }
-            let elapsed = self.last_activity.elapsed();
-            if elapsed >= self.idle_timeout {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "event stream idle timeout exceeded",
-                ));
-            }
-            let rem = self.idle_timeout.saturating_sub(elapsed);
-            let slice = if self.cancel_flag.is_some() {
-                rem.min(STREAM_CANCEL_POLL_SLICE)
+            let idle_deadline = self.last_activity + self.idle_timeout;
+            let deadline = if self.cancel_flag.is_some() {
+                idle_deadline.min(Instant::now() + STREAM_CANCEL_POLL_SLICE)
             } else {
-                rem
+                idle_deadline
             };
-            self.stream.set_read_timeout(Some(slice))?;
-            match self.stream.read(buf) {
+            let mut reader = DeadlineUnixReader {
+                stream: &self.stream,
+                deadline,
+            };
+            match reader.read(buf) {
                 Ok(n) => {
                     if n > 0 {
                         self.last_activity = Instant::now();
@@ -777,29 +771,8 @@ impl Read for CancellableUnixReader<'_> {
                     return Ok(n);
                 }
                 Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if is_cancelled(self.cancel_flag) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::ConnectionAborted,
-                            "cancelled by signal",
-                        ));
-                    }
-                    if self.last_activity.elapsed() >= self.idle_timeout {
-                        return Err(e);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    if is_cancelled(self.cancel_flag) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::ConnectionAborted,
-                            "cancelled by signal",
-                        ));
-                    }
-                }
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        && Instant::now() < idle_deadline => {}
                 Err(e) => return Err(e),
             }
         }
@@ -843,7 +816,6 @@ fn read_http_head_cancellable(
             } else {
                 deadline
             },
-            budget_ms,
         };
         let n = match reader.read(&mut chunk) {
             Ok(n) => n,
@@ -960,11 +932,7 @@ fn read_remaining_body(
 ) -> std::result::Result<Vec<u8>, BrokerError> {
     const MAX_JSON_BODY: usize = 32 * 1024 * 1024;
     let start = Instant::now();
-    let mut reader = DeadlineUnixReader {
-        stream,
-        deadline,
-        budget_ms,
-    };
+    let mut reader = DeadlineUnixReader { stream, deadline };
 
     if head.chunked {
         let mut out = Vec::new();
@@ -1056,7 +1024,6 @@ fn read_chained_body<R: BufRead>(reader: &mut R, head: &HttpHead) -> Vec<u8> {
 struct DeadlineUnixReader<'a> {
     stream: &'a std::os::unix::net::UnixStream,
     deadline: Instant,
-    budget_ms: u64,
 }
 
 #[cfg(unix)]
@@ -1065,16 +1032,15 @@ impl Read for DeadlineUnixReader<'_> {
         use rustix::io::Errno;
         use rustix::net::{RecvFlags, recv};
 
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // On Darwin a peer close can make setsockopt(SO_RCVTIMEO) fail
+        // with EINVAL even with a complete reply queued. Drain first and
+        // wait on the descriptor only when recv would block.
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= self.deadline {
                 return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            // Staging, event streams and start recovery use longer socket
-            // timeouts. Only a short probe needs a strict kernel timer.
-            if self.budget_ms > crate::offload::wire::DEFAULT_PROBE_BUDGET_MS {
-                self.stream.set_read_timeout(Some(remaining))?;
-                return self.stream.read(buf);
             }
             match recv(self.stream, &mut *buf, RecvFlags::DONTWAIT) {
                 Ok((n, _)) => return Ok(n),
@@ -1282,5 +1248,30 @@ impl<R: BufRead> Read for ChunkedReader<'_, R> {
             self.consume_crlf()?;
         }
         Ok(n)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn drains_queued_response_after_broker_close() {
+        let (client, mut broker) = UnixStream::pair().unwrap();
+        broker
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+            .unwrap();
+        drop(broker);
+
+        let timeout = Duration::from_secs(5);
+        let (head, leftover) =
+            read_http_head(&client, Instant::now() + timeout, 5000, false).unwrap();
+        assert_eq!(head.content_length, Some(4));
+        let mut body = leftover;
+        CancellableUnixReader::new(client, timeout, None)
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, b"done");
     }
 }

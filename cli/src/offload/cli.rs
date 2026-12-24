@@ -248,6 +248,8 @@ pub struct OffloadExecutionOutcome {
     pub exit_code: i32,
     pub executed_remotely: bool,
     pub offline_fallback: bool,
+    /// Time from entry to a reservation grant or, on pre-reservation
+    /// Cargo fallback, successful child launch (not local build time).
     pub reservation_elapsed_ms: u64,
     pub fallback_reason: Option<String>,
     pub installed_artifacts: Vec<PathBuf>,
@@ -560,24 +562,29 @@ fn run_cargo_offload(
 ) -> Result<OffloadExecutionOutcome> {
     const TEST_RUN_FAILED: i32 = 100;
 
-    // 1. Explicit local mode (`--local-only` or `HARBOR_OFFLOAD=local`): zero broker calls,
-    //    zero source upload, verbatim local CLI behavior.
-    if mode == EffectiveOffloadMode::Local {
-        let exit_code = run_local_cargo(
+    let dispatch_local = |dispatch: &LocalDispatchMode, reason: String| {
+        let (exit_code, dispatched) = super::local::run_local_cargo_timed(
             &ctx.cargo_bin,
             &cargo_args.subcommand,
             &cargo_args.args,
             &ctx.cwd,
-            &LocalDispatchMode::Standard,
+            dispatch,
         )?;
-        return Ok(OffloadExecutionOutcome {
+        Ok(OffloadExecutionOutcome {
             exit_code,
             executed_remotely: false,
-            offline_fallback: false,
-            reservation_elapsed_ms: elapsed_ms(entry_instant),
-            fallback_reason: Some("local mode requested".to_string()),
+            offline_fallback: matches!(dispatch, LocalDispatchMode::OfflineFallback { .. }),
+            reservation_elapsed_ms: u64::try_from(
+                dispatched.duration_since(entry_instant).as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            fallback_reason: Some(reason),
             installed_artifacts: Vec::new(),
-        });
+        })
+    };
+
+    if mode == EffectiveOffloadMode::Local {
+        return dispatch_local(&LocalDispatchMode::Standard, "local mode requested".into());
     }
 
     let runtime = match ctx.runtime_dir.as_deref() {
@@ -603,23 +610,8 @@ fn run_cargo_offload(
             if mode == EffectiveOffloadMode::Remote {
                 bail!("remote offload refused: {err:#}");
             }
-            let elapsed = elapsed_ms(entry_instant);
             eprintln!("harbor-rs offload: running locally ({err:#})");
-            let exit_code = run_local_cargo(
-                &ctx.cargo_bin,
-                &cargo_args.subcommand,
-                &cargo_args.args,
-                &ctx.cwd,
-                &LocalDispatchMode::Standard,
-            )?;
-            return Ok(OffloadExecutionOutcome {
-                exit_code,
-                executed_remotely: false,
-                offline_fallback: false,
-                reservation_elapsed_ms: elapsed,
-                fallback_reason: Some(err.to_string()),
-                installed_artifacts: Vec::new(),
-            });
+            return dispatch_local(&LocalDispatchMode::Standard, err.to_string());
         }
     };
 
@@ -638,21 +630,7 @@ fn run_cargo_offload(
                 bail!("remote offload refused: {reason}");
             }
             eprintln!("harbor-rs offload: running locally ({reason})");
-            let exit_code = run_local_cargo(
-                &ctx.cargo_bin,
-                &cargo_args.subcommand,
-                &cargo_args.args,
-                &ctx.cwd,
-                &LocalDispatchMode::Standard,
-            )?;
-            return Ok(OffloadExecutionOutcome {
-                exit_code,
-                executed_remotely: false,
-                offline_fallback: false,
-                reservation_elapsed_ms: elapsed_ms(entry_instant),
-                fallback_reason: Some(reason),
-                installed_artifacts: Vec::new(),
-            });
+            return dispatch_local(&LocalDispatchMode::Standard, reason);
         }
 
         if !nextest_compile_only && let Some(prelist_json) = &ctx.prelisted_nextest_json {
@@ -708,27 +686,12 @@ fn run_cargo_offload(
             if mode == EffectiveOffloadMode::Remote {
                 bail!("remote offload unavailable: {err}");
             }
-            let elapsed = elapsed_ms(entry_instant);
             let dispatch_mode = LocalDispatchMode::OfflineFallback {
                 runtime_dir: ctx.runtime_dir.clone(),
                 offline_sccache_socket_rel: None,
                 policy: ctx.policy,
             };
-            let exit_code = run_local_cargo(
-                &ctx.cargo_bin,
-                &cargo_args.subcommand,
-                &cargo_args.args,
-                &ctx.cwd,
-                &dispatch_mode,
-            )?;
-            return Ok(OffloadExecutionOutcome {
-                exit_code,
-                executed_remotely: false,
-                offline_fallback: true,
-                reservation_elapsed_ms: elapsed,
-                fallback_reason: Some(err.to_string()),
-                installed_artifacts: Vec::new(),
-            });
+            return dispatch_local(&dispatch_mode, err.to_string());
         }
     };
 
@@ -737,22 +700,7 @@ fn run_cargo_offload(
         if mode == EffectiveOffloadMode::Remote {
             bail!("{reason}");
         }
-        let elapsed = elapsed_ms(entry_instant);
-        let exit_code = run_local_cargo(
-            &ctx.cargo_bin,
-            &cargo_args.subcommand,
-            &cargo_args.args,
-            &ctx.cwd,
-            &LocalDispatchMode::Standard,
-        )?;
-        return Ok(OffloadExecutionOutcome {
-            exit_code,
-            executed_remotely: false,
-            offline_fallback: false,
-            reservation_elapsed_ms: elapsed,
-            fallback_reason: Some(reason),
-            installed_artifacts: Vec::new(),
-        });
+        return dispatch_local(&LocalDispatchMode::Standard, reason);
     }
 
     let client = BrokerClient::new(
@@ -782,28 +730,12 @@ fn run_cargo_offload(
             if mode == EffectiveOffloadMode::Remote || !err.allows_auto_fallback() {
                 bail!("remote offload reservation failed: {err}");
             }
-            let elapsed = elapsed_ms(entry_instant);
-            let offline = err.indicates_offline();
-            let dispatch_mode = if offline {
+            let dispatch_mode = if err.indicates_offline() {
                 offline_dispatch_mode(&rt, ctx.policy)
             } else {
                 LocalDispatchMode::Standard
             };
-            let exit_code = run_local_cargo(
-                &ctx.cargo_bin,
-                &cargo_args.subcommand,
-                &cargo_args.args,
-                &ctx.cwd,
-                &dispatch_mode,
-            )?;
-            return Ok(OffloadExecutionOutcome {
-                exit_code,
-                executed_remotely: false,
-                offline_fallback: offline,
-                reservation_elapsed_ms: elapsed,
-                fallback_reason: Some(err.to_string()),
-                installed_artifacts: Vec::new(),
-            });
+            return dispatch_local(&dispatch_mode, err.to_string());
         }
     };
     let reservation_elapsed_ms = elapsed_ms(entry_instant);
