@@ -8713,6 +8713,11 @@ printf '{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}\n'
                 "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
                 "--cfg offload_review_target",
             ),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+                "/home/user/tools/instrumented-linker",
+            ),
+            ("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "cc"),
         ] {
             let env = BTreeMap::from([(env_key.to_string(), env_val.to_string())]);
             let err = evaluate_remote_eligibility(
@@ -8733,7 +8738,7 @@ printf '{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}\n'
             );
         }
 
-        // Empty overrides, host sccache wrapper, and Nix devShell target linker vars remain admissible.
+        // Empty overrides and the host sccache wrapper remain admissible.
         let allowed_env = BTreeMap::from([
             ("RUSTFLAGS".to_string(), String::new()),
             ("CARGO_ENCODED_RUSTFLAGS".to_string(), String::new()),
@@ -8743,7 +8748,7 @@ printf '{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}\n'
             ),
             (
                 "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER".to_string(),
-                "cc".to_string(),
+                String::new(),
             ),
         ]);
         evaluate_remote_eligibility(

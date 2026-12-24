@@ -565,6 +565,9 @@ pub fn evaluate_remote_eligibility(
                     | "CARGO_BUILD_RUSTDOC"
                     | "CARGO_RESOLVER_LOCKFILE_PATH"
             )
+            // Even a bare linker name is resolved on the caller's PATH and
+            // can override a different linker from the locked dev shell.
+            || (k.starts_with("CARGO_TARGET_") && k.ends_with("_LINKER"))
             || k.starts_with("CARGO_PROFILE_")
             || k.starts_with("CARGO_UNSTABLE_")
         {
