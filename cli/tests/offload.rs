@@ -1041,6 +1041,8 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
 
 #[test]
 fn offline_sccache_child_routing_and_lspmux_parent_env_invariance() {
+    use harbor_rs::offload::local::plan_child_env_for_cwd;
+
     let before_lspmux = capture_lspmux_env();
     let uid = current_effective_uid();
     let (rt, canix_dir, _broker_sock) = prepare_runtime_dir();
@@ -1129,15 +1131,31 @@ fn offline_sccache_child_routing_and_lspmux_parent_env_invariance() {
     assert!(plan_b.remove.contains(&"RUSTC_WRAPPER".to_string()));
     assert!(plan_b.remove.contains(&"SCCACHE_SERVER_UDS".to_string()));
 
-    // Non-Harbor custom RUSTC_WRAPPER is preserved (NOT unset).
-    let mut custom_env = parent_env.clone();
-    custom_env.insert(
-        "RUSTC_WRAPPER".to_string(),
-        "/usr/local/bin/my-wrapper".to_string(),
-    );
-    let plan_custom = plan_child_env(&mode_without_sock, &custom_env, None);
-    assert!(!plan_custom.unset_harbor_wrapper);
-    assert!(!plan_custom.remove.contains(&"RUSTC_WRAPPER".to_string()));
+    // A working disk cache must not displace a project wrapper or an explicit opt-out.
+    let project = tempdir().unwrap();
+    fs::create_dir(project.path().join(".cargo")).unwrap();
+    let config = project.path().join(".cargo/config.toml");
+    let offline_only = BTreeMap::from([("CARGO_NET_OFFLINE".to_string(), "true".to_string())]);
+    let assert_preserved = |env: &BTreeMap<String, String>| {
+        for mode in [&mode_with_disk_sock, &mode_without_sock] {
+            let plan = plan_child_env_for_cwd(mode, project.path(), env, Some(&plain_sccache));
+            assert_eq!(plan.set, offline_only);
+            assert!(plan.remove.is_empty());
+            assert!(!plan.offline_sccache_active);
+            assert!(!plan.unset_harbor_wrapper);
+        }
+    };
+    fs::write(&config, "[build]\nrustc-wrapper = 'instrument-rustc'\n").unwrap();
+    assert_preserved(&BTreeMap::new());
+
+    fs::write(&config, "[build]\nrustc-wrapper = 'sccache'\n").unwrap();
+    for env in [
+        BTreeMap::from([("CARGO_BUILD_RUSTC_WRAPPER".into(), "trace-rustc".into())]),
+        BTreeMap::from([("RUSTC_WRAPPER".into(), "trace-rustc".into())]),
+        BTreeMap::from([("RUSTC_WRAPPER".into(), String::new())]),
+    ] {
+        assert_preserved(&env);
+    }
 
     // Parent process lspmux env vars MUST remain byte-identical!
     let after_lspmux = capture_lspmux_env();

@@ -69,9 +69,9 @@ pub fn capture_lspmux_env() -> BTreeMap<String, Option<OsString>> {
 pub enum LocalDispatchMode {
     /// Normal local execution preserving the inherited environment verbatim.
     Standard,
-    /// Offline fallback (`CARGO_NET_OFFLINE=true`), routing compiler caching in the
-    /// child exclusively to a validated host disk-only `offlineSccacheSocket` when
-    /// available, or disabling only the Harbor-managed `RUSTC_WRAPPER` otherwise.
+    /// Offline fallback (`CARGO_NET_OFFLINE=true`). Route a Harbor-managed wrapper
+    /// to the validated disk-only socket or disable it in the child. Leave other
+    /// compiler wrappers and explicit opt-outs alone.
     OfflineFallback {
         /// Validated `$XDG_RUNTIME_DIR` root.
         runtime_dir: Option<PathBuf>,
@@ -95,17 +95,14 @@ pub struct ChildEnvPlan {
 
 /// Compute the child-only environment mutation plan for `mode` given `parent_env`.
 ///
-/// Never talks to the running `disk,s3` daemon with altered client variables:
-/// when `offlineSccacheSocket` is present and valid, routes `RUSTC_WRAPPER`
-/// directly to the plain `sccache` binary (bypassing `sccache-rustc-wrapper` /
-/// `sccache-user-daemon-client`, which otherwise overwrite `SCCACHE_SERVER_UDS`
-/// back to the `disk,s3` socket) and sets `SCCACHE_SERVER_UDS` to the disk-only
-/// socket with `SCCACHE_START_SERVER=0`.
+/// Only redirect a Harbor-managed compiler wrapper. Leave project wrappers and
+/// disabled wrappers untouched, even when the disk-only socket is available.
+/// With a validated disk-only socket, use plain `sccache` and set
+/// `SCCACHE_SERVER_UDS` and `SCCACHE_START_SERVER=0`. The managed wrapper
+/// would otherwise redirect this child to the `disk,s3` daemon.
 ///
-/// When `offlineSccacheSocket` is absent and a Harbor-managed wrapper is active
-/// (including via `RUSTC_WRAPPER` or Cargo `build.rustc-wrapper`), disables the
-/// wrapper in the child only (`RUSTC_WRAPPER` removed and `CARGO_BUILD_RUSTC_WRAPPER=""`
-/// set so configured `[build].rustc-wrapper` cannot re-enable a networked wrapper).
+/// If the socket or binary is unavailable, remove `RUSTC_WRAPPER` and clear
+/// `CARGO_BUILD_RUSTC_WRAPPER` so Cargo config cannot restore a networked wrapper.
 #[must_use]
 pub fn plan_child_env(
     mode: &LocalDispatchMode,
@@ -135,70 +132,52 @@ fn plan_child_env_inner(
     parent_env: &BTreeMap<String, String>,
     plain_sccache_binary: Option<&Path>,
 ) -> ChildEnvPlan {
-    match mode {
-        LocalDispatchMode::Standard => ChildEnvPlan {
-            set: BTreeMap::new(),
-            remove: Vec::new(),
-            offline_sccache_active: false,
-            unset_harbor_wrapper: false,
-        },
-        LocalDispatchMode::OfflineFallback {
-            runtime_dir,
-            offline_sccache_socket_rel,
-            policy,
-        } => {
-            let mut set = BTreeMap::new();
-            let mut remove = Vec::new();
-            set.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+    let mut plan = ChildEnvPlan {
+        set: BTreeMap::new(),
+        remove: Vec::new(),
+        offline_sccache_active: false,
+        unset_harbor_wrapper: false,
+    };
+    let LocalDispatchMode::OfflineFallback {
+        runtime_dir,
+        offline_sccache_socket_rel,
+        policy,
+    } = mode
+    else {
+        return plan;
+    };
+    plan.set.insert("CARGO_NET_OFFLINE".into(), "true".into());
 
-            let validated_offline_socket = match (runtime_dir, offline_sccache_socket_rel) {
-                (Some(rt), Some(rel)) => validate_offline_sccache_socket(rt, rel, *policy),
-                _ => None,
-            };
-            let effective_wrapper = resolve_effective_rustc_wrapper(cwd, parent_env);
+    let Some(wrapper) = resolve_effective_rustc_wrapper(cwd, parent_env)
+        .filter(|wrapper| is_harbor_managed_rustc_wrapper(wrapper))
+    else {
+        return plan;
+    };
 
-            let sccache_bin = plain_sccache_binary
-                .map(Path::to_path_buf)
-                .or_else(|| resolve_plain_sccache_binary(effective_wrapper.as_deref()));
-
-            if let (Some(sock), Some(bin)) = (validated_offline_socket, sccache_bin) {
-                set.insert("RUSTC_WRAPPER".to_string(), bin.display().to_string());
-                set.insert(
-                    "CARGO_BUILD_RUSTC_WRAPPER".to_string(),
-                    bin.display().to_string(),
-                );
-                set.insert("SCCACHE_SERVER_UDS".to_string(), sock.display().to_string());
-                set.insert("SCCACHE_START_SERVER".to_string(), "0".to_string());
-                for &key in REMOTE_SCCACHE_ENV_KEYS {
-                    remove.push(key.to_string());
-                }
-                ChildEnvPlan {
-                    set,
-                    remove,
-                    offline_sccache_active: true,
-                    unset_harbor_wrapper: false,
-                }
-            } else {
-                let mut unset_harbor_wrapper = false;
-                if let Some(wrapper) = effective_wrapper.as_deref()
-                    && is_harbor_managed_rustc_wrapper(wrapper)
-                {
-                    remove.push("RUSTC_WRAPPER".to_string());
-                    remove.push("SCCACHE_SERVER_UDS".to_string());
-                    // Explicitly clear `CARGO_BUILD_RUSTC_WRAPPER` in the child so any
-                    // `[build].rustc-wrapper` in Cargo config cannot re-enable the networked wrapper.
-                    set.insert("CARGO_BUILD_RUSTC_WRAPPER".to_string(), String::new());
-                    unset_harbor_wrapper = true;
-                }
-                ChildEnvPlan {
-                    set,
-                    remove,
-                    offline_sccache_active: false,
-                    unset_harbor_wrapper,
-                }
-            }
-        }
+    if let (Some(rt), Some(rel)) = (runtime_dir, offline_sccache_socket_rel)
+        && let Some(sock) = validate_offline_sccache_socket(rt, rel, *policy)
+        && let Some(bin) = plain_sccache_binary
+            .map(Path::to_path_buf)
+            .or_else(|| resolve_plain_sccache_binary(Some(&wrapper)))
+    {
+        let bin = bin.display().to_string();
+        plan.set.insert("RUSTC_WRAPPER".into(), bin.clone());
+        plan.set.insert("CARGO_BUILD_RUSTC_WRAPPER".into(), bin);
+        plan.set
+            .insert("SCCACHE_SERVER_UDS".into(), sock.display().to_string());
+        plan.set.insert("SCCACHE_START_SERVER".into(), "0".into());
+        plan.remove
+            .extend(REMOTE_SCCACHE_ENV_KEYS.iter().copied().map(String::from));
+        plan.offline_sccache_active = true;
+    } else {
+        plan.remove.push("RUSTC_WRAPPER".into());
+        plan.remove.push("SCCACHE_SERVER_UDS".into());
+        // Prevent Cargo config from re-enabling a networked wrapper.
+        plan.set
+            .insert("CARGO_BUILD_RUSTC_WRAPPER".into(), String::new());
+        plan.unset_harbor_wrapper = true;
     }
+    plan
 }
 
 fn resolve_effective_rustc_wrapper(
