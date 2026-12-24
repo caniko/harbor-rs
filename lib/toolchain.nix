@@ -53,8 +53,7 @@ assert pkgs.lib.assertMsg (toolchainFile == null || (channel == null && date == 
 assert pkgs.lib.assertMsg (channel == null || builtins.elem channel ["nightly" "stable"])
 "harbor-rs: mkToolchain 'channel' must be \"nightly\" or \"stable\", got \"${toString channel}\"";
 assert pkgs.lib.assertMsg (date == null || date == "latest" || builtins.match "[0-9]{4}-[0-9]{2}-[0-9]{2}" date != null)
-"harbor-rs: mkToolchain 'date' must be \"latest\" or a YYYY-MM-DD string, got \"${toString date}\"";
-let
+"harbor-rs: mkToolchain 'date' must be \"latest\" or a YYYY-MM-DD string, got \"${toString date}\""; let
   profileToolchainFiles = {
     nightly = ../rust-toolchain.toml;
     stable = ../rust-toolchain-stable.toml;

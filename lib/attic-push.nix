@@ -35,8 +35,7 @@ in
     assert pkgs.lib.assertMsg (flake == null || builtins.isString flake)
     "harbor-rs: mkAtticPush 'flake' must be null or a string";
     assert pkgs.lib.assertMsg (builtins.isBool closures)
-    "harbor-rs: mkAtticPush 'closures' must be a bool";
-    let
+    "harbor-rs: mkAtticPush 'closures' must be a bool"; let
       inherit (adapter.attic) endpoint cache tokenEnvVar serverName;
 
       pathStrings = map (p: "${p}") paths;

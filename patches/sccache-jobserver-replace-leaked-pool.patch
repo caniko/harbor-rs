@@ -1,0 +1,387 @@
+Backport mozilla/sccache#3047 (through 90f1c13d1562b1863d6543f42eb773ecdb864296)
+to 0.18.0, which has private pools only and no FIFO jobserver support.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -109,6 +109,7 @@
+   "net",
+   "process",
+   "macros",
++  "sync",
+ ] }
+ tokio-serde = "0.9"
+ tokio-util = { version = "0.7.18", features = ["codec", "io", "rt"] }
+--- a/src/jobserver.rs
++++ b/src/jobserver.rs
+@@ -1,10 +1,11 @@
+ use std::io;
+-use std::process::Command;
++use std::process::{Command, ExitStatus};
+ use std::sync::Arc;
+
+ use futures::StreamExt;
+ use futures::channel::mpsc;
+ use futures::channel::oneshot;
++use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+ use crate::errors::*;
+
+@@ -33,77 +34,170 @@
+ // every inherited descriptor when the server detaches; see
+ // `util::close_inherited_fds`.
+
++// A child we hand the jobserver to (rustc) borrows tokens straight from the
++// pipe and returns them when it exits. If it dies by a signal -- including the
++// SIGKILL `kill_on_drop` sends when a client disconnects -- the tokens it held
++// are gone, and the pool cannot tell how many. A long-lived server shared by
++// many builds then loses capacity until no compile can start (#2874). So when
++// such a child does not exit on its own, new work moves to a fresh, full pool;
++// children still running on the old pool return their tokens to it, and it is
++// dropped once the last of them is done.
+ #[derive(Clone)]
+ pub struct Client {
+-    helper: Option<Arc<jobserver::HelperThread>>,
+-    tx: Option<mpsc::UnboundedSender<oneshot::Sender<io::Result<jobserver::Acquired>>>>,
++    current: Arc<watch::Sender<Arc<Pool>>>,
++    // Children in retired pools still count against the same spawn limit.
++    slots: Arc<Semaphore>,
++    limit: usize,
++}
++
++struct Pool {
++    // Dropped before `helper`, so a helper callback waiting for a sender ends.
++    tx: mpsc::UnboundedSender<oneshot::Sender<io::Result<jobserver::Acquired>>>,
++    helper: jobserver::HelperThread,
+     inner: jobserver::Client,
+ }
+
+ pub struct Acquired {
+-    _token: Option<jobserver::Acquired>,
++    // Returned to `pool` before the pool itself can be dropped.
++    _token: jobserver::Acquired,
++    pool: Arc<Pool>,
++    client: Client,
++    shared: bool,
++    exited: bool,
++    _slot: OwnedSemaphorePermit,
+ }
+
++impl Pool {
++    fn new(num: usize) -> Result<Pool> {
++        let inner = jobserver::Client::new(num).context("failed to create jobserver")?;
++        let (tx, mut rx) = mpsc::unbounded::<oneshot::Sender<_>>();
++        let helper = inner
++            .clone()
++            .into_helper_thread(move |token| {
++                let rt = tokio::runtime::Builder::new_current_thread()
++                    .build()
++                    .unwrap();
++                rt.block_on(async {
++                    if let Some(sender) = rx.next().await {
++                        drop(sender.send(token));
++                    }
++                });
++            })
++            .context("failed to spawn jobserver helper thread")?;
++        Ok(Pool { tx, helper, inner })
++    }
++}
++
+ impl Client {
+     pub fn new() -> Client {
+         Client::new_num(crate::util::num_cpus())
+     }
+
+     pub fn new_num(num: usize) -> Client {
+-        let inner = jobserver::Client::new(num).expect("failed to create jobserver");
+-        Client::_new(inner, false)
++        let pool = Pool::new(num).expect("failed to create jobserver");
++        Client {
++            current: Arc::new(watch::Sender::new(Arc::new(pool))),
++            slots: Arc::new(Semaphore::new(num)),
++            limit: num,
++        }
+     }
+
+-    fn _new(inner: jobserver::Client, inherited: bool) -> Client {
+-        let (helper, tx) = if inherited {
+-            (None, None)
+-        } else {
+-            let (tx, mut rx) = mpsc::unbounded::<oneshot::Sender<_>>();
+-            let helper = inner
+-                .clone()
+-                .into_helper_thread(move |token| {
+-                    let rt = tokio::runtime::Builder::new_current_thread()
+-                        .build()
+-                        .unwrap();
+-                    rt.block_on(async {
+-                        if let Some(sender) = rx.next().await {
+-                            drop(sender.send(token));
+-                        }
++    /// Returns a future that represents an acquired jobserver token.
++    ///
++    /// This should be invoked before any "work" is spawned (for whatever the
++    /// definition of "work" is) to ensure that the system is properly
++    /// rate-limiting itself.
++    pub async fn acquire(&self) -> Result<Acquired> {
++        let slot = self
++            .slots
++            .clone()
++            .acquire_owned()
++            .await
++            .context("jobserver slots closed")?;
++        let mut current = self.current.subscribe();
++        loop {
++            let pool = current.borrow_and_update().clone();
++            let (mytx, myrx) = oneshot::channel();
++            pool.tx.unbounded_send(mytx).unwrap();
++            pool.helper.request_token();
++
++            tokio::select! {
++                acquired = myrx => {
++                    let acquired = acquired
++                        .context("jobserver helper panicked")?
++                        .context("failed to acquire jobserver token")?;
++                    if !Arc::ptr_eq(&pool, &current.borrow()) {
++                        continue;
++                    }
++                    return Ok(Acquired {
++                        _token: acquired,
++                        pool,
++                        client: self.clone(),
++                        shared: false,
++                        exited: false,
++                        _slot: slot,
+                     });
+-                })
+-                .expect("failed to spawn helper thread");
+-            (Some(Arc::new(helper)), Some(tx))
+-        };
++                }
++                // The pool was replaced while we waited; it may never get a
++                // token back. Our request there is released if it is served.
++                _ = current.changed() => {}
++            }
++        }
++    }
+
+-        Client { inner, helper, tx }
++    /// Replace `pool` with a fresh one, unless that already happened.
++    fn retire(&self, pool: &Arc<Pool>) {
++        self.current.send_if_modified(|current| {
++            if !Arc::ptr_eq(current, pool) {
++                return false;
++            }
++            match Pool::new(self.limit) {
++                Ok(fresh) => {
++                    warn!("A compiler sharing the jobserver did not exit on its own; using a fresh token pool");
++                    *current = Arc::new(fresh);
++                    true
++                }
++                Err(e) => {
++                    warn!("Keeping a jobserver that may have lost tokens: {e:?}");
++                    false
++                }
++            }
++        });
+     }
+
+-    /// Configures this jobserver to be inherited by the specified command
++    #[cfg(test)]
++    pub(crate) fn watch_pool(&self) -> impl Fn() -> bool {
++        let rx = self.current.subscribe();
++        move || rx.has_changed().unwrap_or(false)
++    }
++}
++
++impl Acquired {
++    /// Hand the pool this token came from down to `cmd`.
+     pub fn configure(&self, cmd: &mut Command) {
+-        self.inner.configure(cmd);
++        self.pool.inner.configure(cmd);
+     }
+
+-    /// Returns a future that represents an acquired jobserver token.
+-    ///
+-    /// This should be invoked before any "work" is spawned (for whatever the
+-    /// definition of "work" is) to ensure that the system is properly
+-    /// rate-limiting itself.
+-    pub async fn acquire(&self) -> Result<Acquired> {
+-        let (helper, tx) = match (self.helper.as_ref(), self.tx.as_ref()) {
+-            (Some(a), Some(b)) => (a, b),
+-            _ => return Ok(Acquired { _token: None }),
+-        };
+-        let (mytx, myrx) = oneshot::channel();
+-        helper.request_token();
+-        tx.unbounded_send(mytx).unwrap();
++    pub fn mark_shared(&mut self) {
++        self.shared = true;
++    }
+
+-        let acquired = myrx
+-            .await
+-            .context("jobserver helper panicked")?
+-            .context("failed to acquire jobserver token")?;
++    /// Record how the child exited (`None`: we could not tell). Only a child
++    /// that exited on its own is known to have returned every token it borrowed.
++    pub fn exited(&mut self, status: Option<&ExitStatus>) {
++        #[cfg(unix)]
++        let on_its_own = status
++            .is_some_and(|s| std::os::unix::process::ExitStatusExt::signal(s).is_none());
++        #[cfg(not(unix))]
++        let on_its_own = status.is_some();
++        self.exited = on_its_own;
++    }
++}
+
+-        Ok(Acquired {
+-            _token: Some(acquired),
+-        })
++impl Drop for Acquired {
++    fn drop(&mut self) {
++        if self.shared && !self.exited {
++            self.client.retire(&self.pool);
++        }
+     }
+ }
+--- a/src/mock_command.rs
++++ b/src/mock_command.rs
+@@ -172,17 +172,17 @@
+     }
+
+     async fn wait(self) -> io::Result<ExitStatus> {
+-        let Child { mut inner, token } = self;
+-        inner.wait().await.inspect(|_ret| {
+-            drop(token);
+-        })
++        let Child { mut inner, mut token } = self;
++        let ret = inner.wait().await;
++        token.exited(ret.as_ref().ok());
++        ret
+     }
+
+     async fn wait_with_output(self) -> io::Result<Output> {
+-        let Child { inner, token } = self;
+-        inner.wait_with_output().await.inspect(|_ret| {
+-            drop(token);
+-        })
++        let Child { inner, mut token } = self;
++        let ret = inner.wait_with_output().await;
++        token.exited(ret.as_ref().ok().map(|o| &o.status));
++        ret
+     }
+ }
+
+@@ -272,19 +272,21 @@
+         // spawns can use a jobserver -- preprocessors, version probes and
+         // C/C++ compilers all ignore it -- so the default is not to share,
+         // and the callers that spawn `rustc` ask for it.
+-        if self.share_jobserver {
+-            self.jobserver.configure(&mut inner);
+-        }
+-
+         // The token is acquired either way: it rate-limits how many children
+         // *we* run, which is separate from whether the child can acquire
+         // tokens of its own.
+-        let token = self.jobserver.acquire().await?;
++        let mut token = self.jobserver.acquire().await?;
++        if self.share_jobserver {
++            token.configure(&mut inner);
++        }
+         let mut inner = tokio::process::Command::from(inner);
+         let child = inner
+             .kill_on_drop(true)
+             .spawn()
+             .with_context(|| format!("failed to spawn {:?}", inner))?;
++        if self.share_jobserver {
++            token.mark_shared();
++        }
+
+         Ok(Child {
+             inner: child,
+@@ -729,4 +731,85 @@
+             "share_jobserver() should give the child CARGO_MAKEFLAGS"
+         );
+     }
++
++    #[cfg(target_os = "linux")]
++    const LEAK_TOKEN_AND_SIGKILL: &str = r#"a=${CARGO_MAKEFLAGS##*--jobserver-auth=}; [ "$(head -c1 /proc/self/fd/${a%,*} | wc -c)" -eq 1 ] && kill -9 $$"#;
++
++    #[test]
++    #[cfg(target_os = "linux")]
++    fn killed_child_does_not_leak_jobserver_tokens() {
++        use std::os::unix::process::ExitStatusExt;
++        let runtime = tokio::runtime::Runtime::new().unwrap();
++        runtime.block_on(async {
++            let client = Client::new_num(2);
++            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
++            let mut cmd = creator.new_command("/bin/sh");
++            cmd.args(&["-c", LEAK_TOKEN_AND_SIGKILL]);
++            cmd.share_jobserver();
++            let timeout = std::time::Duration::from_secs(10);
++            let child = async { cmd.spawn().await.unwrap().wait().await.unwrap() };
++            let status = tokio::time::timeout(timeout, child)
++                .await
++                .expect("the child never got a token");
++            assert_eq!(status.signal(), Some(9));
++            let both = async { (client.acquire().await, client.acquire().await) };
++            let (a, b) = tokio::time::timeout(timeout, both)
++                .await
++                .expect("the killed child's token was never replaced");
++            a.unwrap();
++            b.unwrap();
++        });
++    }
++
++    #[test]
++    #[cfg(target_os = "linux")]
++    fn replaced_pool_keeps_the_child_limit() {
++        use std::os::unix::process::ExitStatusExt;
++        let runtime = tokio::runtime::Runtime::new().unwrap();
++        runtime.block_on(async {
++            let client = Client::new_num(3);
++            let hold = client.acquire().await.unwrap();
++            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
++            let mut victim = creator.new_command("/bin/sh");
++            victim.args(&["-c", LEAK_TOKEN_AND_SIGKILL]);
++            victim.share_jobserver();
++            let timeout = std::time::Duration::from_secs(10);
++            let victim = async { victim.spawn().await.unwrap().wait().await.unwrap() };
++            let status = tokio::time::timeout(timeout, victim).await.unwrap();
++            assert_eq!(status.signal(), Some(9));
++            let free = async { (client.acquire().await, client.acquire().await) };
++            let (a, b) = tokio::time::timeout(timeout, free).await.unwrap();
++            let _held = (a.unwrap(), b.unwrap());
++            let over =
++                tokio::time::timeout(std::time::Duration::from_millis(200), client.acquire());
++            assert!(
++                over.await.is_err(),
++                "a fresh pool ignored the running child"
++            );
++            drop(hold);
++            tokio::time::timeout(timeout, client.acquire())
++                .await
++                .unwrap()
++                .unwrap();
++        });
++    }
++
++    #[test]
++    fn failed_spawn_does_not_retire_jobserver_pool() {
++        let runtime = tokio::runtime::Runtime::new().unwrap();
++        runtime.block_on(async {
++            let client = Client::new_num(1);
++            let pool_replaced = client.watch_pool();
++            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
++            let tempdir = tempfile::tempdir().unwrap();
++            let mut cmd = creator.new_command(tempdir.path().join("no-such-binary"));
++            cmd.share_jobserver();
++            assert!(cmd.spawn().await.is_err());
++            assert!(
++                !pool_replaced(),
++                "a failed spawn should not retire the jobserver pool"
++            );
++            client.acquire().await.unwrap();
++        });
++    }
+ }

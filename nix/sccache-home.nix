@@ -162,11 +162,11 @@ in {
     package = mkOption {
       type = types.package;
       default = import ../lib/sccache-user-daemon.nix {inherit pkgs;};
-      defaultText = lib.literalExpression "pkgs.sccache with harbor-rs's jobserver patch";
+      defaultText = lib.literalExpression "pkgs.sccache (with jobserver recovery backported on 0.18.0)";
       description = ''
-        sccache for the user daemon and its client wrapper. The default is
-        `pkgs.sccache` patched so a compiler killed while it holds jobserver
-        tokens cannot drain the long-lived daemon's pool (mozilla/sccache#2874).
+        sccache for the user daemon and its client wrapper. The default uses
+        sccache 0.21.0 or later, or Harbor's pinned 0.18.0 with the same fix
+        for lost jobserver tokens when a compiler dies (mozilla/sccache#2874).
       '';
     };
 

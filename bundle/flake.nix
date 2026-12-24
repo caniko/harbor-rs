@@ -36,10 +36,9 @@
     checks = nixpkgs.lib.genAttrs systems (system: let
       pkgs = import nixpkgs {inherit system;};
     in {
-      bundle-lib-shape =
-        assert self.lib ? bundlers;
-        assert builtins.hasAttr system self.lib.bundlers;
-          pkgs.runCommand "check-bundle-lib-shape" {} "touch $out";
+      bundle-lib-shape = assert self.lib ? bundlers;
+      assert builtins.hasAttr system self.lib.bundlers;
+        pkgs.runCommand "check-bundle-lib-shape" {} "touch $out";
     });
   };
 }

@@ -148,17 +148,16 @@ in {
       test "$(find ${package} -type f | wc -l)" -eq 1
       touch "$out"
     '';
-  upstream-binary-invalid-mappings =
-    assert rejects {sources = {};};
-    assert rejects {targetSystem = "x86_64-darwin";};
-    assert rejects {requireExecutable = "false";};
-    assert rejects {binaries = {};};
-    assert rejects {binaries."../escape" = "release/fixture";};
-    assert rejects {binaries.fixture = "/release/fixture";};
-    assert rejects {binaries.fixture = "release/../fixture";};
-    assert rejects {binaries.fixture = "release//fixture";};
-    assert rejects {binaries.fixture = "release/fixture\n";};
-      pkgs.runCommand "check-upstream-binary-invalid-mappings" {} "touch $out";
+  upstream-binary-invalid-mappings = assert rejects {sources = {};};
+  assert rejects {targetSystem = "x86_64-darwin";};
+  assert rejects {requireExecutable = "false";};
+  assert rejects {binaries = {};};
+  assert rejects {binaries."../escape" = "release/fixture";};
+  assert rejects {binaries.fixture = "/release/fixture";};
+  assert rejects {binaries.fixture = "release/../fixture";};
+  assert rejects {binaries.fixture = "release//fixture";};
+  assert rejects {binaries.fixture = "release/fixture\n";};
+    pkgs.runCommand "check-upstream-binary-invalid-mappings" {} "touch $out";
   upstream-binary-invalid-payloads =
     pkgs.runCommand "check-upstream-binary-invalid-payloads" {
       nativeBuildInputs = [pkgs.gnutar pkgs.gzip];
