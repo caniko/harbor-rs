@@ -90,28 +90,31 @@ pub trait ArtifactSignatureVerifier {
 }
 
 /// Canonical signing payload binding source digest, worker attestation, owner,
-/// artifact digest/size, interpreter, and `/nix/store/*` requisites.
+/// artifact digest/size, system, CPU requirements, interpreter and Nix closure.
 #[must_use]
 pub fn canonical_artifact_signing_payload(
     manifest_digest: &str,
     terminal: &TerminalResult,
     descriptor: &ArtifactDescriptor,
 ) -> Vec<u8> {
-    let mut reqs = descriptor.nix_store_requisites.clone();
-    reqs.sort();
+    let mut reqs: Vec<_> = descriptor.nix_store_requisites.iter().collect();
+    reqs.sort_unstable();
     let payload = serde_json::json!({
-        "schema": "canix-artifact-attestation-v1",
+        "arch": descriptor.arch,
+        "elfInterp": descriptor.elf_interp,
         "manifestDigest": manifest_digest,
-        "podUid": terminal.pod_uid,
-        "toolchainDigest": terminal.toolchain_digest,
-        "workerDigest": terminal.worker_digest,
-        "owner": descriptor.owner,
         "name": descriptor.name,
+        "nixStoreRequisites": reqs,
+        "owner": descriptor.owner,
+        "podUid": terminal.pod_uid,
         "relPath": descriptor.rel_path,
+        "requiredCpuFeatures": descriptor.required_cpu_features,
+        "schema": "canix-artifact-attestation-v1",
         "sha256": descriptor.sha256,
         "size": descriptor.size,
-        "elfInterp": descriptor.elf_interp,
-        "nixStoreRequisites": reqs,
+        "system": descriptor.system,
+        "toolchainDigest": terminal.toolchain_digest,
+        "workerDigest": terminal.worker_digest,
     });
     payload.to_string().into_bytes()
 }

@@ -588,6 +588,33 @@ fn remote_policy_refuses_forbidden_flags_aliases_external_paths_runners_and_appl
         evaluate_remote_eligibility(dir.path(), dir.path(), "check", &[], &empty_env, &proj),
         Err(RemoteDenial::ExternalPathDependency { .. })
     ));
+
+    fs::remove_file(dir.path().join("Cargo.toml")).unwrap();
+    let nested = dir.path().join("app/src");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        dir.path().join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\next={path='../../outside'}\n",
+    )
+    .unwrap();
+    let nested_projection = project_cargo_configs(
+        dir.path(),
+        &nested,
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_remote_eligibility(
+            dir.path(),
+            &nested,
+            "check",
+            &[],
+            &empty_env,
+            &nested_projection
+        ),
+        Err(RemoteDenial::ExternalPathDependency { .. })
+    ));
 }
 
 #[test]
@@ -633,6 +660,38 @@ fn descriptor_and_socket_security_checks_refuse_untrusted_owner_mode_and_symlink
     assert!(
         validate_runtime_socket(rt.path(), "canix/offload.sock", TrustPolicy::for_uid(uid)).is_ok()
     );
+}
+
+#[test]
+fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let marker = path.join("cargo-ran");
+    for (name, body) in [("git", "exec sleep 1"), ("cargo", "touch cargo-ran")] {
+        let file = path.join(name);
+        fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for mode in ["remote", "auto"] {
+        let start = Instant::now();
+        let status = Command::new(env!("CARGO_BIN_EXE_harbor-rs"))
+            .current_dir(path)
+            .env(
+                "PATH",
+                format!("{}:{}", path.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("HARBOR_OFFLOAD", mode)
+            .args(["offload", "cargo", "check"])
+            .status()
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "{mode}: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(status.success(), mode == "auto");
+        assert_eq!(marker.exists(), mode == "auto");
+    }
 }
 
 #[test]
@@ -1376,6 +1435,7 @@ fn worker_reconstructor_monotonic_mtime_build_rs_invalidation_and_clean_env() {
             &skewed_back_clock,
         )
         .unwrap();
+    assert!(rec2.applied_mtime_ns > handoff1.last_build_mtime_ns);
     assert!(
         rec2.invalidated_reasons
             .contains(&StateInvalidationReason::SourceManifestChanged),
@@ -1845,6 +1905,9 @@ fn nextest_host_affinity_partitioning_reconciliation_and_blocked_fixtures() {
     let rec_ok = reconcile_partitions(&plan, &plan.remote_tests, &plan.local_tests, 0, 0).unwrap();
     assert_eq!(rec_ok.status, ReconciliationStatus::Passed);
     assert_eq!(rec_ok.exit_code, 0);
+    let swapped = reconcile_partitions(&plan, &plan.local_tests, &plan.remote_tests, 0, 0).unwrap();
+    assert_eq!(swapped.status, ReconciliationStatus::Failed);
+    assert_ne!(swapped.exit_code, 0);
 
     // Overlap between executed_remote and executed_local MUST error!
     let mut overlapping_local = plan.local_tests.clone();
@@ -2634,9 +2697,42 @@ fn regression_01_cargo_projection_blocks_credentials_include_and_gitignored_conf
     )
     .unwrap();
     assert!(
-        proj.to_wire_value_checked(Some(&approved)).is_err(),
+        proj.to_wire_value_checked(Some(&snap.entries)).is_err(),
         "gitignored `.cargo/config.toml` MUST be rejected from wire projection"
     );
+
+    #[cfg(unix)]
+    {
+        let root = dir2.path();
+        let config = root.join(".cargo/config.toml");
+        fs::rename(&config, root.join("private.toml")).unwrap();
+        fs::write(root.join(".gitignore"), "private.toml\n").unwrap();
+        std::os::unix::fs::symlink("../private.toml", &config).unwrap();
+        git_hermetic(root, &["add", ".cargo/config.toml", ".gitignore"]);
+        let linked = project_cargo_configs(
+            root,
+            root,
+            &WorkerCapacity::default(),
+            &HarborToolchainCapabilities::default(),
+        )
+        .unwrap();
+        let ignored = scan_workspace_snapshot(root, &[]).unwrap();
+        assert!(
+            linked
+                .to_wire_value_checked(Some(&ignored.entries))
+                .is_err()
+        );
+        git_hermetic(root, &["add", "--force", "private.toml"]);
+        let tracked = scan_workspace_snapshot(root, &[]).unwrap();
+        assert!(linked.to_wire_value_checked(Some(&tracked.entries)).is_ok());
+        fs::write(root.join("private.toml"), "[env]\nMODE='new'\n").unwrap();
+        let changed = scan_workspace_snapshot(root, &[]).unwrap();
+        assert!(
+            linked
+                .to_wire_value_checked(Some(&changed.entries))
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -2690,6 +2786,19 @@ fn regression_02_artifact_ed25519_signature_and_production_owner_policy() {
             .verify_artifact_signature(&manifest_digest, &terminal, &desc)
             .is_ok()
     );
+    for field in ["arch", "system", "cpu"] {
+        let mut changed = desc.clone();
+        match field {
+            "arch" => changed.arch = None,
+            "system" => changed.system = None,
+            _ => changed.required_cpu_features.push("avx2".into()),
+        }
+        assert!(
+            verifier
+                .verify_artifact_signature(&manifest_digest, &terminal, &changed)
+                .is_err()
+        );
+    }
 
     // Tampered manifest_digest refused.
     assert!(
@@ -3113,13 +3222,23 @@ fn regression_05_finite_ndjson_event_pages_exceeding_five_polls_succeed() {
                     break;
                 }
             } else if method == "GET" && path == format!("/v1/requests/{req_id}") {
-                let snap = serde_json::json!({
+                let mut snap = serde_json::json!({
                     "requestId": req_id, "claimId": "c5", "generation": 1,
                     "poolId": "p1", "lane": "cargo", "state": "running",
                     "sandboxed": false, "expiresAt": "2026-12-23T01:00:00Z",
                     "deadlineMonoMs": 60000, "podUid": "pod-poll",
                     "manifestDigest": manifest_digest, "terminalResult": null
                 });
+                if event_polls_srv.load(Ordering::SeqCst) == 6 {
+                    // The snapshot already sees completion but page 7 still
+                    // contains output that must be delivered before the result.
+                    snap["state"] = serde_json::json!("succeeded");
+                    snap["terminalResult"] = serde_json::json!({
+                        "exitCode": 0, "state": "succeeded", "manifestDigest": manifest_digest,
+                        "toolchainDigest": "0".repeat(64), "workerDigest": "1".repeat(64),
+                        "podUid": "pod-poll", "sandboxed": false, "advisory": true, "peakRssBytes": 4096
+                    });
+                }
                 write_mock_http_response(
                     &mut stream,
                     200,
@@ -4691,6 +4810,7 @@ test "$3" = --no-write-lock-file
 test "$4" = "path:$PWD"
 test "$5" = --command
 test -z "${CARGO_REGISTRY_TOKEN-}${RUSTFLAGS-}${SCCACHE_DIR-}"
+if cat "${0%/*}/token" >/dev/null 2>&1; then exit 91; fi
 test "$CARGO_BUILD_JOBS" = 1
 test ! -e stale
 shift 5
@@ -5732,7 +5852,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             .unwrap();
             fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
-            let run_case = |list_json: &str| -> i32 {
+            let run_case = |list_json: &str, mode: &str| {
                 let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
                 let desc_dir = tempdir().unwrap();
                 let desc_path =
@@ -5830,7 +5950,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                     }),
                 };
                 let mut env_vars = BTreeMap::new();
-                env_vars.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
+                env_vars.insert("HARBOR_OFFLOAD".to_string(), mode.to_string());
                 let ctx = RuntimeContext {
                     descriptor_path: desc_path,
                     runtime_dir: Some(rt.path().to_path_buf()),
@@ -5857,11 +5977,9 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                     &AllowAllNixVerifier,
                     &probe,
                     Instant::now(),
-                )
-                .unwrap();
+                );
                 srv.join().unwrap();
-                assert!(outcome.executed_remotely);
-                outcome.exit_code
+                outcome.map(|o| o.exit_code)
             };
 
             // Case 2a: inventory confirms only host-local `dbus_session` matched -> runs locally and succeeds (exit 0).
@@ -5877,7 +5995,14 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 }
               }
             }"#;
-            assert_eq!(run_case(host_local_only_list), 0);
+            assert!(
+                run_case(host_local_only_list, "remote")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("host-local")
+            );
+            assert!(!local_ran.exists());
+            assert_eq!(run_case(host_local_only_list, "auto").unwrap(), 0);
             assert!(
                 local_ran.exists(),
                 "local nextest partition must execute when remote partition is empty"
@@ -5896,7 +6021,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 }
               }
             }"#;
-            assert_eq!(run_case(empty_requested_list), 4);
+            assert_eq!(run_case(empty_requested_list, "remote").unwrap(), 4);
             assert!(!local_ran.exists());
 
             // Case 2c: inventory expected a remote test that did not run -> preserves exit 4 fail-closed.
@@ -5911,7 +6036,7 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 }
               }
             }"#;
-            assert_eq!(run_case(unexpected_empty_remote), 4);
+            assert_eq!(run_case(unexpected_empty_remote, "remote").unwrap(), 4);
             assert!(!local_ran.exists());
         }
 
@@ -6033,6 +6158,17 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
                 assert!(feats2.iter().any(|f| f == "avx2"), "{feats2:?}");
                 assert!(feats2.iter().any(|f| f == "fma"), "{feats2:?}");
             }
+            let compact_cfg = with_cargo_config(&format!(
+                "[target.'cfg(target_arch=\"{}\")']\nrustflags=['-Ctarget-cpu=native']\n",
+                std::env::consts::ARCH
+            ));
+            let out = compact_cfg.command().output().unwrap();
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("target-cpu"),
+                "{out:?}"
+            );
+            assert!(!compact_cfg.dir.path().join("upload").exists());
 
             // Non-portable `target-cpu=native` must fail closed before uploading any artifact.
             let f_native = with_cargo_config(
@@ -8034,6 +8170,8 @@ printf '{{"type":"test","event":"ok","name":"queryfabric::unit$dbus_session"}}\n
             ("RUSTDOCFLAGS", "--cfg docsrs"),
             ("CARGO_ENCODED_RUSTDOCFLAGS", "--cfg\x1fdocsrs"),
             ("CARGO_BUILD_RUSTDOCFLAGS", "--cfg docsrs"),
+            ("RUSTC", "/bin/false"),
+            ("RUSTDOC", "/bin/false"),
             ("RUSTC_WORKSPACE_WRAPPER", "/usr/bin/custom-wrapper"),
             (
                 "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",

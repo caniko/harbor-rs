@@ -465,6 +465,8 @@ pub fn evaluate_remote_eligibility(
                     | "CARGO_BUILD_RUSTFLAGS"
                     | "RUSTDOCFLAGS"
                     | "CARGO_BUILD_RUSTDOCFLAGS"
+                    | "RUSTC"
+                    | "RUSTDOC"
                     | "RUSTC_WORKSPACE_WRAPPER"
                     | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
                     | "CARGO_BUILD_RUSTC"
@@ -802,7 +804,14 @@ fn check_external_path_dependencies(
     };
 
     enqueue(canonical_root.join("Cargo.toml"), &mut queue, &mut visited);
-    enqueue(canonical_cwd.join("Cargo.toml"), &mut queue, &mut visited);
+    // Cargo searches ancestors of the invocation directory, including
+    // packages outside the root workspace's declared member set.
+    for dir in canonical_cwd
+        .ancestors()
+        .take_while(|dir| *dir != canonical_root)
+    {
+        enqueue(dir.join("Cargo.toml"), &mut queue, &mut visited);
+    }
     if let Some(rel) = manifest_rel_path {
         enqueue(canonical_root.join(rel), &mut queue, &mut visited);
     }

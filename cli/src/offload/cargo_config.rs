@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item};
 
-use crate::offload::snapshot::forbidden_path_reason;
-use crate::offload::wire::sha256_hex;
+use crate::offload::snapshot::{approved_digest, forbidden_path_reason};
+use crate::offload::wire::{SourceManifestEntry, sha256_hex};
 
 /// Schema version for `harbor-rs offload project-config --json`.
 pub const PROJECT_CONFIG_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -281,12 +281,11 @@ pub struct CargoProjectionReport {
 impl CargoProjectionReport {
     /// Compact wire payload (`cargoProjection`) suitable for `POST /v1/requests/{id}/start`.
     ///
-    /// If `approved_snapshot_paths` is supplied, every projected file MUST exist in the
-    /// approved snapshot manifest so ignored or unapproved files can NEVER leak through
-    /// `cargoProjection.projectedFiles`.
+    /// With a sorted manifest, every projected input must match the digest
+    /// of an approved regular file, including the target of an internal link.
     pub fn to_wire_value_checked(
         &self,
-        approved_snapshot_paths: Option<&BTreeSet<String>>,
+        manifest: Option<&[SourceManifestEntry]>,
     ) -> Result<serde_json::Value> {
         let mut projected_files = Vec::with_capacity(self.files.len());
         for f in &self.files {
@@ -296,11 +295,11 @@ impl CargoProjectionReport {
                     f.rel_path
                 );
             }
-            if let Some(approved) = approved_snapshot_paths
-                && !approved.contains(&f.rel_path)
+            if let Some(entries) = manifest
+                && approved_digest(entries, &f.rel_path)? != Some(f.original_digest.as_str())
             {
                 bail!(
-                    "refusing unapproved/gitignored Cargo config `{}` absent from verified source snapshot",
+                    "refusing unapproved/gitignored Cargo config `{}` absent or changed in verified source snapshot",
                     f.rel_path
                 );
             }

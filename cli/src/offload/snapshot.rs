@@ -408,17 +408,7 @@ pub fn forbidden_path_reason(
 /// `jump -> .` + `link -> jump/../sibling`) component-by-component to prove no chain can
 /// escape the workspace root, loop infinitely, or land on a forbidden secret path.
 pub fn validate_manifest_symlink_graph(entries: &[SourceManifestEntry]) -> Result<()> {
-    let symlinks: BTreeMap<&str, &str> = entries
-        .iter()
-        .filter_map(|e| {
-            if e.kind == SourceEntryKind::Symlink {
-                e.link_target.as_deref().map(|t| (e.path.as_str(), t))
-            } else {
-                None
-            }
-        })
-        .collect();
-
+    let symlinks = manifest_symlinks(entries);
     for (&link_path, &initial_target) in &symlinks {
         let resolved = resolve_virtual_symlink_chain(link_path, initial_target, &symlinks)?;
         if !resolved.is_empty()
@@ -430,6 +420,41 @@ pub fn validate_manifest_symlink_graph(entries: &[SourceManifestEntry]) -> Resul
         }
     }
     Ok(())
+}
+
+fn manifest_symlinks(entries: &[SourceManifestEntry]) -> BTreeMap<&str, &str> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            if e.kind == SourceEntryKind::Symlink {
+                e.link_target.as_deref().map(|t| (e.path.as_str(), t))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Bind projected input bytes to the sorted, immutable manifest, not to
+/// the checkout (which may have changed since discovery).
+pub(super) fn approved_digest<'a>(
+    entries: &'a [SourceManifestEntry],
+    path: &str,
+) -> Result<Option<&'a str>> {
+    let lookup = |p: &str| {
+        entries
+            .binary_search_by(|e| e.path.as_str().cmp(p))
+            .ok()
+            .map(|i| &entries[i])
+    };
+    let Some(entry) = lookup(path) else {
+        return Ok(None);
+    };
+    if let Some(target) = entry.link_target.as_deref() {
+        let resolved = resolve_virtual_symlink_chain(path, target, &manifest_symlinks(entries))?;
+        return Ok(lookup(&resolved).and_then(|e| e.sha256.as_deref()));
+    }
+    Ok(entry.sha256.as_deref())
 }
 
 /// Virtually resolve `link_path -> initial_target` expanding every intermediate symlink in `symlinks`.

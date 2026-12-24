@@ -512,7 +512,11 @@ impl WorkerReconstructor {
         }
         // 6. Compute monotonic timestamp for any modified/new files:
         //    `mtime >= max(worker_now, max(last_build_mtime, disk_target_max_mtime) + 1ms)`.
-        let prev_mtime_ns = if invalidated_reasons.is_empty() {
+        // A new manifest invalidates writable caches, not the timestamp
+        // authenticated by the previous lease's handoff.
+        let prev_mtime_ns = if invalidated_reasons.is_empty()
+            || invalidated_reasons == [StateInvalidationReason::SourceManifestChanged]
+        {
             prev_state
                 .as_ref()
                 .map_or(0, |s| s.last_build_mtime_ns)
@@ -2729,16 +2733,57 @@ mod pod {
             .unwrap_or(1))
     }
 
+    // The supervisor and curl need the projected gateway token. Cargo,
+    // including nix develop and all build descendants, must never see it.
+    // Use an inherited kernel restriction; a missing Landlock ABI or
+    // setpriv is a launch failure, not permission to run unrestricted.
+    fn isolated_nix(paths: &WorkerPaths, token: &Path) -> Result<Command> {
+        let token = fs::canonicalize(token)?;
+        let nix = fs::canonicalize(which::which("nix")?)?;
+        let mut cmd = Command::new("setpriv");
+        cmd.args(["--no-new-privs", "--landlock-access", "fs:read-file,refer"]);
+        for dir in [
+            "/nix", "/bin", "/lib", "/lib64", "/usr", "/etc", "/dev", "/proc", "/sys",
+        ]
+        .map(Path::new)
+        .into_iter()
+        .chain([paths.workspace_dir.as_path(), paths.state_dir.as_path()])
+        {
+            if !dir.is_dir() {
+                continue;
+            }
+            let root = fs::canonicalize(dir)?;
+            ensure!(
+                !token.starts_with(&root),
+                "worker token inside build-readable directory"
+            );
+            let rights = if dir == paths.state_dir || dir == paths.workspace_dir {
+                "read-file,refer"
+            } else {
+                "read-file"
+            };
+            cmd.arg("--landlock-rule")
+                .arg(format!("path-beneath:{rights}:{}", root.display()));
+        }
+        ensure!(token != nix, "worker token cannot be the build executable");
+        cmd.arg("--landlock-rule")
+            .arg(format!("path-beneath:read-file:{}", nix.display()));
+        cmd.arg("--").arg(nix);
+        Ok(cmd)
+    }
+
     fn cargo_command(
         paths: &WorkerPaths,
+        token: &Path,
         shell: &Shell,
         job: &Dispatch,
         listing: bool,
     ) -> Result<Command> {
-        let mut cmd = Command::new("nix");
+        let mut cmd = isolated_nix(paths, token)?;
         cmd.current_dir(&shell.cwd)
             .env_clear()
             .envs(&shell.env)
+            .env("TMPDIR", paths.build_dir())
             .args(["develop", "--no-update-lock-file", "--no-write-lock-file"])
             .arg(format!("path:{}", paths.workspace_dir.display()))
             .args(["--command", "env"])
@@ -2910,10 +2955,8 @@ mod pod {
     fn target_table_applies_to_arch(target_key: &str, arch: &str) -> bool {
         let key = target_key.trim();
         if key.starts_with("cfg(") {
-            let target_arch_pattern = format!("target_arch = \"{arch}\"");
-            if key.contains("target_arch") && !key.contains(&target_arch_pattern) {
-                return false;
-            }
+            // Cargo cfgs can nest negations and disjunctions. Treat every cfg
+            // table as potentially active rather than guessing from whitespace.
             return true;
         }
         key.split('-')
@@ -3323,12 +3366,12 @@ mod pod {
         let nextest_no_run =
             job.operation == OffloadOperation::CargoNextest && nextest_is_compile_only(&shell.argv);
         if job.operation == OffloadOperation::CargoNextest && !nextest_no_run {
-            let list = cargo_command(paths, &shell, job, true)?;
+            let list = cargo_command(paths, &gateway.args.token_file, &shell, job, true)?;
             let exit = execute(gateway, list, &mut output, true)?;
             ensure!(exit == 0, "nextest list failed with exit {exit}");
             output.listed = parse_nextest_list_json(&output.inventory)?;
         }
-        let cmd = cargo_command(paths, &shell, job, false)?;
+        let cmd = cargo_command(paths, &gateway.args.token_file, &shell, job, false)?;
         let exit = execute(gateway, cmd, &mut output, false)?;
         if job.operation == OffloadOperation::CargoNextest {
             terminal.report_json = Some(if nextest_no_run {

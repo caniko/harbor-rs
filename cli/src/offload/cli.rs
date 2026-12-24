@@ -18,7 +18,8 @@ use crate::offload::artifacts::{
     execute_verified_artifact_with_env, fetch_and_install_artifacts,
 };
 use crate::offload::cargo_config::{
-    HarborToolchainCapabilities, WorkerCapacity, project_cargo_configs_with_env,
+    CargoProjectionReport, HarborToolchainCapabilities, WorkerCapacity,
+    project_cargo_configs_with_env,
 };
 use crate::offload::client::{
     BrokerClient, BrokerError, CANCEL_TIMEOUT, RECOVERY_TIMEOUT, STAGING_TIMEOUT, START_TIMEOUT,
@@ -40,7 +41,7 @@ use crate::offload::nextest::{
     parse_nextest_list_json, partition_nextest_inventory, reconcile_partitions,
 };
 use crate::offload::policy::{
-    EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
+    AuthorizedInvocation, EffectiveOffloadMode, clamp_remote_argv_parallelism, current_nix_system,
     evaluate_remote_eligibility, infer_repo_id, nextest_is_compile_only,
     resolve_cargo_run_env_with_parent, resolve_offload_mode, resolve_required_cargo_lockfile,
     select_capable_pool,
@@ -472,6 +473,57 @@ pub fn gather_status(
     }
 }
 
+struct CargoPreflight {
+    workspace_root: PathBuf,
+    repo_id: String,
+    cargo_lock_rel: String,
+    projection: CargoProjectionReport,
+    authorized: AuthorizedInvocation,
+}
+
+fn cargo_preflight(
+    ctx: &RuntimeContext,
+    args: &CargoOffloadArgs,
+    deadline: Instant,
+) -> Result<CargoPreflight> {
+    // Filesystem discovery, Git and recursive manifest inspection may block.
+    // This thread is read-only: only the receiver can reserve or start work.
+    let cwd = ctx.cwd.clone();
+    let mut capacity = ctx.capacity.clone();
+    let caps = ctx.toolchain_caps.clone();
+    let env = ctx.env_vars.clone();
+    let args = args.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("cargo-preflight".into()).spawn(move || {
+        let mut discover = || -> Result<CargoPreflight> {
+            let workspace_root = find_git_workspace_root(&cwd).context("remote offload requires a Git repository")?;
+            anyhow::ensure!(Instant::now() < deadline, "preflight deadline exceeded");
+            let mut projection = project_cargo_configs_with_env(&workspace_root, &cwd, &capacity, &caps, &env)?;
+            let authorized = evaluate_remote_eligibility(&workspace_root, &cwd, &args.subcommand, &args.args, &env, &projection)?;
+            let cargo_lock_rel = resolve_required_cargo_lockfile(&workspace_root, &cwd, authorized.manifest_rel_path.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            for required in ["flake.nix", "flake.lock", cargo_lock_rel.as_str()] {
+                if !std::fs::symlink_metadata(workspace_root.join(required)).is_ok_and(|m| m.is_file()) {
+                    if required == cargo_lock_rel {
+                        bail!("locked remote Cargo build requires `{required}` as a regular tracked file");
+                    }
+                    bail!("locked remote dev shell requires root `{required}` as a regular tracked file");
+                }
+            }
+            if let Some(jobs) = authorized.explicit_cli_jobs {
+                capacity.explicit_cli_jobs = Some(jobs);
+                projection = project_cargo_configs_with_env(&workspace_root, &cwd, &capacity, &caps, &env)?;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "preflight deadline exceeded");
+            let repo_id = infer_repo_id(&workspace_root);
+            Ok(CargoPreflight { workspace_root, repo_id, cargo_lock_rel, projection, authorized })
+        };
+        let _ = tx.send(discover());
+    })?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .context("preflight deadline exceeded")?
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -507,13 +559,28 @@ fn run_cargo_offload(
         });
     }
 
-    // 2. Discover workspace root & lossless Cargo config projection (regular-file bounded reads only).
-    let workspace_root = match find_git_workspace_root(&ctx.cwd) {
-        Ok(root) => root,
+    let runtime = match ctx.runtime_dir.as_deref() {
+        Some(rt) => load_runtime_from(&ctx.descriptor_path, rt, ctx.policy),
+        None => Err(anyhow::anyhow!("XDG_RUNTIME_DIR is unset")),
+    };
+    let budget_ms = runtime.as_ref().map_or(DEFAULT_PROBE_BUDGET_MS, |rt| {
+        rt.descriptor.probe_budget_ms.min(DEFAULT_PROBE_BUDGET_MS)
+    });
+    let reservation_deadline = entry_instant + Duration::from_millis(budget_ms);
+    let CargoPreflight {
+        workspace_root,
+        repo_id,
+        cargo_lock_rel,
+        projection,
+        authorized,
+    } = match cargo_preflight(ctx, cargo_args, reservation_deadline) {
+        Ok(preflight) => preflight,
         Err(err) => {
             if mode == EffectiveOffloadMode::Remote {
-                return Err(err.context("remote offload requires a Git repository"));
+                bail!("remote offload refused: {err:#}");
             }
+            let elapsed = elapsed_ms(entry_instant);
+            eprintln!("harbor-rs offload: running locally ({err:#})");
             let exit_code = run_local_cargo(
                 &ctx.cargo_bin,
                 &cargo_args.subcommand,
@@ -525,120 +592,13 @@ fn run_cargo_offload(
                 exit_code,
                 executed_remotely: false,
                 offline_fallback: false,
-                reservation_elapsed_ms: elapsed_ms(entry_instant),
+                reservation_elapsed_ms: elapsed,
                 fallback_reason: Some(err.to_string()),
                 installed_artifacts: Vec::new(),
             });
         }
     };
 
-    let mut cap = ctx.capacity.clone();
-    let projection = project_cargo_configs_with_env(
-        &workspace_root,
-        &ctx.cwd,
-        &cap,
-        &ctx.toolchain_caps,
-        &ctx.env_vars,
-    )?;
-
-    // 3. Evaluate remote eligibility (operations, flags, transitive external paths, runners,
-    //    Apple/SDK, Cargo config conflicts, regular-file manifest checks).
-    let authorized = match evaluate_remote_eligibility(
-        &workspace_root,
-        &ctx.cwd,
-        &cargo_args.subcommand,
-        &cargo_args.args,
-        &ctx.env_vars,
-        &projection,
-    ) {
-        Ok(auth) => auth,
-        Err(denial) => {
-            if mode == EffectiveOffloadMode::Remote {
-                bail!("remote offload refused: {denial}");
-            }
-            eprintln!("harbor-rs offload: running locally ({denial})");
-            let exit_code = run_local_cargo(
-                &ctx.cargo_bin,
-                &cargo_args.subcommand,
-                &cargo_args.args,
-                &ctx.cwd,
-                &LocalDispatchMode::Standard,
-            )?;
-            return Ok(OffloadExecutionOutcome {
-                exit_code,
-                executed_remotely: false,
-                offline_fallback: false,
-                reservation_elapsed_ms: elapsed_ms(entry_instant),
-                fallback_reason: Some(denial.to_string()),
-                installed_artifacts: Vec::new(),
-            });
-        }
-    };
-    // 3b. Verify root `flake.nix`, `flake.lock`, and the resolved Cargo workspace
-    //     `Cargo.lock` exist locally as regular files BEFORE contacting the broker so
-    //     ordinary non-flake or unlocked Cargo checkouts fall back locally in Auto mode cleanly.
-    let cargo_lock_rel = match resolve_required_cargo_lockfile(
-        &workspace_root,
-        &ctx.cwd,
-        authorized.manifest_rel_path.as_deref(),
-    ) {
-        Ok(rel) => rel,
-        Err(reason) => {
-            if mode == EffectiveOffloadMode::Remote {
-                bail!("remote offload refused: {reason}");
-            }
-            eprintln!("harbor-rs offload: running locally ({reason})");
-            let exit_code = run_local_cargo(
-                &ctx.cargo_bin,
-                &cargo_args.subcommand,
-                &cargo_args.args,
-                &ctx.cwd,
-                &LocalDispatchMode::Standard,
-            )?;
-            return Ok(OffloadExecutionOutcome {
-                exit_code,
-                executed_remotely: false,
-                offline_fallback: false,
-                reservation_elapsed_ms: elapsed_ms(entry_instant),
-                fallback_reason: Some(reason),
-                installed_artifacts: Vec::new(),
-            });
-        }
-    };
-    for required in ["flake.nix", "flake.lock", cargo_lock_rel.as_str()] {
-        let candidate = workspace_root.join(required);
-        let ok = std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_file());
-        if !ok {
-            let reason = if required == cargo_lock_rel {
-                format!("locked remote Cargo build requires `{required}` as a regular tracked file")
-            } else {
-                format!(
-                    "locked remote dev shell requires root `{required}` as a regular tracked file"
-                )
-            };
-            if mode == EffectiveOffloadMode::Remote {
-                bail!("remote offload refused: {reason}");
-            }
-            eprintln!("harbor-rs offload: running locally ({reason})");
-            let exit_code = run_local_cargo(
-                &ctx.cargo_bin,
-                &cargo_args.subcommand,
-                &cargo_args.args,
-                &ctx.cwd,
-                &LocalDispatchMode::Standard,
-            )?;
-            return Ok(OffloadExecutionOutcome {
-                exit_code,
-                executed_remotely: false,
-                offline_fallback: false,
-                reservation_elapsed_ms: elapsed_ms(entry_instant),
-                fallback_reason: Some(reason),
-                installed_artifacts: Vec::new(),
-            });
-        }
-    }
-
-    let repo_id = infer_repo_id(&workspace_root);
     let nextest_compile_only = authorized.operation == OffloadOperation::CargoNextest
         && nextest_is_compile_only(&authorized.remote_argv);
     // 4. Upfront host-affinity gate for `cargo nextest run` BEFORE any reservation or source upload!
@@ -714,27 +674,6 @@ fn run_cargo_offload(
         None
     };
 
-    // Recompute projection if an explicit smaller `-j` flag was passed on CLI.
-    let projection = if let Some(cli_jobs) = authorized.explicit_cli_jobs {
-        cap.explicit_cli_jobs = Some(cli_jobs);
-        project_cargo_configs_with_env(
-            &workspace_root,
-            &ctx.cwd,
-            &cap,
-            &ctx.toolchain_caps,
-            &ctx.env_vars,
-        )?
-    } else {
-        projection
-    };
-
-    // 5. Discover host descriptor & enforce single monotonic <= 180 ms reservation budget
-    //    from CLI entry BEFORE doing any source hashing or transfer!
-    let runtime = match ctx.runtime_dir.as_deref() {
-        Some(rt) => load_runtime_from(&ctx.descriptor_path, rt, ctx.policy),
-        None => Err(anyhow::anyhow!("XDG_RUNTIME_DIR is unset")),
-    };
-
     let rt = match runtime {
         Ok(rt) => rt,
         Err(err) => {
@@ -788,8 +727,6 @@ fn run_cargo_offload(
         });
     }
 
-    let budget_ms = rt.descriptor.probe_budget_ms.min(DEFAULT_PROBE_BUDGET_MS);
-    let reservation_deadline = entry_instant + Duration::from_millis(budget_ms);
     let client = BrokerClient::new(
         rt.runtime_dir.clone(),
         rt.descriptor.socket.clone(),
@@ -895,9 +832,7 @@ fn run_cargo_offload(
         }
     }
 
-    let approved_paths: BTreeSet<String> =
-        snapshot.entries.iter().map(|e| e.path.clone()).collect();
-    let cargo_projection_wire = match projection.to_wire_value_checked(Some(&approved_paths)) {
+    let cargo_projection_wire = match projection.to_wire_value_checked(Some(&snapshot.entries)) {
         Ok(v) => v,
         Err(err) => {
             client.spawn_async_cancel(request_id);
@@ -1169,6 +1104,14 @@ fn run_cargo_offload(
             None
         };
         if let Some(plan) = plan {
+            if mode == EffectiveOffloadMode::Remote
+                && plan.remote_tests.is_empty()
+                && !plan.requested_inventory.is_empty()
+            {
+                bail!(
+                    "remote offload refused: all selected nextest cases are host-local or blocked"
+                );
+            }
             let executed_remote =
                 extract_executed_test_ids(report, "executedRemote", &plan.listed_cases)?;
             let empty_remote_partition = final_exit_code == 4
@@ -1416,6 +1359,7 @@ fn consume_remote_execution_events(
 ) -> Result<TerminalResult> {
     let mut after_seq: u64 = 0;
     let mut terminal: Option<TerminalResult> = None;
+    let mut snapshot_terminal = None;
     let mut last_activity = Instant::now();
     let mut backoff_ms: u64 = 25;
     let mut consecutive_transport_errors: u32 = 0;
@@ -1475,6 +1419,16 @@ fn consume_remote_execution_events(
                 if let Some(term) = terminal {
                     return Ok(term);
                 }
+                // A terminal snapshot may have raced the last finite event
+                // page. Drain diagnostics before accepting its cached result.
+                if snapshot_terminal.is_some() {
+                    if after_seq == prev_seq
+                        && let Some(term) = snapshot_terminal
+                    {
+                        return Ok(term);
+                    }
+                    continue;
+                }
                 match client.get_request(request_id, RECOVERY_TIMEOUT) {
                     Ok(snap) => {
                         consecutive_transport_errors = 0;
@@ -1485,7 +1439,8 @@ fn consume_remote_execution_events(
                             expected_manifest_digest,
                             expected_pod_uid,
                         )? {
-                            return Ok(term);
+                            snapshot_terminal = Some(term);
+                            continue;
                         }
                     }
                     Err(BrokerError::Cancelled) => {
@@ -1542,7 +1497,7 @@ fn consume_remote_execution_events(
                             expected_manifest_digest,
                             expected_pod_uid,
                         )? {
-                            return Ok(term);
+                            snapshot_terminal = Some(term);
                         }
                     }
                     Err(BrokerError::Cancelled) => {

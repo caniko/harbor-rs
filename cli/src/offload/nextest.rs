@@ -926,8 +926,9 @@ pub fn reconcile_partitions(
         .difference(&covered)
         .cloned()
         .collect();
-    let unexpected: Vec<TestId> = covered
-        .difference(&plan.requested_inventory)
+    let unexpected: Vec<TestId> = executed_remote
+        .difference(&plan.remote_tests)
+        .chain(executed_local.difference(&plan.local_tests))
         .cloned()
         .collect();
 
