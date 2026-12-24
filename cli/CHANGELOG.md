@@ -14,3 +14,4 @@
 - Remote builds now refuse caller overrides of Cargo `[env]` defaults that the worker cannot reproduce. Nextest config files must be part of the uploaded snapshot.
 - On Linux, `cargo run` now forwards `SIGINT` and `SIGTERM` to the verified local program after a remote build.
 - Warm workers no longer mistake public certificate fixtures in Cargo dependency sources for credentials.
+- Split nextest runs now preserve the selected profile, ignored tests and literal test names. On Linux, cancelling the CLI also stops the local partition.
