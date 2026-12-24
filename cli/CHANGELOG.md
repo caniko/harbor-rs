@@ -15,3 +15,4 @@
 - On Linux, `cargo run` now forwards `SIGINT` and `SIGTERM` to the verified local program after a remote build.
 - Warm workers no longer mistake public certificate fixtures in Cargo dependency sources for credentials.
 - Split nextest runs now preserve the selected profile, ignored tests and literal test names. On Linux, cancelling the CLI also stops the local partition.
+- Offline fallback now preserves custom Cargo compiler wrappers even when the disk-only cache is available.
