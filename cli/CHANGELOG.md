@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Slow Git discovery and stalled broker replies no longer depend on coalesced wakeups for local fallback on Linux and macOS.
 - On macOS, offload now checks the broker and offline cache sockets against the caller’s effective user ID instead of requiring root ownership.
 - Remote builds now refuse caller overrides of Cargo `[env]` defaults that the worker cannot reproduce. Nextest config files must be part of the uploaded snapshot.
 - On Linux, `cargo run` now forwards `SIGINT` and `SIGTERM` to the verified local program after a remote build.
