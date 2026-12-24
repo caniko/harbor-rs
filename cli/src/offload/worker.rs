@@ -854,8 +854,8 @@ pub fn prepare_worker_dev_shell_env(
     fs::create_dir_all(paths.build_dir())?;
 
     // Verify ZERO credential files exist before `cargo-home-hook.nix` runs!
-    verify_zero_credential_files(&paths.home_dir())?;
-    verify_zero_credential_files(&paths.cache_dir())?;
+    check_worker_credentials(&paths.home_dir(), CargoHomes::Default)?;
+    check_worker_credentials(&paths.cache_dir(), CargoHomes::Generated)?;
 
     let project_cargo_home_override = project_config_cargo_home
         .map(str::trim)
@@ -870,7 +870,7 @@ pub fn prepare_worker_dev_shell_env(
         } else {
             paths.workspace_dir.join(custom_home)
         };
-        verify_zero_credential_files(&resolved)?;
+        check_worker_credentials(&resolved, CargoHomes::Explicit)?;
     }
 
     let mut env = BTreeMap::new();
@@ -941,13 +941,60 @@ pub fn detect_project_cargo_home_override(
     Some(cargo_home.to_string())
 }
 
-/// Recursively scan `root` and fail closed if ANY credential or secret file exists
-/// before Harbor's `cargo-home-hook.nix` executes.
+#[derive(Clone, Copy)]
+enum CargoHomes {
+    Default,
+    Generated,
+    Explicit,
+    None,
+}
+
+/// Cargo may unpack public keys and credential-related source files into these
+/// two trees. Never exempt the Cargo home itself or unrelated `registry` dirs.
+fn is_dependency_source_tree(rel: &Path, homes: CargoHomes) -> bool {
+    if !rel.ends_with("registry/src") && !rel.ends_with("git/checkouts") {
+        return false;
+    }
+    let Some(home) = rel.parent().and_then(Path::parent) else {
+        return false;
+    };
+    match homes {
+        CargoHomes::None => false,
+        CargoHomes::Explicit => home.as_os_str().is_empty(),
+        CargoHomes::Default => home == Path::new(".cargo"),
+        CargoHomes::Generated => {
+            home.parent() == Some(Path::new("harbor-rs"))
+                && home
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("cargo-config-"))
+                    .is_some_and(|hash| {
+                        hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+        }
+    }
+}
+
+/// Check worker state for credentials before Harbor's `cargo-home-hook.nix` executes.
 pub fn verify_zero_credential_files(root: &Path) -> Result<()> {
+    check_worker_credentials(root, CargoHomes::None)
+}
+
+fn check_worker_credentials(root: &Path, homes: CargoHomes) -> Result<()> {
     if !root.exists() {
         return Ok(());
     }
-    for entry in WalkDir::new(root).follow_links(false) {
+    let entries = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            !entry.file_type().is_dir()
+                || !entry
+                    .path()
+                    .strip_prefix(root)
+                    .is_ok_and(|rel| is_dependency_source_tree(rel, homes))
+        });
+    for entry in entries {
         let entry = entry.with_context(|| format!("walk worker state dir `{}`", root.display()))?;
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let rel = entry
@@ -1481,16 +1528,6 @@ mod pod {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.pid);
-        }
-    }
-
-    struct SignalGuards(Vec<signal_hook::SigId>);
-
-    impl Drop for SignalGuards {
-        fn drop(&mut self) {
-            for id in self.0.drain(..) {
-                signal_hook::low_level::unregister(id);
-            }
         }
     }
 
@@ -3714,13 +3751,7 @@ mod pod {
             .context("another worker owns this volume")?;
         directory(&paths.workspace_dir)?;
         let revoked = Arc::new(AtomicBool::new(false));
-        let mut sig_ids = Vec::new();
-        for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-            if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(&revoked)) {
-                sig_ids.push(id);
-            }
-        }
-        let _sig_guards = SignalGuards(sig_ids);
+        let _sig_guards = crate::offload::SignalGuards::install(&revoked)?;
         let gateway = Gateway {
             args: &resolved,
             revoked,

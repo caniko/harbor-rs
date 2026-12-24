@@ -427,6 +427,114 @@ fn mode_precedence_and_invalid_env_var_exit_nonzero() {
 }
 
 #[test]
+fn nextest_config_must_be_reproducible_from_the_snapshot() {
+    let outer = tempdir().unwrap();
+    let repo = outer.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_cargo_git_repo(&repo);
+    let cwd = repo.join("src");
+    let config = repo.join("custom.toml");
+    let outside = outer.path().join("outside.toml");
+    fs::write(&config, "[profile.default]\nretries = 2\n").unwrap();
+    fs::write(&outside, "").unwrap();
+    std::os::unix::fs::symlink(&outside, cwd.join("link.toml")).unwrap();
+    let proj = project_cargo_configs(
+        &repo,
+        &cwd,
+        &WorkerCapacity::default(),
+        &HarborToolchainCapabilities::default(),
+    )
+    .unwrap();
+    let authorize = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        evaluate_remote_eligibility(&repo, &cwd, "nextest", &args, &BTreeMap::new(), &proj)
+    };
+    for args in [
+        vec!["run", "--config-file", outside.to_str().unwrap()],
+        vec!["run", "--config-file=../../outside.toml"],
+        vec!["run", "--config-file=link.toml"],
+        vec!["run", "--config-file=missing.toml"],
+        vec!["run", "--config-file=."],
+        vec!["run", "--config-file"],
+        vec!["run", "--tool-config-file=tool:/tmp/tool.toml"],
+        vec!["run", "--user-config-file", "/tmp/user.toml"],
+    ] {
+        assert!(
+            matches!(authorize(&args), Err(RemoteDenial::ForbiddenFlag { .. })),
+            "{args:?}"
+        );
+    }
+    let absolute = authorize(&["run", "--config-file", config.to_str().unwrap()]).unwrap();
+    let relative = authorize(&["run", "--config-file=../custom.toml"]).unwrap();
+    assert_eq!(absolute, relative);
+    assert_eq!(
+        absolute.remote_argv,
+        ["run", "--config-file=../custom.toml"]
+    );
+    assert_eq!(
+        absolute.nextest_config_rel_path.as_deref(),
+        Some("custom.toml")
+    );
+    let tail = [
+        "run",
+        "--user-config-file=none",
+        "--",
+        "--config-file=/tmp/test",
+    ];
+    assert_eq!(authorize(&tail).unwrap().remote_argv, tail);
+}
+
+#[test]
+fn cargo_env_checks_effective_defaults_without_exposing_caller_values() {
+    use harbor_rs::offload::cargo_config::project_cargo_configs_with_env;
+    let repo = tempdir().unwrap();
+    init_cargo_git_repo(repo.path());
+    let cwd = repo.path().join("src");
+    fs::create_dir(repo.path().join(".cargo")).unwrap();
+    fs::create_dir(cwd.join(".cargo")).unwrap();
+    fs::write(
+        repo.path().join(".cargo/config.toml"),
+        "[env]\nMODE='root'\n",
+    )
+    .unwrap();
+    fs::write(
+        cwd.join(".cargo/defaults.toml"),
+        "[env]\nMODE='default'\nFORCED={value='a',force=true}\n",
+    )
+    .unwrap();
+    fs::write(
+        cwd.join(".cargo/config.toml"),
+        "include=['defaults.toml']\n[env]\nFORCED={value='b'}\n",
+    )
+    .unwrap();
+    let capacity = WorkerCapacity::default();
+    let caps = HarborToolchainCapabilities::default();
+    let projection = project_cargo_configs(repo.path(), &cwd, &capacity, &caps).unwrap();
+    let mut env = BTreeMap::from([
+        ("MODE".to_owned(), "default".to_owned()),
+        ("FORCED".to_owned(), "custom".to_owned()),
+    ]);
+    evaluate_remote_eligibility(repo.path(), &cwd, "check", &[], &env, &projection).unwrap();
+    for value in ["caller-only", ""] {
+        env.insert("MODE".to_owned(), value.to_owned());
+        let report =
+            project_cargo_configs_with_env(repo.path(), &cwd, &capacity, &caps, &env).unwrap();
+        assert!(!report.eligible_for_remote);
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("caller-only")
+        );
+        let denial =
+            evaluate_remote_eligibility(repo.path(), &cwd, "check", &[], &env, &projection)
+                .unwrap_err();
+        assert!(
+            matches!(denial, RemoteDenial::CargoConfigConflict { key, .. } if key == "env.MODE")
+        );
+    }
+}
+
+#[test]
 fn remote_policy_refuses_forbidden_flags_aliases_external_paths_runners_and_apple_sdk() {
     let dir = tempdir().unwrap();
     init_cargo_git_repo(dir.path());
@@ -2324,6 +2432,48 @@ fn artifact_verification_checks_elf_abi_digest_cpu_features_and_nix_store_requis
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_artifact_receives_parent_only_termination_signals() {
+    use harbor_rs::offload::artifacts::{VerifiedArtifact, execute_verified_artifact_with_env};
+
+    // Keep process-wide signals out of the parallel test harness.
+    const CHILD: &str = "HARBOR_TEST_ARTIFACT_SIGNAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "verified_artifact_receives_parent_only_termination_signals",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let sh = which::which("sh").unwrap();
+    let bytes = fs::read(&sh).unwrap();
+    let artifact = VerifiedArtifact {
+        name: "sh".to_owned(),
+        sha256: sha256_hex(&bytes),
+        size: bytes.len() as u64,
+        installed_path: sh,
+        elf: Some(inspect_elf_bytes(&bytes).unwrap()),
+    };
+    for signal in ["TERM", "INT"] {
+        let script = format!("trap 'exit 42' {signal}; kill -{signal} \"$PPID\"; sleep 1; exit 99");
+        let code = execute_verified_artifact_with_env(
+            &artifact,
+            dir.path(),
+            &["-c".to_owned(), script],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(code, 42, "{signal}");
+    }
+}
+
 #[test]
 fn end_to_end_remote_cargo_run_keeps_post_dash_args_local_and_executes_verified_elf() {
     // Use a genuine native Linux ELF binary (`sh`) so local execution runs with post-`--` args in local cwd!
@@ -4130,6 +4280,45 @@ fn regression_17_18_worker_clean_pod_rotation_preserves_state_and_clock_rollback
 }
 
 #[test]
+fn warm_cargo_sources_do_not_mask_credentials_in_worker_state() {
+    let dir = tempdir().unwrap();
+    let paths = WorkerPaths {
+        workspace_dir: dir.path().join("repo"),
+        state_dir: dir.path().join("state"),
+    };
+    let generated = paths
+        .cache_dir()
+        .join("harbor-rs/cargo-config-0123456789abcdef");
+    let custom = paths.workspace_dir.join("custom");
+    let prepare = || {
+        prepare_worker_dev_shell_env(
+            &paths,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some("custom"),
+            None,
+        )
+    };
+    for home in [&paths.home_dir().join(".cargo"), &generated, &custom] {
+        for src in ["registry/src/index/demo", "git/checkouts/demo/rev"] {
+            let src = home.join(src);
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("credentials_impl.rs"), "").unwrap();
+            fs::write(src.join("public.pem"), "").unwrap();
+        }
+        prepare().unwrap();
+        let cred = home.join("credentials.toml");
+        fs::write(&cred, "").unwrap();
+        assert!(prepare().is_err(), "missed {}", cred.display());
+        fs::remove_file(cred).unwrap();
+    }
+    let other = paths.cache_dir().join("other/registry/src");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("private.key"), "").unwrap();
+    assert!(prepare().is_err());
+}
+
+#[test]
 fn regression_19_worker_rejects_credentials_inside_project_cargo_home() {
     let worker_root = tempdir().unwrap();
     let paths = WorkerPaths {
@@ -5163,7 +5352,12 @@ printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s
             String::from_utf8_lossy(&out.stderr)
         );
         let terminal: TerminalResult = serde_json::from_str(&f.read("terminal")).unwrap();
-        assert_eq!(terminal.state, RequestState::Succeeded);
+        assert_eq!(
+            terminal.state,
+            RequestState::Succeeded,
+            "{}",
+            f.read("events")
+        );
         assert_eq!(terminal.pod_uid, "pod-1");
     }
 

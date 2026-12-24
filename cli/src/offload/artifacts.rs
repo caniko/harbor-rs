@@ -828,20 +828,41 @@ pub fn execute_verified_artifact_with_env(
     local_run_args: &[String],
     cargo_env: &BTreeMap<String, String>,
 ) -> Result<i32> {
+    execute_unless_cancelled(artifact, local_cwd, local_run_args, cargo_env, None)
+}
+
+pub(super) fn execute_unless_cancelled(
+    artifact: &VerifiedArtifact,
+    local_cwd: &Path,
+    local_run_args: &[String],
+    cargo_env: &BTreeMap<String, String>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<i32> {
+    #[cfg(target_os = "linux")]
+    use signal_hook::consts::{SIGCHLD, SIGINT, SIGTERM};
     if artifact.elf.is_none() && cfg!(target_os = "linux") {
         bail!(
             "refusing to execute unverified non-ELF artifact `{}`",
             artifact.installed_path.display()
         );
     }
+    // Register before spawning so a fast child exit or a parent-only signal
+    // cannot be lost between spawn and wait. The iterator owns its registrations.
+    #[cfg(target_os = "linux")]
+    let mut signals = signal_hook::iterator::Signals::new([SIGCHLD, SIGINT, SIGTERM])?;
     let mut attempt = 0u32;
-    let status = loop {
+    let mut child = loop {
+        // The remote handler covers download and verification. Check only
+        // after installing the child relay so the handoff has no signal gap.
+        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            bail!("cancelled before launching the verified artifact");
+        }
         let mut cmd = Command::new(&artifact.installed_path);
         cmd.current_dir(local_cwd)
             .envs(cargo_env)
             .args(local_run_args);
-        match cmd.status() {
-            Ok(status) => break status,
+        match cmd.spawn() {
+            Ok(child) => break child,
             Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
@@ -856,6 +877,29 @@ pub fn execute_verified_artifact_with_env(
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    let status = loop {
+        use rustix::process::{Pid, Signal, kill_process};
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        // SIGCHLD wakes us to recheck this child. Until reaped its PID
+        // cannot be reused, even if it exits while we forward a signal.
+        for sig in signals.wait() {
+            let signal = match sig {
+                SIGINT => Signal::INT,
+                SIGTERM => Signal::TERM,
+                _ => continue,
+            };
+            if let Err(err) = kill_process(Pid::from_child(&child), signal)
+                && err != rustix::io::Errno::SRCH
+            {
+                return Err(err).context("forward signal to verified artifact");
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let status = child.wait()?;
     Ok(status.code().unwrap_or(1))
 }
 

@@ -279,6 +279,66 @@ pub struct CargoProjectionReport {
 }
 
 impl CargoProjectionReport {
+    /// The worker does not inherit caller overrides of non-forced `[env]` entries.
+    /// Compare against the actual projection, including its resolved include graph.
+    pub(super) fn env_override_conflict(
+        &self,
+        parent: &BTreeMap<String, String>,
+    ) -> Option<ProjectionConflict> {
+        if parent.is_empty() || self.files.is_empty() {
+            return None;
+        }
+        // Visit higher precedence first: nearest config, then its includes
+        // right-to-left. Only the highest occurrence of a shared include matters.
+        let configs: BTreeMap<_, _> = self
+            .discovered_files
+            .iter()
+            .filter(|f| f.shadowed_by.is_none())
+            .map(|f| (f.rel_path.as_str(), &f.includes))
+            .collect();
+        let mut pending: Vec<_> = self
+            .files
+            .iter()
+            .rev()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        let mut files: BTreeMap<_, _> = self
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f))
+            .collect();
+        let mut ordered = Vec::new();
+        while let Some(path) = pending.pop() {
+            if let Some(file) = files.remove(path) {
+                ordered.push(file);
+                if let Some(includes) = configs.get(path) {
+                    pending.extend(includes.iter().map(String::as_str));
+                }
+            }
+        }
+        let mut entries = BTreeMap::new();
+        for file in ordered.into_iter().rev() {
+            if let Ok(doc) = file.projected_content.parse::<DocumentMut>() {
+                merge_cargo_env_table(&doc, Path::new(&file.rel_path), &mut entries);
+            }
+        }
+        entries.into_iter().find_map(|(key, entry)| {
+            let value = parent.get(&key)?;
+            if entry.force == Some(true)
+                || (entry.relative != Some(true) && entry.value.as_ref() == Some(value))
+            {
+                return None;
+            }
+            Some(ProjectionConflict {
+                file: "workspace Cargo configuration".to_owned(),
+                key: format!("env.{key}"),
+                reason:
+                    "caller overrides a Cargo [env] default not forwarded to the worker; stay local"
+                        .to_owned(),
+            })
+        })
+    }
+
     /// Compact wire payload (`cargoProjection`) suitable for `POST /v1/requests/{id}/start`.
     ///
     /// With a sorted manifest, every projected input must match the digest
@@ -646,7 +706,7 @@ fn project_cargo_configs_inner(
     let projected_digest = aggregate_config_digest(&files, true);
     let eligible_for_remote = conflicts.is_empty();
 
-    Ok(CargoProjectionReport {
+    let mut report = CargoProjectionReport {
         schema_version: PROJECT_CONFIG_REPORT_SCHEMA_VERSION,
         workspace_root: canonical_root.display().to_string(),
         working_dir: canonical_cwd.display().to_string(),
@@ -663,7 +723,14 @@ fn project_cargo_configs_inner(
         configured_targets,
         configured_aliases,
         files,
-    })
+    };
+    if report.eligible_for_remote
+        && let Some(conflict) = env_vars.and_then(|env| report.env_override_conflict(env))
+    {
+        report.conflicts.push(conflict);
+        report.eligible_for_remote = false;
+    }
+    Ok(report)
 }
 /// Inspect effective Cargo configuration outside `snapshot_root` that Cargo would
 /// load locally from `working_dir` under `env_vars` (ancestor `.cargo/config[.toml]`
@@ -1606,6 +1673,15 @@ fn merge_cargo_config_env_file(
         }
     }
 
+    merge_cargo_env_table(&doc, config_path, entries);
+    active_stack.pop();
+}
+
+fn merge_cargo_env_table(
+    doc: &DocumentMut,
+    config_path: &Path,
+    entries: &mut BTreeMap<String, CargoEnvEntry>,
+) {
     if let Some(env_table) = doc.get("env").and_then(Item::as_table_like) {
         let file_root = cargo_config_env_relative_root(config_path);
         for (key, item) in env_table.iter() {
@@ -1634,7 +1710,6 @@ fn merge_cargo_config_env_file(
             }
         }
     }
-    active_stack.pop();
 }
 
 #[must_use]

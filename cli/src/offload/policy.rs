@@ -14,6 +14,7 @@ use crate::offload::cargo_config::{
     CargoProjectionReport, inspect_external_cargo_configs, is_apple_target,
     read_regular_file_bounded, resolve_local_cargo_config_env,
 };
+use crate::offload::snapshot::forbidden_path_reason;
 use crate::offload::wire::{OffloadOperation, PoolStatus, WireOffloadMode};
 
 /// Bounded file read size during pre-reservation policy checks (4 MiB).
@@ -95,6 +96,8 @@ pub struct AuthorizedInvocation {
     pub target_triples: Vec<String>,
     /// Optional explicit `--manifest-path` normalized relative to workspace root.
     pub manifest_rel_path: Option<String>,
+    /// Explicit nextest configuration that must be staged as a regular file.
+    pub nextest_config_rel_path: Option<String>,
 }
 
 /// Concrete reason a Cargo invocation is refused for remote generic-K8s offload.
@@ -283,10 +286,57 @@ pub fn evaluate_remote_eligibility(
     let mut has_cli_target = false;
     let mut target_triples = Vec::new();
     let mut manifest_rel_path = None;
+    let mut nextest_config_rel_path = None;
     let mut rewritten_cargo_args = Vec::with_capacity(cargo_args_slice.len());
     let mut idx = 0usize;
     while idx < cargo_args_slice.len() {
         let arg = &cargo_args_slice[idx];
+        if operation == OffloadOperation::CargoNextest {
+            let flag = arg.split('=').next().unwrap_or(arg);
+            if flag == "--config-file" {
+                let invalid = || RemoteDenial::ForbiddenFlag {
+                    flag: flag.to_owned(),
+                    reason: "nextest requires one regular configuration file inside the snapshot"
+                        .to_owned(),
+                };
+                let raw = take_flag_value(cargo_args_slice, &mut idx, flag).ok_or_else(invalid)?;
+                let path = canonical_cwd.join(&raw);
+                let resolved = fs::canonicalize(&path).map_err(|_| invalid())?;
+                let rel = resolved
+                    .strip_prefix(&canonical_root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or_else(invalid)?;
+                if nextest_config_rel_path.is_some()
+                    || resolved != lexical_normalize(&path)
+                    || !resolved.is_file()
+                    || forbidden_path_reason(rel, true).is_some()
+                {
+                    return Err(invalid());
+                }
+                // Both `nextest list` and `run` use the reconstructed working
+                // directory, which need not be the workspace root.
+                let cwd_rel = canonical_cwd
+                    .strip_prefix(&canonical_root)
+                    .map_err(|_| invalid())?;
+                let prefix = "../".repeat(cwd_rel.components().count());
+                rewritten_cargo_args.push(format!("--config-file={prefix}{rel}"));
+                nextest_config_rel_path = Some(rel.to_owned());
+                continue;
+            }
+            if matches!(flag, "--tool-config-file" | "--user-config-file") {
+                if flag == "--user-config-file"
+                    && take_flag_value(cargo_args_slice, &mut idx, flag).as_deref() == Some("none")
+                {
+                    rewritten_cargo_args.push("--user-config-file=none".to_owned());
+                    continue;
+                }
+                return Err(RemoteDenial::ForbiddenFlag {
+                    flag: flag.to_owned(),
+                    reason: "nextest tool and user config paths are host-local".to_owned(),
+                });
+            }
+        }
         if arg == "--config" || arg.starts_with("--config=") {
             return Err(RemoteDenial::ForbiddenFlag {
                 flag: "--config".to_string(),
@@ -506,6 +556,13 @@ pub fn evaluate_remote_eligibility(
             reason: first.reason.clone(),
         });
     }
+    if let Some(conflict) = projection.env_override_conflict(env_vars) {
+        return Err(RemoteDenial::CargoConfigConflict {
+            file: conflict.file,
+            key: conflict.key,
+            reason: conflict.reason,
+        });
+    }
 
     check_external_path_dependencies(
         &canonical_root,
@@ -524,6 +581,7 @@ pub fn evaluate_remote_eligibility(
         selected_package,
         target_triples,
         manifest_rel_path,
+        nextest_config_rel_path,
     })
 }
 

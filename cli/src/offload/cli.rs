@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::offload::artifacts::{
     ArtifactSignatureVerifier, Ed25519ArtifactSignatureVerifier, HostRuntimeSpec,
     LocalNixStoreVerifier, NixStoreRequisiteVerifier, default_artifact_cache_root,
-    execute_verified_artifact_with_env, fetch_and_install_artifacts,
+    execute_unless_cancelled, fetch_and_install_artifacts,
 };
 use crate::offload::cargo_config::{
     CargoProjectionReport, HarborToolchainCapabilities, WorkerCapacity,
@@ -794,7 +794,10 @@ fn run_cargo_offload(
     // Verify locked-shell (`flake.nix`, `flake.lock`) and locked-Cargo (`Cargo.lock`)
     // prerequisites are actually included in the approved snapshot BEFORE uploading or
     // starting remote execution (catches gitignored library lockfiles and omitted untracked files).
-    for required in ["flake.nix", "flake.lock", cargo_lock_rel.as_str()] {
+    for required in ["flake.nix", "flake.lock", cargo_lock_rel.as_str()]
+        .into_iter()
+        .chain(authorized.nextest_config_rel_path.as_deref())
+    {
         let staged_regular = snapshot
             .entries
             .iter()
@@ -805,6 +808,8 @@ fn run_cargo_offload(
                 format!(
                     "locked remote Cargo build requires tracked or included `{required}` in snapshot"
                 )
+            } else if authorized.nextest_config_rel_path.as_deref() == Some(required) {
+                format!("nextest requires tracked or included `{required}` in snapshot")
             } else {
                 format!(
                     "locked remote dev shell requires tracked or included root `{required}` in snapshot"
@@ -1011,6 +1016,9 @@ fn run_cargo_offload(
         outputs,
     };
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let _sig_guards = crate::offload::SignalGuards::install(&cancel_flag)?;
     let (started_pod_uid, terminal_from_recovery) = match client.start(
         &request_id,
         &start_req,
@@ -1036,10 +1044,6 @@ fn run_cargo_offload(
 
     // 8. Relay cancellation signals (SIGINT/SIGTERM) and poll finite NDJSON event pages
     //    until terminal verdict, validating manifest_digest & pod_uid on EVERY operation.
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "linux")]
-    let _sig_guards = install_cancel_signal_handlers(&cancel_flag);
-
     let remote_workspace_prefix = remote_workspace_prefix_for_repo(&repo_id, &workspace_root);
 
     let terminal = if let Some(term) = terminal_from_recovery {
@@ -1066,6 +1070,7 @@ fn run_cargo_offload(
 
     if cancel_flag.load(Ordering::SeqCst) {
         let _ = client.cancel(&request_id, CANCEL_TIMEOUT);
+        bail!("offload request `{request_id}` cancelled by signal");
     }
 
     // 9. For `cargo nextest run`: strictly require reconciliation whenever remote execution
@@ -1187,11 +1192,12 @@ fn run_cargo_offload(
             );
             let mut run_env = ctx.env_vars.clone();
             run_env.extend(cargo_env);
-            final_exit_code = execute_verified_artifact_with_env(
+            final_exit_code = execute_unless_cancelled(
                 exe,
                 &ctx.cwd,
                 &authorized.local_run_args,
                 &run_env,
+                Some(&cancel_flag),
             )?;
         }
         installed_artifacts = verified.into_iter().map(|v| v.installed_path).collect();
@@ -1643,17 +1649,6 @@ fn execute_local_nextest_partition_with(
     let observed =
         parse_nextest_libtest_json_executed_with_inventory(&stdout_str, &plan.listed_cases);
     Ok((observed, out.status.code().unwrap_or(1)))
-}
-
-#[cfg(target_os = "linux")]
-fn install_cancel_signal_handlers(flag: &Arc<AtomicBool>) -> Vec<signal_hook::SigId> {
-    let mut ids = Vec::new();
-    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(flag)) {
-            ids.push(id);
-        }
-    }
-    ids
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
