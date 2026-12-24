@@ -388,7 +388,7 @@ impl BrokerClient {
 
         let idle_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
         let (head, leftover) =
-            read_http_head_cancellable(&mut stream, Some(deadline), idle_ms, false, cancel_flag)?;
+            read_http_head_cancellable(&stream, deadline, idle_ms, false, cancel_flag)?;
         let body_reader = CancellableUnixReader::new(stream, idle_timeout, cancel_flag);
         let mut chained = BufReader::new(Cursor::new(leftover).chain(body_reader));
         if head.status != 200 {
@@ -473,7 +473,7 @@ impl BrokerClient {
             .set_read_timeout(Some(timeout))
             .context("set artifact read timeout")?;
 
-        let (head, leftover) = read_http_head(&mut stream, Some(deadline), timeout_ms, false)
+        let (head, leftover) = read_http_head(&stream, deadline, timeout_ms, false)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut chained = BufReader::new(Cursor::new(leftover).chain(stream));
         if head.status != 200 {
@@ -629,12 +629,12 @@ impl BrokerClient {
         let _ = stream.flush();
 
         let (resp_head, leftover) =
-            read_http_head(&mut stream, Some(deadline), budget_ms, ambiguous_after_send)?;
+            read_http_head(&stream, deadline, budget_ms, ambiguous_after_send)?;
         let resp_body = read_remaining_body(
-            &mut stream,
+            &stream,
             leftover,
             &resp_head,
-            Some(deadline),
+            deadline,
             budget_ms,
             ambiguous_after_send,
         )?;
@@ -712,35 +712,6 @@ fn map_io_error(
         };
     }
     BrokerError::Unavailable(err.to_string())
-}
-
-#[cfg(unix)]
-fn refresh_stream_read_timeout(
-    stream: &std::os::unix::net::UnixStream,
-    deadline: Option<Instant>,
-    budget_ms: u64,
-    ambiguous_after_send: bool,
-) -> std::result::Result<(), BrokerError> {
-    if let Some(dl) = deadline {
-        let now = Instant::now();
-        if now >= dl {
-            return Err(if ambiguous_after_send {
-                BrokerError::AmbiguousStart(
-                    "timed out waiting for start acknowledgement".to_string(),
-                )
-            } else {
-                BrokerError::BudgetExceeded {
-                    elapsed_ms: budget_ms,
-                    budget_ms,
-                }
-            });
-        }
-        let rem = dl.saturating_duration_since(now);
-        stream
-            .set_read_timeout(Some(rem))
-            .map_err(|e| BrokerError::Unavailable(e.to_string()))?;
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -840,8 +811,8 @@ impl Read for CancellableUnixReader<'_> {
 /// Returns `(HttpHead, leftover_body_bytes)`.
 #[cfg(unix)]
 fn read_http_head(
-    stream: &mut std::os::unix::net::UnixStream,
-    deadline: Option<Instant>,
+    stream: &std::os::unix::net::UnixStream,
+    deadline: Instant,
     budget_ms: u64,
     ambiguous_after_send: bool,
 ) -> std::result::Result<(HttpHead, Vec<u8>), BrokerError> {
@@ -850,8 +821,8 @@ fn read_http_head(
 
 #[cfg(unix)]
 fn read_http_head_cancellable(
-    stream: &mut std::os::unix::net::UnixStream,
-    deadline: Option<Instant>,
+    stream: &std::os::unix::net::UnixStream,
+    deadline: Instant,
     budget_ms: u64,
     ambiguous_after_send: bool,
     cancel_flag: Option<&AtomicBool>,
@@ -865,31 +836,16 @@ fn read_http_head_cancellable(
         if is_cancelled(cancel_flag) {
             return Err(BrokerError::Cancelled);
         }
-        if let Some(dl) = deadline {
-            let now = Instant::now();
-            if now >= dl {
-                return Err(if ambiguous_after_send {
-                    BrokerError::AmbiguousStart(
-                        "timed out waiting for start acknowledgement".to_string(),
-                    )
-                } else {
-                    BrokerError::BudgetExceeded {
-                        elapsed_ms: budget_ms,
-                        budget_ms,
-                    }
-                });
-            }
-            let rem = dl.saturating_duration_since(now);
-            let slice = if cancel_flag.is_some() {
-                rem.min(STREAM_CANCEL_POLL_SLICE)
+        let mut reader = DeadlineUnixReader {
+            stream,
+            deadline: if cancel_flag.is_some() {
+                deadline.min(Instant::now() + STREAM_CANCEL_POLL_SLICE)
             } else {
-                rem
-            };
-            stream
-                .set_read_timeout(Some(slice))
-                .map_err(|e| BrokerError::Unavailable(e.to_string()))?;
-        }
-        let n = match stream.read(&mut chunk) {
+                deadline
+            },
+            budget_ms,
+        };
+        let n = match reader.read(&mut chunk) {
             Ok(n) => n,
             Err(e)
                 if cancel_flag.is_some()
@@ -903,9 +859,7 @@ fn read_http_head_cancellable(
                 if is_cancelled(cancel_flag) {
                     return Err(BrokerError::Cancelled);
                 }
-                if let Some(dl) = deadline
-                    && Instant::now() >= dl
-                {
+                if Instant::now() >= deadline {
                     return Err(map_io_error(&e, start, budget_ms, ambiguous_after_send));
                 }
                 continue;
@@ -927,20 +881,6 @@ fn read_http_head_cancellable(
             return Err(BrokerError::Protocol(
                 "HTTP response headers exceed 64 KiB".to_string(),
             ));
-        }
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return Err(if ambiguous_after_send {
-                BrokerError::AmbiguousStart(
-                    "timed out waiting for start response headers".to_string(),
-                )
-            } else {
-                BrokerError::BudgetExceeded {
-                    elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(budget_ms),
-                    budget_ms,
-                }
-            });
         }
     };
 
@@ -1011,25 +951,24 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 #[cfg(unix)]
 fn read_remaining_body(
-    stream: &mut std::os::unix::net::UnixStream,
+    stream: &std::os::unix::net::UnixStream,
     leftover: Vec<u8>,
     head: &HttpHead,
-    deadline: Option<Instant>,
+    deadline: Instant,
     budget_ms: u64,
     ambiguous_after_send: bool,
 ) -> std::result::Result<Vec<u8>, BrokerError> {
     const MAX_JSON_BODY: usize = 32 * 1024 * 1024;
     let start = Instant::now();
+    let mut reader = DeadlineUnixReader {
+        stream,
+        deadline,
+        budget_ms,
+    };
 
     if head.chunked {
         let mut out = Vec::new();
-        let deadline_stream = DeadlineUnixReader {
-            stream,
-            deadline,
-            budget_ms,
-            ambiguous_after_send,
-        };
-        let mut chained = BufReader::new(Cursor::new(leftover).chain(deadline_stream));
+        let mut chained = BufReader::new(Cursor::new(leftover).chain(reader));
         let mut chunk_reader = ChunkedReader::new(&mut chained);
         let mut buf = [0u8; 8192];
         loop {
@@ -1062,9 +1001,8 @@ fn read_remaining_body(
         out.extend_from_slice(&leftover[..take_left]);
         let mut tmp = [0u8; 8192];
         while out.len() < alloc {
-            refresh_stream_read_timeout(stream, deadline, budget_ms, ambiguous_after_send)?;
             let want = (alloc - out.len()).min(tmp.len());
-            let n = stream
+            let n = reader
                 .read(&mut tmp[..want])
                 .map_err(|e| map_io_error(&e, start, budget_ms, ambiguous_after_send))?;
             if n == 0 {
@@ -1082,8 +1020,7 @@ fn read_remaining_body(
     let mut out = leftover;
     let mut buf = [0u8; 8192];
     loop {
-        refresh_stream_read_timeout(stream, deadline, budget_ms, ambiguous_after_send)?;
-        let n = stream
+        let n = reader
             .read(&mut buf)
             .map_err(|e| map_io_error(&e, start, budget_ms, ambiguous_after_send))?;
         if n == 0 {
@@ -1117,32 +1054,35 @@ fn read_chained_body<R: BufRead>(reader: &mut R, head: &HttpHead) -> Vec<u8> {
 
 #[cfg(unix)]
 struct DeadlineUnixReader<'a> {
-    stream: &'a mut std::os::unix::net::UnixStream,
-    deadline: Option<Instant>,
+    stream: &'a std::os::unix::net::UnixStream,
+    deadline: Instant,
     budget_ms: u64,
-    ambiguous_after_send: bool,
 }
 
 #[cfg(unix)]
 impl Read for DeadlineUnixReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(dl) = self.deadline {
-            let now = Instant::now();
-            if now >= dl {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    if self.ambiguous_after_send {
-                        "start acknowledgement deadline exceeded"
-                    } else {
-                        "monotonic probe budget exceeded"
-                    },
-                ));
+        use rustix::io::Errno;
+        use rustix::net::{RecvFlags, recv};
+
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
             }
-            let rem = dl.saturating_duration_since(now);
-            let _ = self.budget_ms;
-            self.stream.set_read_timeout(Some(rem))?;
+            // Staging, event streams and start recovery use longer socket
+            // timeouts. Only a short probe needs a strict kernel timer.
+            if self.budget_ms > crate::offload::wire::DEFAULT_PROBE_BUDGET_MS {
+                self.stream.set_read_timeout(Some(remaining))?;
+                return self.stream.read(buf);
+            }
+            match recv(self.stream, &mut *buf, RecvFlags::DONTWAIT) {
+                Ok((n, _)) => return Ok(n),
+                Err(Errno::AGAIN) => super::deadline::wait_readable(self.stream, self.deadline)?,
+                Err(Errno::INTR) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
-        self.stream.read(buf)
     }
 }
 

@@ -6,6 +6,8 @@ pub mod artifacts;
 pub mod cargo_config;
 pub mod cli;
 pub mod client;
+#[cfg(unix)]
+mod deadline;
 pub mod descriptor;
 pub mod diagnostics;
 pub mod local;
