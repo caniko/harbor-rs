@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Offload now looks up the Git workspace and its origin in parallel so slower Git launches leave more time for the broker to respond.
 - Slow Git discovery and stalled broker replies no longer depend on coalesced wakeups for local fallback on Linux and macOS.
 - On macOS, offload now checks the broker and offline cache sockets against the caller’s effective user ID instead of requiring root ownership.
 - Remote builds now refuse caller overrides of Cargo `[env]` defaults that the worker cannot reproduce. Nextest config files must be part of the uploaded snapshot.
