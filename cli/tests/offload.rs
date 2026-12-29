@@ -168,6 +168,12 @@ fn git_hermetic(dir: &Path, args: &[&str]) {
 
 fn init_cargo_git_repo(dir: &Path) {
     git_hermetic(dir, &["init", "-q"]);
+    write_cargo_project(dir);
+    git_hermetic(dir, &["add", "."]);
+    git_hermetic(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn write_cargo_project(dir: &Path) {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(
         dir.join("Cargo.toml"),
@@ -182,8 +188,6 @@ fn init_cargo_git_repo(dir: &Path) {
         "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
-    git_hermetic(dir, &["add", "."]);
-    git_hermetic(dir, &["commit", "-q", "-m", "init"]);
 }
 
 fn write_descriptor_file(
@@ -1101,16 +1105,39 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
     const CHILD: &str = "HARBOR_TEST_FALLBACK_REPO";
     let Some(repo_dir) = std::env::var_os(CHILD) else {
         let repo = tempdir().unwrap();
-        init_cargo_git_repo(repo.path());
-        let status = Command::new(std::env::current_exe().unwrap())
+        write_cargo_project(repo.path());
+        // A slow Git startup can consume the entire probe budget before the
+        // broker sees a request. Exercise that path in the slow-Git test above.
+        // Here the child discovers a fixed workspace with no origin.
+        let git = repo.path().join("git");
+        fs::write(
+            &git,
+            r#"#!/bin/sh
+case "$3 $4" in
+    "rev-parse --show-toplevel") printf '%s\n' "$2" ;;
+    "remote get-url") exit 2 ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "fallback_completes_under_200ms_across_100_blackhole_and_error_attempts",
             ])
             .env(CHILD, repo.path())
-            .status()
+            .env("PATH", repo.path())
+            .output()
             .unwrap();
-        assert!(status.success(), "{status}");
+        assert!(
+            output.status.success(),
+            "{}\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let invocations = fs::read_to_string(repo.path().join("cargo-ran")).unwrap();
         assert!(invocations.lines().eq(std::iter::repeat_n("--locked", 100)));
         return;
@@ -1121,8 +1148,7 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
 
     let desc_dir = tempdir().unwrap();
 
-    // 5 failure modes x 20 iterations each = 100 fallback attempts!
-    // Modes: 0 = blackhole stall, 1 = immediate EOF drop, 2 = 403 denied, 3 = 429 saturated, 4 = 503 unavailable + missing broker.
+    // 20 attempts each: blackhole, EOF, 403, 429 and missing broker socket.
     let mut max_ms = 0u64;
     let mut total_attempts = 0usize;
 
@@ -1245,6 +1271,14 @@ fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
                 assert!(outcome.offline_fallback, "mode {mode_idx}: {outcome:?}");
             } else {
                 assert!(!outcome.offline_fallback, "mode {mode_idx}: {outcome:?}");
+                let status = if mode_idx == 2 { "403" } else { "429" };
+                assert!(
+                    outcome
+                        .fallback_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains(status)),
+                    "expected broker status {status}: {outcome:?}"
+                );
             }
         }
 
