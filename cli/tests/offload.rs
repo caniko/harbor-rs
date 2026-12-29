@@ -2,8 +2,8 @@
 //!
 //! Covers all four acceptance criteria and §§2.3, 3.4–3.5, 4.2–4.3, and 5.2:
 //! 1. Mode precedence, remote policy refusals (`*-apple-darwin` / `harbor-macos-sdk`),
-//!    `<200 ms` fallback across 100 failure attempts, offline disk-only `sccache` child
-//!    routing, byte-identical parent `lspmux` env vars, and ambiguous `start` recovery.
+//!    offline disk-only `sccache` child routing, byte-identical parent `lspmux` env vars,
+//!    and ambiguous `start` recovery. See `offload_latency.rs` for timed fallback.
 //! 2. Snapshot delta sync (clean, 1-file edit, rename, delete, `--include-untracked`),
 //!    secret/symlink/special-file/LFS/gitlink rejection, and `harbor_rs::offload::worker`
 //!    monotonic mtime advancement across backward clock skew & `build.rs` inputs.
@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -68,17 +68,23 @@ use harbor_rs::offload::snapshot::{
     DEFAULT_ZSTD_LEVEL, pack_missing_blobs_zstd, report_omitted_untracked, scan_workspace_snapshot,
 };
 use harbor_rs::offload::wire::{
-    ArtifactDescriptor, EventRecord, EventStreamKind, HostOffloadDescriptor, OffloadLane,
-    OffloadOperation, RequestState, SourceManifestEntry, TerminalResult, compute_manifest_digest,
-    decode_blob_stream, sha256_hex,
+    ArtifactDescriptor, EventRecord, EventStreamKind, OffloadOperation, RequestState,
+    SourceManifestEntry, TerminalResult, compute_manifest_digest, decode_blob_stream, sha256_hex,
 };
 use harbor_rs::offload::worker::{
     MONOTONIC_MTIME_STEP_NS, StateInvalidationReason, StickyVolumeKey, WorkerClock, WorkerLease,
     WorkerPaths, WorkerReconstructor, detect_project_cargo_home_override,
     prepare_worker_dev_shell_env, verify_zero_credential_files,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::signature::Ed25519KeyPair;
 use tempfile::tempdir;
+
+#[path = "fixtures/offload.rs"]
+mod fixtures;
+use fixtures::{
+    AllowAllNixVerifier, accept_broker, check_shell, prepare_runtime_dir, read_mock_http_request,
+    test_ed25519_signer, write_cargo_project, write_descriptor_file, write_mock_http_response,
+};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -113,28 +119,6 @@ impl NixStoreRequisiteVerifier for AllowListNixVerifier {
             anyhow::bail!("missing interpreter file `{interp_path}`")
         }
     }
-}
-
-struct AllowAllNixVerifier;
-
-impl NixStoreRequisiteVerifier for AllowAllNixVerifier {
-    fn verify_store_path(&self, _store_root: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn verify_interpreter_file(&self, _interp_path: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
-fn test_ed25519_signer(key_id: &str) -> (Ed25519KeyPair, Ed25519ArtifactSignatureVerifier) {
-    let seed = [0x42u8; 32];
-    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("deterministic test Ed25519 key");
-    let verifier = Ed25519ArtifactSignatureVerifier::from_keys(BTreeMap::from([(
-        key_id.to_string(),
-        kp.public_key().as_ref().to_vec(),
-    )]));
-    (kp, verifier)
 }
 
 fn sign_test_artifact(
@@ -173,54 +157,6 @@ fn init_cargo_git_repo(dir: &Path) {
     git_hermetic(dir, &["commit", "-q", "-m", "init"]);
 }
 
-fn write_cargo_project(dir: &Path) {
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(
-        dir.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
-    fs::write(dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
-    fs::write(dir.join("flake.lock"), "{}\n").unwrap();
-    fs::write(
-        dir.join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-}
-
-fn write_descriptor_file(
-    dir: &Path,
-    socket_rel: &str,
-    offline_sccache: Option<&str>,
-    probe_budget_ms: u64,
-) -> PathBuf {
-    let desc = HostOffloadDescriptor {
-        schema_version: 1,
-        generation: 12,
-        gateway_ref: "cloud-primary".to_string(),
-        socket: socket_rel.to_string(),
-        offline_sccache_socket: offline_sccache.map(ToString::to_string),
-        atlas_adjacent: false,
-        lanes: vec![OffloadLane::Cargo, OffloadLane::NixJob],
-        probe_budget_ms,
-    };
-    let path = dir.join("k8s-offload.json");
-    fs::write(&path, serde_json::to_vec_pretty(&desc).unwrap()).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    path
-}
-
-fn prepare_runtime_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let rt = tempdir().unwrap();
-    let canix_dir = rt.path().join("canix");
-    fs::create_dir_all(&canix_dir).unwrap();
-    fs::set_permissions(&canix_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let sock_path = canix_dir.join("offload.sock");
-    (rt, canix_dir, sock_path)
-}
-
 fn write_stub_cargo(dir: &Path, marker_file: Option<&Path>) -> PathBuf {
     let script = dir.join("fake-cargo");
     let body = if let Some(marker) = marker_file {
@@ -234,13 +170,6 @@ fn write_stub_cargo(dir: &Path, marker_file: Option<&Path>) -> PathBuf {
     fs::write(&script, body).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     script
-}
-
-// Launch an existing executable, not a freshly written shebang script. As
-// with the nextest fixture, sh reads the subcommand as a file in the cwd.
-fn check_shell(cwd: &Path) -> PathBuf {
-    fs::write(cwd.join("check"), "echo \"$@\" >> cargo-ran\n").unwrap();
-    PathBuf::from("/bin/sh")
 }
 
 /// Build a synthetic ELF64 binary with `PT_LOAD`, `PT_INTERP`, and `PT_DYNAMIC`
@@ -312,83 +241,8 @@ fn build_synthetic_elf64(machine: u16, interp: &str, runpath: &str, rpath: &str)
     bytes
 }
 
-type MockHttpRequest = (String, String, BTreeMap<String, String>, Vec<u8>);
-
-// Bound fixture waits even if preflight rejects the request before connecting.
-fn accept_broker(listener: &UnixListener) -> UnixStream {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
-    let timeout = Duration::from_secs(5);
-    let mut fds = [PollFd::new(listener, PollFlags::IN)];
-    let ts = Timespec::try_from(timeout).unwrap();
-    assert_eq!(
-        poll(&mut fds, Some(&ts)).unwrap(),
-        1,
-        "no broker connection"
-    );
-    let (stream, _) = listener.accept().unwrap();
-    stream.set_read_timeout(Some(timeout)).unwrap();
-    stream.set_write_timeout(Some(timeout)).unwrap();
-    stream
-}
-
-/// Read one HTTP/1.1 request from a mock UDS broker connection: `(method, path, headers, body)`.
-fn read_mock_http_request(stream: &mut UnixStream) -> Option<MockHttpRequest> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).ok()? == 0 {
-        return None;
-    }
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let path = parts.next()?.to_string();
-
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
-        }
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).ok()?;
-    }
-    Some((method, path, headers, body))
-}
-
-fn write_mock_http_response(stream: &mut UnixStream, status: u16, content_type: &str, body: &[u8]) {
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        403 => "Forbidden",
-        409 => "Conflict",
-        429 => "Too Many Requests",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
-}
-
 // ===========================================================================
-// 1. Precedence, Remote Refusals, <200ms Fallback (100 attempts), Offline sccache, lspmux
+// 1. Precedence, Remote Refusals, Offline sccache, lspmux
 // ===========================================================================
 
 #[test]
@@ -1096,243 +950,6 @@ fn slow_git_discovery_cannot_delay_auto_fallback_or_start_forced_work() {
         assert_eq!(output.status.success(), mode == "auto");
         assert_eq!(marker.exists(), mode == "auto");
     }
-}
-
-#[test]
-fn fallback_completes_under_200ms_across_100_blackhole_and_error_attempts() {
-    // A concurrent fork in another test can hold Git's output pipes open
-    // until exec. Give these probes their own descriptor table, like the CLI.
-    const CHILD: &str = "HARBOR_TEST_FALLBACK_REPO";
-    let Some(repo_dir) = std::env::var_os(CHILD) else {
-        let repo = tempdir().unwrap();
-        write_cargo_project(repo.path());
-        // A slow Git startup can consume the entire probe budget before the
-        // broker sees a request. Exercise that path in the slow-Git test above.
-        // Here the child discovers a fixed workspace with no origin.
-        let git = repo.path().join("git");
-        fs::write(
-            &git,
-            r#"#!/bin/sh
-case "$3 $4" in
-    "rev-parse --show-toplevel") printf '%s\n' "$2" ;;
-    "remote get-url") exit 2 ;;
-    *) exit 1 ;;
-esac
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "fallback_completes_under_200ms_across_100_blackhole_and_error_attempts",
-            ])
-            .env(CHILD, repo.path())
-            .env("PATH", repo.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let invocations = fs::read_to_string(repo.path().join("cargo-ran")).unwrap();
-        assert!(invocations.lines().eq(std::iter::repeat_n("--locked", 100)));
-        return;
-    };
-    let repo_dir = PathBuf::from(repo_dir);
-    let uid = current_effective_uid();
-    let fake_cargo = check_shell(&repo_dir);
-
-    let desc_dir = tempdir().unwrap();
-
-    // 20 attempts each: blackhole, EOF, 403, 429 and missing broker socket.
-    let mut max_ms = 0u64;
-    let mut total_attempts = 0usize;
-
-    for mode_idx in 0..5usize {
-        // Include Git discovery in the budget. Only the blackhole needs a
-        // shorter deadline to leave time for local dispatch under the 200 ms cap.
-        let budget = if mode_idx == 0 {
-            100
-        } else {
-            harbor_rs::offload::wire::DEFAULT_PROBE_BUDGET_MS
-        };
-        let desc_path = write_descriptor_file(desc_dir.path(), "canix/offload.sock", None, budget);
-        let (rt, _canix_dir, sock_path) = prepare_runtime_dir();
-        let stop_flag = Arc::new(AtomicUsize::new(0));
-        let handle = if mode_idx < 4 {
-            let listener = UnixListener::bind(&sock_path).unwrap();
-            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
-            let stop_clone = Arc::clone(&stop_flag);
-            Some(thread::spawn(move || {
-                // A timeout also sends DELETE. Keep accepting through the
-                // forced-remote attempt instead of counting connections.
-                loop {
-                    let mut stream = accept_broker(&listener);
-                    if stop_clone.load(Ordering::SeqCst) > 0 {
-                        break;
-                    }
-                    match mode_idx {
-                        0 => {
-                            let (method, _, _, _) = read_mock_http_request(&mut stream).unwrap();
-                            if method == "POST" {
-                                // Withhold the reply until the client abandons the probe.
-                                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
-                            }
-                        }
-                        1 => {
-                            // Immediate connection reset / EOF drop.
-                            drop(stream);
-                        }
-                        2 => {
-                            let _ = read_mock_http_request(&mut stream);
-                            write_mock_http_response(
-                                &mut stream,
-                                403,
-                                "application/json",
-                                br#"{"error":"unconsented repo","code":"forbidden","reason":"repo not consented"}"#,
-                            );
-                        }
-                        3 => {
-                            let _ = read_mock_http_request(&mut stream);
-                            write_mock_http_response(
-                                &mut stream,
-                                429,
-                                "application/json",
-                                br#"{"error":"saturated","code":"busy","reason":"pool full"}"#,
-                            );
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }))
-        } else {
-            // Mode 4: Missing broker socket (no listener bound).
-            None
-        };
-
-        for _ in 0..20 {
-            let args = OffloadArgs {
-                local_only: false,
-                require_feature: Vec::new(),
-                include_untracked: Vec::new(),
-                fetch_artifacts: false,
-                command: OffloadCommand::Cargo(CargoOffloadArgs {
-                    subcommand: "check".to_string(),
-                    args: vec!["--locked".to_string()],
-                }),
-            };
-            let ctx = RuntimeContext {
-                descriptor_path: desc_path.clone(),
-                runtime_dir: Some(rt.path().to_path_buf()),
-                policy: TrustPolicy::for_uid(uid),
-                cargo_bin: fake_cargo.clone(),
-                cwd: repo_dir.clone(),
-                env_vars: BTreeMap::new(),
-                artifact_cache_root: None,
-                host_runtime: HostRuntimeSpec::detect_local(),
-                capacity: WorkerCapacity::default(),
-                toolchain_caps: HarborToolchainCapabilities::default(),
-                affinity_policy: HostAffinityPolicy::embedded_v1(),
-                prelisted_nextest_json: None,
-                event_idle_timeout: Duration::from_secs(5),
-            };
-
-            let (_, sig_verifier) = test_ed25519_signer("test-k1");
-            let start = Instant::now();
-            let outcome = run_with_context(
-                &args,
-                &ctx,
-                &sig_verifier,
-                &AllowAllNixVerifier,
-                &StaticFixtureProbe::default(),
-                start,
-            )
-            .expect("auto fallback must succeed");
-            let wall_ms = outcome.reservation_elapsed_ms;
-            if mode_idx == 0 {
-                assert!(wall_ms >= budget, "blackhole returned early: {outcome:?}");
-            }
-            max_ms = max_ms.max(wall_ms);
-            total_attempts += 1;
-
-            assert_eq!(outcome.exit_code, 0);
-            assert!(!outcome.executed_remotely);
-            assert!(
-                wall_ms < 200,
-                "fallback mode {mode_idx} exceeded 200ms bound: {wall_ms}ms, {outcome:?}"
-            );
-            // Blackhole, EOF drop, and missing broker must activate offline fallback;
-            // 403/429 must stay standard local (not falsely offline).
-            if matches!(mode_idx, 0 | 1 | 4) {
-                assert!(outcome.offline_fallback, "mode {mode_idx}: {outcome:?}");
-            } else {
-                assert!(!outcome.offline_fallback, "mode {mode_idx}: {outcome:?}");
-                let status = if mode_idx == 2 { "403" } else { "429" };
-                assert!(
-                    outcome
-                        .fallback_reason
-                        .as_deref()
-                        .is_some_and(|reason| reason.contains(status)),
-                    "expected broker status {status}: {outcome:?}"
-                );
-            }
-        }
-
-        // Also verify `HARBOR_OFFLOAD=remote` fails promptly instead of silently falling back locally!
-        let mut remote_env = BTreeMap::new();
-        remote_env.insert("HARBOR_OFFLOAD".to_string(), "remote".to_string());
-        let remote_ctx = RuntimeContext {
-            descriptor_path: desc_path,
-            runtime_dir: Some(rt.path().to_path_buf()),
-            policy: TrustPolicy::for_uid(uid),
-            cargo_bin: fake_cargo.clone(),
-            cwd: repo_dir.clone(),
-            env_vars: remote_env,
-            artifact_cache_root: None,
-            host_runtime: HostRuntimeSpec::detect_local(),
-            capacity: WorkerCapacity::default(),
-            toolchain_caps: HarborToolchainCapabilities::default(),
-            affinity_policy: HostAffinityPolicy::embedded_v1(),
-            prelisted_nextest_json: None,
-            event_idle_timeout: Duration::from_secs(5),
-        };
-        let remote_args = OffloadArgs {
-            local_only: false,
-            require_feature: Vec::new(),
-            include_untracked: Vec::new(),
-            fetch_artifacts: false,
-            command: OffloadCommand::Cargo(CargoOffloadArgs {
-                subcommand: "check".to_string(),
-                args: vec!["--locked".to_string()],
-            }),
-        };
-        let (_, sig_verifier) = test_ed25519_signer("test-k1");
-        assert!(
-            run_with_context(
-                &remote_args,
-                &remote_ctx,
-                &sig_verifier,
-                &AllowAllNixVerifier,
-                &StaticFixtureProbe::default(),
-                Instant::now()
-            )
-            .is_err(),
-            "HARBOR_OFFLOAD=remote must fail instead of falling back locally"
-        );
-
-        stop_flag.store(1, Ordering::SeqCst);
-        let _wake = UnixStream::connect(&sock_path);
-        if let Some(h) = handle {
-            h.join().unwrap();
-        }
-    }
-
-    assert_eq!(total_attempts, 100);
-    assert!(max_ms < 200, "max fallback latency {max_ms}ms >= 200ms");
 }
 
 #[test]
@@ -5318,6 +4935,7 @@ mod pod {
     use super::*;
     use harbor_rs::offload::wire::SourceEntryKind;
     use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader};
     use std::process::{Child, Stdio};
 
     // Transport-only fixture. Keep TLS verification on in the actual worker,
