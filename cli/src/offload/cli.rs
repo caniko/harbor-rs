@@ -291,6 +291,35 @@ pub fn run_with_context(
     fixture_probe: &dyn LocalFixtureProbe,
     entry_instant: Instant,
 ) -> Result<OffloadExecutionOutcome> {
+    run_with_git(
+        args,
+        ctx,
+        sig_verifier,
+        nix_verifier,
+        fixture_probe,
+        entry_instant,
+        GitDiscovery {
+            workspace_root: find_git_workspace_root,
+            origin: origin_repo_id,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct GitDiscovery {
+    workspace_root: fn(&Path) -> Result<PathBuf>,
+    origin: fn(&Path) -> Option<String>,
+}
+
+fn run_with_git(
+    args: &OffloadArgs,
+    ctx: &RuntimeContext,
+    sig_verifier: &dyn ArtifactSignatureVerifier,
+    nix_verifier: &dyn NixStoreRequisiteVerifier,
+    fixture_probe: &dyn LocalFixtureProbe,
+    entry_instant: Instant,
+    git: GitDiscovery,
+) -> Result<OffloadExecutionOutcome> {
     let mode = resolve_offload_mode(
         args.local_only,
         ctx.env_vars.get("HARBOR_OFFLOAD").map(String::as_str),
@@ -341,9 +370,7 @@ pub fn run_with_context(
                 .unwrap_or_else(|| ctx.cwd.clone());
             let workspace_root = match &pc_args.workspace_root {
                 Some(root) => root.clone(),
-                None => {
-                    find_git_workspace_root(&working_dir).unwrap_or_else(|_| working_dir.clone())
-                }
+                None => (git.workspace_root)(&working_dir).unwrap_or_else(|_| working_dir.clone()),
             };
             let cap = WorkerCapacity {
                 cpu_millis: pc_args.cpu_millis,
@@ -392,6 +419,7 @@ pub fn run_with_context(
             nix_verifier,
             fixture_probe,
             entry_instant,
+            git,
         ),
     }
 }
@@ -487,6 +515,7 @@ fn cargo_preflight(
     ctx: &RuntimeContext,
     args: &CargoOffloadArgs,
     deadline: Instant,
+    git: GitDiscovery,
 ) -> Result<CargoPreflight> {
     // Filesystem discovery, Git and recursive manifest inspection may block.
     // This thread is read-only: only the receiver can reserve or start work.
@@ -507,8 +536,8 @@ fn cargo_preflight(
             let origin_cwd = cwd.clone();
             let origin = std::thread::Builder::new()
                 .name("cargo-origin".into())
-                .spawn(move || origin_repo_id(&origin_cwd))?;
-            let workspace_root = find_git_workspace_root(&cwd).context("remote offload requires a Git repository")?;
+                .spawn(move || (git.origin)(&origin_cwd))?;
+            let workspace_root = (git.workspace_root)(&cwd).context("remote offload requires a Git repository")?;
             anyhow::ensure!(Instant::now() < deadline, "preflight deadline exceeded");
             let mut projection = project_cargo_configs_with_env(&workspace_root, &cwd, &capacity, &caps, &env)?;
             let authorized = evaluate_remote_eligibility(&workspace_root, &cwd, &args.subcommand, &args.args, &env, &projection)?;
@@ -559,6 +588,7 @@ fn run_cargo_offload(
     nix_verifier: &dyn NixStoreRequisiteVerifier,
     fixture_probe: &dyn LocalFixtureProbe,
     entry_instant: Instant,
+    git: GitDiscovery,
 ) -> Result<OffloadExecutionOutcome> {
     const TEST_RUN_FAILED: i32 = 100;
 
@@ -604,7 +634,7 @@ fn run_cargo_offload(
         cargo_lock_rel,
         projection,
         authorized,
-    } = match cargo_preflight(ctx, cargo_args, discovery_deadline) {
+    } = match cargo_preflight(ctx, cargo_args, discovery_deadline, git) {
         Ok(preflight) => preflight,
         Err(err) => {
             if mode == EffectiveOffloadMode::Remote {
@@ -1661,6 +1691,10 @@ fn local_nextest_output(
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+#[cfg(all(test, unix))]
+#[path = "offload_latency.rs"]
+mod offload_latency;
 
 #[cfg(all(test, unix))]
 mod tests {
